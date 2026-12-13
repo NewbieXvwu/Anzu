@@ -4,13 +4,14 @@
 # exit status with the expected ones.
 #   tests/guest/run.sh DIR RUNNER...
 # RUNNER is called as `RUNNER PROGRAM ARGS...`, where PROGRAM is a path in
-# DIR without extension.
+# DIR without extension. GUEST_TESTS lists NAME:STATUS pairs to run instead
+# of the static programs.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 dir=$1
 shift
 status=0
-for t in hello:7 hello-pie:7 bionic:3 files:0; do
+for t in ${GUEST_TESTS:-hello:7 hello-pie:7 bionic:3 files:0}; do
     name=${t%%:*}
     want=${t#*:}
     set +e

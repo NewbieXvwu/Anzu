@@ -1,0 +1,8 @@
+hello from a dynamic program, argc 3
+argv[1] = one
+argv[2] = two words
+sqrt(2) = 1.414
+dlopen libm: ok
+cos(0) = 1.0
+loaded objects: 4 or more
+dlopen of a missing library: fails

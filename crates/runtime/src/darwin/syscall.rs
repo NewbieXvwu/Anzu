@@ -73,13 +73,20 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         fd as i32
     };
     let noreplace = flags & LINUX_MAP_FIXED_NOREPLACE != 0 && flags & LINUX_MAP_FIXED == 0;
+    let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
+    if fd >= 0
+        && !noreplace
+        && let Some(r) = super::translated::mmap(fd, addr, len, host_prot, f, off)
+    {
+        return r;
+    }
     // SAFETY: the guest owns its address space; a MAP_FIXED request
     // replaces whatever it names, as on Linux.
     let p = unsafe {
         libc::mmap(
             addr as *mut libc::c_void,
             len as usize,
-            (prot & !PROT_ARM64_ONLY) as i32,
+            host_prot,
             f,
             fd,
             off as libc::off_t,

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Runs the guest test programs under qemu-user with 16 KiB pages, as a
 # reference for real Linux behaviour, chrooted into a copy of
-# tests/guest/root. Needs root or sudo.
+# tests/guest/root, or of GUEST_ROOT if set. Needs root or sudo.
 #   tests/guest/qemu.sh GUEST_DIR [QEMU]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -16,7 +16,7 @@ cleanup() {
     $sudo rm -rf "$root"
 }
 trap cleanup EXIT
-cp -a "$here/root/." "$root/"
+cp -a "${GUEST_ROOT:-$here/root}/." "$root/"
 mkdir -p "$root/proc" "$root/dev" "$root/qemu"
 touch "$root/dev/null"
 $sudo mount --bind /proc "$root/proc"

@@ -47,6 +47,16 @@ pub fn init(root: Root, exe: String) {
     });
 }
 
+/// The guest path `fd` was opened at, if the runtime opened it.
+pub fn guest_path(fd: i32) -> Option<String> {
+    with(|fs| fs.paths.get(&fd).cloned())
+}
+
+/// Resolves an absolute guest path, following every link.
+pub fn resolve(path: &str) -> Result<crate::vfs::Resolved, i64> {
+    with(|fs| fs.root.resolve("/", path, true))
+}
+
 fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {
     let mut g = FS.lock().unwrap();
     let fs = g.get_or_insert_with(|| Fs {

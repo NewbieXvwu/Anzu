@@ -166,27 +166,35 @@ fn translate_tree(
 #[cfg(target_vendor = "apple")]
 fn run(mut args: &[String]) -> String {
     let mut root = None;
-    if args.first().map(String::as_str) == Some("--root") {
+    let mut translated = None;
+    loop {
+        let slot = match args.first().map(String::as_str) {
+            Some("--root") => &mut root,
+            Some("--translated") => &mut translated,
+            _ => break,
+        };
         let Some(dir) = args.get(1) else {
             return USAGE.into();
         };
-        root = match std::fs::canonicalize(dir) {
+        *slot = match std::fs::canonicalize(dir) {
             Ok(p) => Some(p),
             Err(e) => return format!("{dir}: {e}"),
         };
         args = &args[2..];
     }
-    let Some(image) = args.first() else {
+    let Some(program) = args.first() else {
         return USAGE.into();
     };
     anzu_runtime::darwin::set_strace(std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1"));
-    // The guest's argv[0] is the image name without the .anzu suffix.
+    // The guest's argv[0] is the guest path with --translated, else the
+    // image name without the .anzu suffix.
     let mut argv: Vec<String> = args.to_vec();
-    let name = std::path::Path::new(image)
-        .file_name()
-        .map(|n| n.to_string_lossy().trim_end_matches(".anzu").to_string())
-        .unwrap_or_default();
-    argv[0] = name;
+    if translated.is_none() {
+        argv[0] = Path::new(program)
+            .file_name()
+            .map(|n| n.to_string_lossy().trim_end_matches(".anzu").to_string())
+            .unwrap_or_default();
+    }
     let env: Vec<String> = std::env::var("ANZU_GUEST_ENV")
         .map(|e| {
             e.split(':')
@@ -195,7 +203,7 @@ fn run(mut args: &[String]) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    match anzu_runtime::darwin::run(image, &argv, &env, root.as_deref()) {
+    match anzu_runtime::darwin::run(program, &argv, &env, root.as_deref(), translated.as_deref()) {
         Ok(never) => match never {},
         Err(e) => e,
     }
