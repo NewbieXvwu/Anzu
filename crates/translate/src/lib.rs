@@ -422,3 +422,136 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     let image = anzu_image::write(&info, &segments).map_err(Error::Image)?;
     Ok(Translation { image, info, stats })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x60_0000_0000;
+    const CODE_AT: u64 = 0x100;
+
+    /// A static ET_EXEC with one RX segment and no section headers; its
+    /// code starts at file offset `CODE_AT`.
+    fn exec_with_code(code: &[u32]) -> Vec<u8> {
+        let mut f = vec![0u8; CODE_AT as usize];
+        f[..4].copy_from_slice(b"\x7fELF");
+        f[4] = 2;
+        f[5] = 1;
+        f[6] = 1;
+        let put = |f: &mut Vec<u8>, at: usize, v: &[u8]| f[at..at + v.len()].copy_from_slice(v);
+        put(&mut f, 16, &elf::ET_EXEC.0.to_le_bytes());
+        put(&mut f, 18, &elf::EM_AARCH64.0.to_le_bytes());
+        put(&mut f, 20, &1u32.to_le_bytes());
+        put(&mut f, 24, &(BASE + CODE_AT).to_le_bytes());
+        put(&mut f, 32, &0x40u64.to_le_bytes());
+        put(&mut f, 52, &0x40u16.to_le_bytes());
+        put(&mut f, 54, &0x38u16.to_le_bytes());
+        put(&mut f, 56, &1u16.to_le_bytes());
+        let total = CODE_AT + 4 * code.len() as u64;
+        put(&mut f, 0x40, &elf::PT_LOAD.0.to_le_bytes());
+        put(&mut f, 0x44, &(elf::PF_R | elf::PF_X).0.to_le_bytes());
+        put(&mut f, 0x50, &BASE.to_le_bytes());
+        put(&mut f, 0x58, &BASE.to_le_bytes());
+        put(&mut f, 0x60, &total.to_le_bytes());
+        put(&mut f, 0x68, &total.to_le_bytes());
+        put(&mut f, 0x70, &PAGE.to_le_bytes());
+        for w in code {
+            f.extend_from_slice(&w.to_le_bytes());
+        }
+        f
+    }
+
+    const CODE: [u32; 5] = [
+        0xd280_0bc8, // mov x8, #94
+        0xd400_0001, // svc #0
+        0xd53b_d043, // mrs x3, tpidr_el0
+        0xd51b_d050, // msr tpidr_el0, x16
+        0xd53b_d05f, // mrs xzr, tpidr_el0
+    ];
+
+    fn words_at(image: &[u8], fileoff: u64, n: usize) -> Vec<u32> {
+        image[fileoff as usize..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(n)
+            .map(|&w| u32::from_le_bytes(w))
+            .collect()
+    }
+
+    /// Follows a `b` at image address `pc`.
+    fn branch_target(pc: u64, insn: u32) -> u64 {
+        assert_eq!(insn & 0xfc00_0000, 0x1400_0000, "{insn:#x} is not a b");
+        let imm = ((insn & 0x03ff_ffff) << 6) as i32 >> 4;
+        pc.wrapping_add(imm as i64 as u64)
+    }
+
+    #[test]
+    fn stub_mode() {
+        let t = translate(&exec_with_code(&CODE), TpMode::Stub).unwrap();
+        assert_eq!(
+            t.stats,
+            Stats {
+                svc: 1,
+                tpidr_reads: 2,
+                tpidr_writes: 1,
+                stub_bytes: 4 * (6 + 7 + 7)
+            }
+        );
+        let image = anzu_image::read(&t.image).unwrap();
+        assert_eq!(image.info, t.info);
+        assert_eq!(t.info.entry, BASE + CODE_AT);
+        assert_eq!(t.info.phdr, BASE + 0x40);
+        let text = &image.segments[0];
+        let stubs = image
+            .segments
+            .iter()
+            .find(|s| s.name == "__ANZU_STUBS")
+            .unwrap();
+        let code = words_at(&t.image, text.fileoff + CODE_AT, 5);
+        assert_eq!(code[0], CODE[0]);
+        assert_eq!(code[4], a64::NOP);
+        let site = |i: u64| text.vmaddr + CODE_AT + 4 * i;
+        // svc: branches to the first stub, which returns past the svc.
+        assert_eq!(branch_target(site(1), code[1]), stubs.vmaddr);
+        let s = words_at(&t.image, stubs.fileoff, 20);
+        assert_eq!(s[0], a64::push_pair(16, 30));
+        assert_eq!(s[3], a64::blr(16));
+        assert_eq!(branch_target(stubs.vmaddr + 20, s[5]), site(2));
+        // mrs x3: the second stub reads the TSD slot into x3.
+        assert_eq!(branch_target(site(2), code[2]), stubs.vmaddr + 24);
+        assert_eq!(s[6], a64::push(16));
+        assert_eq!(s[9], a64::mrs_tpidrro_el0(3));
+        assert_eq!(s[10], a64::ldr_reg(3, 3, 16));
+        assert_eq!(branch_target(stubs.vmaddr + 48, s[12]), site(3));
+        // msr x16: scratch registers avoid x16.
+        assert_eq!(s[13], a64::push_pair(17, 15));
+        assert_eq!(s[16], a64::mrs_tpidrro_el0(15));
+        assert_eq!(s[17], a64::str_reg(16, 15, 17));
+        // The slot loads point at __ANZU_DATA.
+        assert_eq!(t.info.slots, stubs.vmaddr + PAGE);
+        assert!(code.iter().chain(&s).all(|&w| !a64::is_tpidr_el0_access(w)));
+    }
+
+    #[test]
+    fn sme_mode() {
+        let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let code = words_at(&t.image, image.segments[0].fileoff + CODE_AT, 5);
+        assert_eq!(code[2], a64::mrs_tpidr2_el0(3));
+        assert_eq!(code[3], a64::msr_tpidr2_el0(16));
+        assert_eq!(code[4], a64::mrs_tpidr2_el0(31));
+        assert_eq!(t.stats.stub_bytes, 4 * 6);
+    }
+
+    #[test]
+    fn rejects_4k_layout() {
+        let mut elf = exec_with_code(&CODE);
+        elf[0x70..0x78].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[0x50..0x58].copy_from_slice(&(BASE + 0x1000).to_le_bytes());
+        assert!(matches!(
+            translate(&elf, TpMode::Stub),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
