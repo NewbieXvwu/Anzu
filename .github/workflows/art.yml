@@ -115,10 +115,13 @@ jobs:
       - name: Test
         env:
           ANZU_IMAGE_ROOTFS: ${{ github.workspace }}/work/boot-root
-          ANZU_HELLO_REQUIRED: '1'
+          ANZU_DALVIKVM_REQUIRED: '1'
         run: |
           ls -d "$ANDROID_HOME"/build-tools/* || true
-          ctest --test-dir build/art --output-on-failure --timeout 120
-      - name: Show the hello world output
+          ctest --test-dir build/art --output-on-failure --timeout 300
+      - name: Show the dalvikvm output
         if: always()
-        run: cat build/art/hello/dalvikvm.log || true
+        run: |
+          for log in build/art/darwin-dalvikvm-*/dalvikvm.log; do
+            echo "== $log"; cat "$log"
+          done

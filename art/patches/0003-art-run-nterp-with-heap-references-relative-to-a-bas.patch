@@ -1,0 +1,695 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: anzu <anzu@localhost>
+Subject: [PATCH] art: run nterp with heap references relative to a base
+
+With the managed heap in a window above 4 GiB, a 32-bit heap reference is
+an offset from the window's base, not an address. Keep that base in x20,
+which holds the marking register when read barriers are used, and decode
+references in nterp's handlers and the arm64 entrypoints before using
+them as addresses. The base is exported as art_heap_reference_base and
+loaded wherever the marking register is refreshed, so it is valid on
+every entry to managed code; nothing marks without read barriers, so the
+marking tests compile out.
+
+References that only travel between dex registers and fields stay
+encoded. A pointer returned from the runtime is stored with its low 32
+bits, which are its encoding. Object classes are loaded with one
+base-indexed load so the handlers keep within their 64-byte slots.
+
+Null decodes to the window's base, which is kept inaccessible, so
+implicit null checks still fault there; the fault handler rebases such
+an address and, on Darwin, also handles SIGBUS, which Darwin raises for
+it. nterp is then enabled on Darwin.
+---
+ art/libartbase/base/mem_map.cc                | 18 +++---
+ art/runtime/arch/arm64/asm_support_arm64.S    | 55 ++++++++++++++++++-
+ art/runtime/arch/arm64/fault_handler_arm64.cc |  8 +++
+ .../arch/arm64/quick_entrypoints_arm64.S      |  9 +++
+ art/runtime/fault_handler.cc                  | 15 +++++
+ art/runtime/interpreter/mterp/arm64ng/array.S | 12 ++--
+ .../interpreter/mterp/arm64ng/control_flow.S  |  1 +
+ .../interpreter/mterp/arm64ng/invoke.S        | 16 +++---
+ art/runtime/interpreter/mterp/arm64ng/main.S  | 36 ++++++++++++
+ .../interpreter/mterp/arm64ng/object.S        | 26 +++++++--
+ art/runtime/interpreter/mterp/nterp.cc        |  8 +--
+ 11 files changed, 170 insertions(+), 34 deletions(-)
+
+diff --git a/art/libartbase/base/mem_map.cc b/art/libartbase/base/mem_map.cc
+index edce9871f751307ef14c6ae4a3a8f9a9daf8f078..d1b4e65355dc60b6a0fa8b48605143f1406cbb23 100644
+--- a/art/libartbase/base/mem_map.cc
++++ b/art/libartbase/base/mem_map.cc
+@@ -97,8 +97,10 @@ size_t MemMap::page_size_ = 0;
+ #endif
+ 
+ #ifdef ART_HEAP_BASE_RELATIVE
++// Read by the arm64 entrypoints and nterp, which keep it in x20.
++extern "C" uintptr_t art_heap_reference_base;
++uintptr_t art_heap_reference_base = 0u;
+ namespace {
+-uintptr_t g_heap_reference_base = 0u;
+ size_t g_heap_reference_page_size = 0u;
+ std::mutex g_heap_window_lock;
+ // Free intervals stay mapped PROT_NONE. Allocation/remapping never opens a hole
+@@ -106,12 +108,12 @@ std::mutex g_heap_window_lock;
+ std::map<uintptr_t, size_t> g_heap_window_free;
+ }  // namespace
+ 
+-uintptr_t HeapReferenceBase() { return g_heap_reference_base; }
++uintptr_t HeapReferenceBase() { return art_heap_reference_base; }
+ size_t HeapReferencePageSize() { return g_heap_reference_page_size; }
+ 
+ void MemMap::InitHeapReferenceWindow() {
+   std::lock_guard<std::mutex> lock(g_heap_window_lock);
+-  if (g_heap_reference_base != 0u) {
++  if (art_heap_reference_base != 0u) {
+     return;
+   }
+   long page_size = sysconf(_SC_PAGESIZE);
+@@ -141,7 +143,7 @@ void MemMap::InitHeapReferenceWindow() {
+   g_heap_reference_page_size = static_cast<size_t>(page_size);
+   g_heap_window_free.emplace(base + page_size, kHeapReferenceWindowSize - page_size);
+   // Publication precedes Runtime initialization and all managed worker threads.
+-  g_heap_reference_base = base;
++  art_heap_reference_base = base;
+   LOG(INFO) << "E0 reference window [" << reservation << ", "
+             << reinterpret_cast<void*>(base + kHeapReferenceWindowSize)
+             << "), host page " << page_size;
+@@ -150,16 +152,16 @@ void MemMap::InitHeapReferenceWindow() {
+ void* MemMap::MapHeapReferenceWindow(void* addr, size_t length, int prot,
+                                    int flags, int fd, off_t offset) {
+   std::lock_guard<std::mutex> lock(g_heap_window_lock);
+-  CHECK_NE(g_heap_reference_base, 0u);
++  CHECK_NE(art_heap_reference_base, 0u);
+   uintptr_t start = reinterpret_cast<uintptr_t>(addr);
+-  uintptr_t limit = g_heap_reference_base + kHeapReferenceWindowSize;
++  uintptr_t limit = art_heap_reference_base + kHeapReferenceWindowSize;
+   const size_t page = g_heap_reference_page_size;
+   if (length == 0u || !IsAlignedParam(length, page) ||
+       !IsAlignedParam(start, page) || !IsAlignedParam(offset, page)) {
+     errno = EINVAL;
+     return MAP_FAILED;
+   }
+-  if (addr != nullptr && (start < g_heap_reference_base + page ||
++  if (addr != nullptr && (start < art_heap_reference_base + page ||
+                          start >= limit || length > limit - start)) {
+     errno = ENOMEM;
+     return MAP_FAILED;
+@@ -226,7 +228,7 @@ void* MemMap::MapHeapReferenceWindow(void* addr, size_t length, int prot,
+ int MemMap::UnmapInternal(void* start, size_t len) {
+ #ifdef ART_HEAP_BASE_RELATIVE
+   uintptr_t address = reinterpret_cast<uintptr_t>(start);
+-  const uintptr_t base = g_heap_reference_base;
++  const uintptr_t base = art_heap_reference_base;
+   if (base != 0u && address >= base && address < base + kHeapReferenceWindowSize) {
+     std::lock_guard<std::mutex> lock(g_heap_window_lock);
+     const size_t page = g_heap_reference_page_size;
+diff --git a/art/runtime/arch/arm64/asm_support_arm64.S b/art/runtime/arch/arm64/asm_support_arm64.S
+index 93587c8ff79840fa16efe151e806c11694fbff55..87045828db6d1d3bc6e72956b5e4ef682ba83b3b 100644
+--- a/art/runtime/arch/arm64/asm_support_arm64.S
++++ b/art/runtime/arch/arm64/asm_support_arm64.S
+@@ -241,12 +241,52 @@ reloc_addr\@:
+ #endif  // USE_HEAP_POISONING
+ .endm
+ 
++#ifdef ART_HEAP_BASE_RELATIVE
++#ifdef USE_READ_BARRIER
++#error "x20 holds the heap reference base, not the marking register"
++#endif
++// The heap reference window is aligned to its 4 GiB size and x20 holds its
++// base (see REFRESH_MARKING_REGISTER), so a reference is the low 32 bits of
++// the address it encodes. Decoding turns the register (named as W or X)
++// holding a reference into the address in its X form; 32-bit uses of the
++// register still see the reference. A null reference decodes to the window's
++// guard page, so an access through it still faults.
++.macro DECODE_REF reg
++    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,21,22,23,24,25,26,27,28,29,30
++      .ifc \reg, w\n
++        add x\n, x20, w\n, uxtw
++      .endif
++      .ifc \reg, x\n
++        add x\n, x20, w\n, uxtw
++      .endif
++    .endr
++.endm
++
++// Decodes a reference that may be null, for code that tests the address.
++.macro DECODE_REF_OR_NULL reg
++    cbz \reg, .Ldecode_ref_null_\@
++    DECODE_REF \reg
++.Ldecode_ref_null_\@:
++.endm
++
++// Heap references in managed memory are encoded, so unpoisoning decodes.
++.macro UNPOISON_HEAP_REF rRef
++    DECODE_REF \rRef
++.endm
++#else
++.macro DECODE_REF reg
++.endm
++
++.macro DECODE_REF_OR_NULL reg
++.endm
++
+ // Macro to unpoison (negate) the reference for heap poisoning.
+ .macro UNPOISON_HEAP_REF rRef
+ #ifdef USE_HEAP_POISONING
+     neg \rRef, \rRef
+ #endif  // USE_HEAP_POISONING
+ .endm
++#endif  // ART_HEAP_BASE_RELATIVE
+ 
+ .macro INCREASE_FRAME frame_adjustment
+     sub sp, sp, #(\frame_adjustment)
+@@ -358,7 +398,12 @@ reloc_addr\@:
+ // entrypoints that possibly (directly or indirectly) perform a
+ // suspend check (before they return).
+ .macro REFRESH_MARKING_REGISTER
+-#ifdef RESERVE_MARKING_REGISTER
++#ifdef ART_HEAP_BASE_RELATIVE
++    // Without read barriers the register holds the heap reference window's
++    // base instead. Its low 32 bits are zero, so wMR still reads "not marking".
++    adrp x20, art_heap_reference_base
++    ldr x20, [x20, #:lo12:art_heap_reference_base]
++#elif defined(RESERVE_MARKING_REGISTER)
+     ldr wMR, [xSELF, #THREAD_IS_GC_MARKING_OFFSET]
+ #endif
+ .endm
+@@ -585,6 +630,10 @@ reloc_addr\@:
+     .if \can_be_null
+         BRANCH_SYMBOL_CBZ \obj, \slow_lock
+     .endif
++    // Managed code passes the reference; null was tested above.
++    .if \can_be_null
++        DECODE_REF \obj
++    .endif
+ #ifdef VALUE_CLASSES_ARE_ENABLED
+     ldr w8, [\obj, #MIRROR_OBJECT_CLASS_OFFSET]
+     UNPOISON_HEAP_REF w8
+@@ -651,6 +700,10 @@ reloc_addr\@:
+     .if \can_be_null
+         BRANCH_SYMBOL_CBZ \obj, \slow_unlock
+     .endif
++    // Managed code passes the reference; null was tested above.
++    .if \can_be_null
++        DECODE_REF \obj
++    .endif
+ #ifdef VALUE_CLASSES_ARE_ENABLED
+     ldr w8, [\obj, #MIRROR_OBJECT_CLASS_OFFSET]
+     UNPOISON_HEAP_REF w8
+diff --git a/art/runtime/arch/arm64/fault_handler_arm64.cc b/art/runtime/arch/arm64/fault_handler_arm64.cc
+index f81ff74529eb35f8cb4a1bd23376fce6f44721d0..dfc6689ce855df054f3b78cde6e7a314801bfe03 100644
+--- a/art/runtime/arch/arm64/fault_handler_arm64.cc
++++ b/art/runtime/arch/arm64/fault_handler_arm64.cc
+@@ -19,6 +19,7 @@
+ #include "arch/arm64/faulting_slow_path_arm64.h"
+ #include "arch/instruction_set.h"
+ #include "art_method.h"
++#include "base/heap_reference.h"
+ #include "base/hex_dump.h"
+ #include "base/logging.h"  // For VLOG.
+ #include "base/macros.h"
+@@ -106,6 +107,13 @@ bool NullPointerHandler::Action([[maybe_unused]] int sig, siginfo_t* info, void*
+   // stay in sync.
+ 
+   uintptr_t fault_address = reinterpret_cast<uintptr_t>(info->si_addr);
++#ifdef ART_HEAP_BASE_RELATIVE
++  // A null reference decodes to the heap reference window's base, so the
++  // access lands on its guard page: take the offset from the base.
++  if (fault_address - HeapReferenceBase() < kHeapReferenceWindowSize) {
++    fault_address -= HeapReferenceBase();
++  }
++#endif
+   if (!IsValidFaultAddress(fault_address)) {
+     return false;
+   }
+diff --git a/art/runtime/arch/arm64/quick_entrypoints_arm64.S b/art/runtime/arch/arm64/quick_entrypoints_arm64.S
+index 8215fdb9e00304c727e40bf4fc30de4e02adde5f..e94c1515c3c1b7d285a41296e1073b7350b4a33e 100644
+--- a/art/runtime/arch/arm64/quick_entrypoints_arm64.S
++++ b/art/runtime/arch/arm64/quick_entrypoints_arm64.S
+@@ -521,6 +521,14 @@ SAVE_SIZE=8*8   // x4, x5, <padding>, x19, x20, x21, FP, LR saved.
+     cmp w10, #'F'
+     beq 3f
+ 
++#ifdef ART_HEAP_BASE_RELATIVE
++    // nterp returns the reference, the runtime's bridges the address.
++    cmp w10, #'L'
++    bne 4f
++    mov w0, w0
++    DECODE_REF_OR_NULL w0
++4:
++#endif
+     // Just store x0. Doesn't matter if it is 64 or 32 bits.
+     str x0, [x4]
+ 
+@@ -1095,6 +1103,7 @@ TWO_ARG_RUNTIME_EXCEPTION_FROM_SIGNAL_SAVE_EVERYTHING \
+ 
+ ENTRY art_quick_aput_obj
+     cbz x2, .Laput_obj_null
++    DECODE_REF x2                                      // x0 arrives decoded.
+ #if defined(USE_READ_BARRIER) && !defined(USE_BAKER_READ_BARRIER)
+     READ_BARRIER_SLOW x3, w3, x0, MIRROR_OBJECT_CLASS_OFFSET
+     READ_BARRIER_SLOW x3, w3, x3, MIRROR_CLASS_COMPONENT_TYPE_OFFSET
+diff --git a/art/runtime/fault_handler.cc b/art/runtime/fault_handler.cc
+index 9c5af2e85b42f11e093a9d2af8c727c88a29dfda..d037f14287bba8bb3825d2c8e17c45989a4028f0 100644
+--- a/art/runtime/fault_handler.cc
++++ b/art/runtime/fault_handler.cc
+@@ -173,6 +173,11 @@ void FaultManager::Init(bool use_sig_chain) {
+     };
+ 
+     AddSpecialSignalHandlerFn(SIGSEGV, &sa);
++#if defined(__APPLE__)
++    // Darwin reports an access to a mapped but protected page as SIGBUS.
++    sa.sc_sigaction = art_sigbus_handler;
++    AddSpecialSignalHandlerFn(SIGBUS, &sa);
++#endif
+     if (gUseUserfaultfd) {
+       sa.sc_sigaction = art_sigbus_handler;
+       AddSpecialSignalHandlerFn(SIGBUS, &sa);
+@@ -238,6 +243,9 @@ void FaultManager::Release() {
+   if (initialized_) {
+     if (use_sig_chain_) {
+       RemoveSpecialSignalHandlerFn(SIGSEGV, art_sigsegv_handler);
++#if defined(__APPLE__)
++      RemoveSpecialSignalHandlerFn(SIGBUS, art_sigbus_handler);
++#endif
+       if (gUseUserfaultfd) {
+         RemoveSpecialSignalHandlerFn(SIGBUS, art_sigbus_handler);
+         RemoveSpecialSignalHandlerFn(SIGSYS, art_sigsys_handler);
+@@ -351,6 +359,13 @@ bool FaultManager::HandleSigbusFault(int sig, siginfo_t* info, [[maybe_unused]]
+     MaybeSuspendFaster(this, info, context);
+     return true;
+   }
++#if defined(__APPLE__)
++  // Darwin raises SIGBUS where Linux raises SIGSEGV with SEGV_ACCERR, as for
++  // an implicit null check on the heap reference window's guard page.
++  if (HandleFault(SIGSEGV, info, context)) {
++    return true;
++  }
++#endif
+   for (const auto& handler : other_handlers_) {
+     if (handler->CanHandle(sig) && handler->Action(sig, info, context)) {
+       return true;
+diff --git a/art/runtime/interpreter/mterp/arm64ng/array.S b/art/runtime/interpreter/mterp/arm64ng/array.S
+index 3abdd12806eb22134b83ef9f75c452e5045886cf..95aed9f12aeddfab95a9445047230af1c35c33d7 100644
+--- a/art/runtime/interpreter/mterp/arm64ng/array.S
++++ b/art/runtime/interpreter/mterp/arm64ng/array.S
+@@ -9,21 +9,22 @@
+     lsr     w2, wINST, #8               // w2<- AA
+     FETCH_B w3, 1, 1                    // w3<- CC
+     GET_VREG w0, w9                     // w0<- vBB (array object)
++    DECODE_REF w0
+     GET_VREG w1, w3                     // w1<- vCC (requested index)
+     // Note: if x0 is null, this will be handled by our SIGSEGV handler.
+     ldr     w3, [x0, #MIRROR_ARRAY_LENGTH_OFFSET]    // w3<- arrayObj->length
+     add     x0, x0, w1, uxtw #$shift    // w0<- arrayObj + index*width
+     cmp     w1, w3                      // compare unsigned index, length
+     bcs     common_errArrayIndex        // index >= length, bail
++%   iget_opcode = re.sub("op_aget", "op_iget", opcode)
+ %   if wide:
+       ldr     x0, [x0, #$data_offset]   // x0<- vBB[vCC]
+       FETCH_ADVANCE_INST 2              // advance rPC, load rINST
+       SET_VREG_WIDE x0, w2
+ %   elif is_object:
+       $load   w0, [x0, #$data_offset]   // w0<- vBB[vCC]
+-      UNPOISON_HEAP_REF w0
++      UNPOISON_HEAP_REF_FOR_VREG w0
+       // Shorten the handler by using the code from `op_iget_object` slow path.
+-%     iget_opcode = re.sub("op_aget", "op_iget", opcode)
+       TEST_IF_MARKING \
+           .L${iget_opcode}_slow_path_mark_and_store_r0_to_vreg_r2_fetch_advance_2_dispatch
+       FETCH_ADVANCE_INST 2              // advance rPC, load rINST
+@@ -33,8 +34,8 @@
+       FETCH_ADVANCE_INST 2              // advance rPC, load rINST
+       SET_VREG w0, w2                   // vAA<- w0
+ %   pass
+-#ifdef USE_HEAP_POISONING
+-%   if is_object:
++#if defined(USE_HEAP_POISONING) || defined(ART_HEAP_BASE_RELATIVE)
++%   if is_object or wide:
+       b .L${iget_opcode}_slow_path_dispatch  // Dispatch would not fit in 64B.
+ %   else:
+       PREPARE_OPCODE_DISPATCH           // insert opcode to xIBASE
+@@ -75,6 +76,7 @@
+     lsr     w9, wINST, #8               // w9<- AA
+     FETCH_B w3, 1, 1                    // w3<- CC
+     GET_VREG w0, w2                     // w0<- vBB (array object)
++    DECODE_REF w0
+     GET_VREG w1, w3                     // w1<- vCC (requested index)
+     // Note: if x0 is null, this will be handled by our SIGSEGV handler.
+     ldr     w3, [x0, #MIRROR_ARRAY_LENGTH_OFFSET]     // w3<- arrayObj->length
+@@ -124,6 +126,7 @@
+     ubfx    w2, wINST, #8, #4           // w2<- A
+     GET_VREG w0, w1                     // w0<- vB (object ref)
+     cbz     w0, common_errNullObject    // bail if null
++    DECODE_REF w0
+     FETCH_ADVANCE_INST 1                // advance rPC, load rINST
+     ldr     w3, [x0, #MIRROR_ARRAY_LENGTH_OFFSET]    // w3<- array length
+     PREPARE_OPCODE_DISPATCH             // insert opcode to xIBASE
+@@ -138,6 +141,7 @@
+     lsr     w3, wINST, #8               // w3<- AA
+     orr     x0, x0, x1, lsl #16         // x0<- ssssssssBBBBbbbb
+     GET_VREG w1, w3                     // w1<- vAA (array object)
++    DECODE_REF_OR_NULL w1
+     add     x0, xPC, x0, lsl #1         // x0<- PC + ssssssssBBBBbbbb*2 (array data off.)
+     CALL_SYMBOL art_quick_handle_fill_data
+     FETCH_ADVANCE_INST 3                // advance rPC, load rINST
+diff --git a/art/runtime/interpreter/mterp/arm64ng/control_flow.S b/art/runtime/interpreter/mterp/arm64ng/control_flow.S
+index 6cdead5182388f95e49109e013ec6d50377462da..e200244914435158117c813a25014d58e4159188 100644
+--- a/art/runtime/interpreter/mterp/arm64ng/control_flow.S
++++ b/art/runtime/interpreter/mterp/arm64ng/control_flow.S
+@@ -291,6 +291,7 @@ ${target_label}:
+   EXPORT_PC
+   lsr      w2, wINST, #8               // r2<- AA
+   GET_VREG w0, w2                      // r0<- vAA (exception object)
++  DECODE_REF_OR_NULL w0
+   mov x1, xSELF
+   CALL_SYMBOL art_quick_deliver_exception
+   brk 0
+diff --git a/art/runtime/interpreter/mterp/arm64ng/invoke.S b/art/runtime/interpreter/mterp/arm64ng/invoke.S
+index f6747f17d6c91fa73928a40c499227b841ace800..044e546255d3f0186f1469dd2cb9e59297284956 100644
+--- a/art/runtime/interpreter/mterp/arm64ng/invoke.S
++++ b/art/runtime/interpreter/mterp/arm64ng/invoke.S
+@@ -85,7 +85,7 @@
+    FETCH wARGS, 2
+ %  get_receiver("w1", "wARGS", range)
+    // Note: if w1 is null, this will be handled by our SIGSEGV handler.
+-   ldr w2, [x1, #MIRROR_OBJECT_CLASS_OFFSET]
++   LOAD_OBJECT_CLASS w2, x1, w1
+    UNPOISON_HEAP_REF w2
+    // Test the first two bits of the fetched ArtMethod:
+    // - If the first bit is set, this is a method on j.l.Object
+@@ -98,7 +98,7 @@
+      ldr x0, [x2, w3, uxtw #3]
+      b NterpCommonInvokeInstanceRange
+ %  else:
+-#ifdef USE_HEAP_POISONING
++#if defined(USE_HEAP_POISONING) || defined(ART_HEAP_BASE_RELATIVE)
+      // The unpoisoning above means we need to use the LDR and branch in the
+      // slow path to keep the handler size 64B.
+      b .L${slow_path_edge_cases}_load_method_for_heap_poisoning
+@@ -123,7 +123,7 @@
+    ldrh w3, [xHIDDEN_ARG, #ART_METHOD_METHOD_INDEX_OFFSET]
+    and w3, w3, #ART_METHOD_IMT_MASK
+    ldr x2, [x2, #MIRROR_CLASS_IMT_PTR_OFFSET_64]
+-#ifdef USE_HEAP_POISONING
++#if defined(USE_HEAP_POISONING) || defined(ART_HEAP_BASE_RELATIVE)
+ .L${opcode}_edge_cases_load_method_for_heap_poisoning:
+ #endif
+    ldr x0, [x2, w3, uxtw #3]
+@@ -137,7 +137,7 @@
+    tbnz xHIDDEN_ARG, #1, .L${opcode}_edge_cases_jlObjectFinal
+    // Perform virtual call with the vtable index in bits 31:16 of xHIDDEN_ARG.
+    lsr ip, xHIDDEN_ARG, #16
+-   add w2, w2, #MIRROR_CLASS_VTABLE_OFFSET_64
++   add x2, x2, #MIRROR_CLASS_VTABLE_OFFSET_64
+    ldr x0, [x2, ip, lsl #3]
+ %  if range:
+      b NterpCommonInvokeInstanceRange
+@@ -197,13 +197,13 @@
+    FETCH wARGS, 2
+ %  get_receiver("w1", "wARGS", range)
+    // Note: if w1 is null, this will be handled by our SIGSEGV handler.
+-   ldr w0, [x1, #MIRROR_OBJECT_CLASS_OFFSET]
++   LOAD_OBJECT_CLASS w0, x1, w1
+    tbnz x2, #63, .L${opcode}_final
+    UNPOISON_HEAP_REF w0
+-   add w0, w0, #MIRROR_CLASS_VTABLE_OFFSET_64
++   add x0, x0, #MIRROR_CLASS_VTABLE_OFFSET_64
+    ldr x0, [x0, w2, uxtw #3]
+    b $helper
+-#ifndef USE_HEAP_POISONING
++#if !defined(USE_HEAP_POISONING) && !defined(ART_HEAP_BASE_RELATIVE)
+ .L${opcode}_final:
+    lsl x0, x2, #1
+    b $helper
+@@ -218,7 +218,7 @@
+    bl nterp_get_method
+    mov x2, x0
+    b .L${opcode}_resume
+-#ifdef USE_HEAP_POISONING
++#if defined(USE_HEAP_POISONING) || defined(ART_HEAP_BASE_RELATIVE)
+ .L${opcode}_final:
+    lsl x0, x2, #1
+    b $helper
+diff --git a/art/runtime/interpreter/mterp/arm64ng/main.S b/art/runtime/interpreter/mterp/arm64ng/main.S
+index 2056996b2fd9241bf64f48e0cf6d523f21f4178f..b2bcb115fc3ae6dfa63ca6196240ac97e7e0df2a 100644
+--- a/art/runtime/interpreter/mterp/arm64ng/main.S
++++ b/art/runtime/interpreter/mterp/arm64ng/main.S
+@@ -365,7 +365,36 @@
+ .endm
+ 
+ .macro TEST_IF_MARKING label
++    // With ART_HEAP_BASE_RELATIVE, x20 holds the heap reference base and
++    // nothing marks: there are no read barriers.
++#ifndef ART_HEAP_BASE_RELATIVE
+     cbnz wMR, \label
++#endif
++%   pass
++.endm
++
++#if defined(ART_HEAP_BASE_RELATIVE) && MIRROR_OBJECT_CLASS_OFFSET != 0
++#error "LOAD_OBJECT_CLASS needs the class at offset 0"
++#endif
++
++// Loads the class of the object whose reference is in \wObj. A null reference
++// faults on the heap window's guard page.
++.macro LOAD_OBJECT_CLASS wDest, xObj, wObj
++#ifdef ART_HEAP_BASE_RELATIVE
++    ldr \wDest, [x20, \wObj, uxtw]
++#else
++    ldr \wDest, [\xObj, #MIRROR_OBJECT_CLASS_OFFSET]
++#endif
++%   pass
++.endm
++
++// Unpoisons a reference that is only stored to a dex register: with
++// ART_HEAP_BASE_RELATIVE it is stored as loaded.
++.macro UNPOISON_HEAP_REF_FOR_VREG rRef
++#ifndef ART_HEAP_BASE_RELATIVE
++    UNPOISON_HEAP_REF \rRef
++#endif
++%   pass
+ .endm
+ 
+ .macro POISON_HEAP_REF_IF_OBJECT is_object, rRef
+@@ -376,7 +405,12 @@
+ 
+ .macro WRITE_BARRIER_NOT_NULL holder
+    ldr     ip, [xSELF, #THREAD_CARD_TABLE_OFFSET]
++#ifdef ART_HEAP_BASE_RELATIVE
++   add     ip2, x20, \holder, uxtw
++   lsr     ip2, ip2, #CARD_TABLE_CARD_SHIFT
++#else
+    lsr     wip2, \holder, #CARD_TABLE_CARD_SHIFT
++#endif
+    strb    wip, [ip, ip2]
+ .endm
+ 
+@@ -444,6 +478,7 @@
+     .else
+       ldr wDEXFILE, [x0, #ART_METHOD_DECLARING_CLASS_OFFSET]
+     .endif
++    DECODE_REF wDEXFILE
+     add \refs, \refs, wip2, uxth #2           // Add `4 * outs_size`.
+     sub ip, sp, \regs_ins, uxth #3            // Subtract `(2 * 4 * registers_size)` from SP.
+     and \refs, \refs, #(-__SIZEOF_POINTER__)  // \refs offset = 24 + (4 * outs_size) + padding1.
+@@ -1505,6 +1540,7 @@
+     // on art_quick_resolution_trampoline to always have a suspend point before
+     // calling back here.
+     ldr wip, [x0, #ART_METHOD_DECLARING_CLASS_OFFSET]
++    DECODE_REF wip
+     ldr wip2, [ip, #MIRROR_CLASS_STATUS_OFFSET]
+     lsr wip2, wip2, #MIRROR_CLASS_STATUS_SHIFT
+     cmp wip2, #MIRROR_CLASS_STATUS_VISIBLY_INITIALIZED
+diff --git a/art/runtime/interpreter/mterp/arm64ng/object.S b/art/runtime/interpreter/mterp/arm64ng/object.S
+index fe9089237feaa4e5c37858a653cc2603968872c5..7ea34a1dcd61affd32db081dc3e2125e377377e5 100644
+--- a/art/runtime/interpreter/mterp/arm64ng/object.S
++++ b/art/runtime/interpreter/mterp/arm64ng/object.S
+@@ -8,6 +8,7 @@
+    lsr     w2, wINST, #8               // w2<- A
+    GET_VREG w0, w2                     // w0<- vA (object)
+    cbz     w0, .L${opcode}_next
++   DECODE_REF w0
+    ldr     w2, [x0, #MIRROR_OBJECT_CLASS_OFFSET]
+    UNPOISON_HEAP_REF w2
+    // Fast path: do a comparison without read barrier.
+@@ -83,6 +84,7 @@
+    lsr     w2, wINST, #12              // w2<- B
+    GET_VREG w0, w2                     // w0<- vB (object)
+    cbz     w0, .L${check_hierarchy}_store_result
++   DECODE_REF w0
+    ldr     w2, [x0, #MIRROR_OBJECT_CLASS_OFFSET]
+    UNPOISON_HEAP_REF w2
+    // Fast path: do a comparison without read barrier.
+@@ -173,20 +175,21 @@
+    GET_VREG w3, w2                     // w3<- object we're operating on
+    ubfx    w2, wINST, #8, #4           // w2<- A
+    cbz     w3, common_errNullObject    // object was null
++   DECODE_REF w3
+ %  if wide:
+      $load   x0, [x3, x0]
+      SET_VREG_WIDE x0, w2              // fp[A] <- value
+ %  elif is_object:
+      $load   w0, [x3, x0]
+-     UNPOISON_HEAP_REF w0
++     UNPOISON_HEAP_REF_FOR_VREG w0
+      TEST_IF_MARKING .L${opcode}_slow_path_mark_and_store_r0_to_vreg_r2_fetch_advance_2_dispatch
+      SET_VREG_OBJECT w0, w2            // fp[A] <- value
+ %  else:
+      $load   w0, [x3, x0]
+      SET_VREG w0, w2                   // fp[A] <- value
+    FETCH_ADVANCE_INST 2
+-#ifdef USE_HEAP_POISONING
+-%  if is_object:
++#if defined(USE_HEAP_POISONING) || defined(ART_HEAP_BASE_RELATIVE)
++%  if is_object or wide:
+      b .L${opcode}_slow_path_dispatch  // Dispatch would not fit in 64B.
+ %  else:
+      PREPARE_OPCODE_DISPATCH
+@@ -205,6 +208,7 @@
+    // We don't do a read barrier for faster execution.
+    // See comment in `NterpGetLocalInstanceFieldInternal`.
+    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++   DECODE_REF w0
+    mov     x1, xPC
+    CALL_SYMBOL NterpGetLocalInstanceField
+    TEST_BRANCH_ZERO w0, 31, .L${opcode}_resume
+@@ -225,13 +229,14 @@
+    GET_VREG w3, w2                     // w3<- object we're operating on
+    ubfx    w2, wINST, #8, #4           // w2<- A
+    cbz     w3, common_errNullObject    // object was null
++   DECODE_REF w3
+    add     x3, x3, x0
+ %  if wide:
+      $volatile_load x0, [x3]
+      SET_VREG_WIDE x0, w2              // fp[A] <- value
+ %  elif is_object:
+      $volatile_load w0, [x3]
+-     UNPOISON_HEAP_REF w0
++     UNPOISON_HEAP_REF_FOR_VREG w0
+      TEST_IF_MARKING .L${opcode}_slow_path_mark_and_store_r0_to_vreg_r2_fetch_advance_2_dispatch
+    // `new-array` handler jumps here to shorten the code.
+ .L${opcode}_slow_path_store_r0_to_vreg_r2_fetch_advance_2_dispatch:
+@@ -282,6 +287,7 @@
+ %  else:
+      GET_VREG w1, w1                   // w1 <- v[A]
+    cbz w2, common_errNullObject
++   DECODE_REF w2
+ %  if wide:
+      $store  x1, [x2, x0]
+ %  elif is_object:
+@@ -301,6 +307,7 @@
+    // We don't do a read barrier for faster execution.
+    // See comment in `NterpGetLocalInstanceFieldInternal`.
+    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++   DECODE_REF w0
+    mov     x1, xPC
+ %  if is_object:
+      CALL_SYMBOL NterpGetLocalInstanceFieldForIPutObject
+@@ -328,6 +335,7 @@
+ %  else:
+      GET_VREG w1, w1                   // w1 <- v[A]
+    cbz     w2, common_errNullObject
++   DECODE_REF w2
+    add     x3, x2, x0
+ %  if wide:
+      $volatile_store x1, [x3]
+@@ -370,6 +378,7 @@
+ .L${opcode}_resume:
+    sxtw    x1, w0
+    lsr     x0, x0, #32
++   DECODE_REF w0
+    lsr     w2, wINST, #8               // w2 <- A
+    TEST_IF_MARKING .L${opcode}_read_barrier
+ .L${opcode}_resume_after_read_barrier:
+@@ -378,7 +387,7 @@
+      SET_VREG_WIDE x0, w2              // fp[A] <- value
+ %  elif is_object:
+      $load   w0, [x0, x1]
+-     UNPOISON_HEAP_REF w0
++     UNPOISON_HEAP_REF_FOR_VREG w0
+      // No need to check the marking register, we know it's not set here.
+ .L${opcode}_after_reference_load:
+      SET_VREG_OBJECT w0, w2            // fp[A] <- value
+@@ -396,6 +405,7 @@
+    // We don't do a read barrier for faster execution.
+    // See comment in `NterpGetLocalStaticFieldInternal`.
+    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++   DECODE_REF w0
+    mov     x1, xPC
+    CALL_SYMBOL NterpGetLocalStaticField
+    cbnz    x0, .L${opcode}_resume
+@@ -409,6 +419,7 @@
+    TEST_BRANCH_ZERO x0, 31, .L${opcode}_resume
+    sxtw    x1, w0
+    lsr     x0, x0, #32
++   DECODE_REF w0
+    CLEAR_VOLATILE_MARKER w1
+    lsr     w2, wINST, #8               // w2 <- A
+    TEST_IF_MARKING .L${opcode}_slow_path_read_barrier
+@@ -419,7 +430,7 @@
+      SET_VREG_WIDE x0, w2              // fp[A] <- value
+ %  elif is_object:
+      $volatile_load w0, [x0]
+-     UNPOISON_HEAP_REF w0
++     UNPOISON_HEAP_REF_FOR_VREG w0
+      TEST_IF_MARKING .L${opcode}_mark_after_load
+      SET_VREG_OBJECT w0, w2            // fp[A] <- value
+ %  else:
+@@ -471,6 +482,7 @@
+ .L${opcode}_resume:
+    sxtw    x1, w0
+    lsr     x0, x0, #32
++   DECODE_REF w0
+    TEST_IF_MARKING .L${opcode}_read_barrier
+ .L${opcode}_resume_after_read_barrier:
+ %  if wide:
+@@ -499,6 +511,7 @@
+    // We don't do a read barrier for faster execution.
+    // See comment in `NterpGetLocalStaticFieldInternal`.
+    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++   DECODE_REF w0
+    mov     x1, xPC
+ %  if is_object:
+      CALL_SYMBOL NterpGetLocalStaticFieldForSPutObject
+@@ -518,6 +531,7 @@
+    TEST_BRANCH_ZERO x0, 31, .L${opcode}_resume
+    sxtw    x1, w0
+    lsr     x0, x0, #32
++   DECODE_REF w0
+    CLEAR_VOLATILE_MARKER w1
+    TEST_IF_MARKING .L${opcode}_slow_path_read_barrier
+ .L${opcode}_slow_path_resume_after_read_barrier:
+diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
+index 055b6de70d83e62caaf14105f9c325043df3ee94..b6837b6f891e04907b867994087bd2e7a610c185 100644
+--- a/art/runtime/interpreter/mterp/nterp.cc
++++ b/art/runtime/interpreter/mterp/nterp.cc
+@@ -63,11 +63,6 @@ uintptr_t nterp_op_aget_start() {
+ #endif
+ 
+ bool IsNterpSupported() {
+-#if defined(__APPLE__)
+-  // Not yet: nterp's handlers use heap references as raw addresses, and the
+-  // Darwin heap lives in a window above 4 GiB.
+-  return false;
+-#else
+   switch (kRuntimeQuickCodeISA) {
+     case InstructionSet::kArm:
+     case InstructionSet::kThumb2:
+@@ -81,7 +76,6 @@ bool IsNterpSupported() {
+     default:
+       return false;
+   }
+-#endif
+ }
+ 
+ bool CanRuntimeUseNterp() REQUIRES_SHARED(Locks::mutator_lock_) {
+@@ -1001,7 +995,7 @@ static mirror::Object* DoFilledNewArray(Thread* self,
+       new_array->AsIntArray()->SetWithoutChecks</* kTransactionActive= */ false>(i, regs[src_reg]);
+     } else {
+       new_array->AsObjectArray<mirror::Object>()->SetWithoutChecks</* kTransactionActive= */ false>(
+-          i, reinterpret_cast<mirror::Object*>(regs[src_reg]));
++          i, DecodeHeapReference<mirror::Object>(regs[src_reg]));
+     }
+   }
+   return new_array.Ptr();

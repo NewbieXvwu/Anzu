@@ -26,14 +26,16 @@ cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/art && ctest --test-dir build/art
 ```
 
-The hello world test (`darwin-dalvikvm-hello`) runs against the ART, i18n
-and Conscrypt APEXes unpacked under `$ANZU_IMAGE_ROOTFS/apex` and needs
-`javac` and Android's `d8`; without them it is skipped.
+The `darwin-dalvikvm-*` tests compile `darwin/tests/java/Hello.java` and
+`Opcodes.java`, run each with the switch interpreter and with nterp, and
+check the output; `Opcodes` must match the JVM's exactly. They run against the ART, i18n and
+Conscrypt APEXes unpacked under `$ANZU_IMAGE_ROOTFS/apex` and need a JDK
+and Android's `d8`; without them they are skipped.
 
 The runtime keeps its managed heap in a 4 GiB window above the low 4 GiB
-that Darwin leaves unmapped, runs the switch interpreter only, and builds
-without a boot image. nterp's handlers are generated from their templates
-and linked into `libart`, but not used yet.
+that Darwin leaves unmapped, so heap references are offsets from the
+window's base, which nterp and the arm64 entrypoints keep in `x20`. It
+builds without a boot image.
 
 ## Licence
 
