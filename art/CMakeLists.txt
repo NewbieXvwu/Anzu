@@ -187,6 +187,8 @@ set_target_properties(art_runtime PROPERTIES OUTPUT_NAME art)
 target_link_options(art_runtime PRIVATE "LINKER:-U,___hwasan_tag_pointer"
   "LINKER:-U,___hwasan_handle_longjmp" "LINKER:-U,_android_handle_signal")
 
+include(cmake/CoreNative.cmake)
+
 enable_testing()
 add_executable(art-platform-test "${DARWIN}/tests/platform_test.cc" "${DARWIN}/platform/futex_darwin.cc")
 target_compile_definitions(art-platform-test PRIVATE ART_APPLE_FUTEX_TESTING=1)
