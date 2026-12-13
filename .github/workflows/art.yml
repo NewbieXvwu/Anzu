@@ -1,19 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Fetches the pinned Android sources for ART and applies art/patches, so a
-# series that no longer applies fails here, then builds libart on arm64 macOS
-# and runs the Darwin tests.
+# series that no longer applies fails here, then builds libart and the core
+# native libraries on arm64 macOS and runs the Darwin tests, including a Java
+# hello world on the boot classpath of the AOSP build the sources come from.
 name: art
 
 on:
   push:
     branches: [main]
-    paths: ['art/**', 'tools/fetch-art-sources.py', '.github/workflows/art.yml']
+    paths: ['art/**', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
   pull_request:
-    paths: ['art/**', 'tools/fetch-art-sources.py', '.github/workflows/art.yml']
+    paths: ['art/**', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer push to the same branch supersedes a run still waiting for macOS
+# runners.
+concurrency:
+  group: art-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   sources:
@@ -28,7 +35,38 @@ jobs:
           python3 tools/fetch-art-sources.py export
           git diff --exit-code -- art/patches
 
+  boot-root:
+    # The boot classpath and ICU data from the AOSP build the sources are
+    # pinned to, unpacked with debugfs on Linux and cached for macOS.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/boot-root
+          key: boot-root-aosp-${{ hashFiles('tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+      - name: Fetch the ART, i18n and Conscrypt APEXes
+        if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        run: |
+          tools/fetch-system-image.py --source aosp \
+            --apex com.android.art --apex com.android.i18n --apex com.android.conscrypt \
+            --only system/apex/com.android.art.apex --only system/apex/com.android.i18n.apex \
+            --only system/apex/com.android.conscrypt.apex --out work/images/boot
+          for apex in com.android.art com.android.i18n com.android.conscrypt; do
+            mkdir -p work/boot-root/apex/$apex
+            cp -R work/images/boot/rootfs/apex/$apex/javalib work/boot-root/apex/$apex/
+            if [ -d work/images/boot/rootfs/apex/$apex/etc ]; then
+              cp -R work/images/boot/rootfs/apex/$apex/etc work/boot-root/apex/$apex/
+            fi
+          done
+          find work/boot-root -type f | sort
+
   macos:
+    needs: boot-root
     strategy:
       fail-fast: false
       matrix:
@@ -37,13 +75,50 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/boot-root
+          key: boot-root-aosp-${{ hashFiles('tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - name: Fetch sources and apply patches
         run: python3 tools/fetch-art-sources.py fetch --out work/art-src
-      - name: Install Ninja
-        run: command -v ninja || brew install ninja
+      - name: Install Ninja and ccache
+        run: |
+          command -v ninja || brew install ninja
+          command -v ccache || brew install ccache
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-art-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: ccache-art-${{ matrix.os }}-
       - name: Configure
-        run: cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: |
+          cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
-        run: cmake --build build/art -- -k 0
+        env:
+          CCACHE_MAXSIZE: 2G
+        run: |
+          cmake --build build/art -- -k 0
+          ccache --show-stats
+      # Saved even when the build or a test fails, so the next run reuses it.
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-art-${{ matrix.os }}-${{ github.sha }}
       - name: Test
-        run: ctest --test-dir build/art --output-on-failure --timeout 60
+        env:
+          ANZU_IMAGE_ROOTFS: ${{ github.workspace }}/work/boot-root
+          ANZU_HELLO_REQUIRED: '1'
+        run: |
+          ls -d "$ANDROID_HOME"/build-tools/* || true
+          ctest --test-dir build/art --output-on-failure --timeout 120
+      - name: Show the hello world output
+        if: always()
+        run: cat build/art/hello/dalvikvm.log || true

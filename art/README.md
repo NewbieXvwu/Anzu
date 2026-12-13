@@ -12,17 +12,23 @@ directory holds what turns Android's own sources into that program.
   `tools/fetch-art-sources.py export` regenerates the series. Never edit a
   patch by hand.
 - `darwin/` holds Darwin implementations that have no Android counterpart:
-  futexes, the palette, a stand-in for libunwindstack, and libcore's Darwin
-  adapters.
+  futexes, per-thread nice values, the palette, a stand-in for
+  libunwindstack, and libcore's Darwin adapters.
 
-`CMakeLists.txt` builds `libart.dylib` and the Darwin tests from the
-fetched sources on arm64 macOS; it reads `Android.bp` for source lists and
-takes aconfig flag values from the pinned build's release configuration:
+`CMakeLists.txt` builds `libart.dylib`, the native libraries the boot
+classpath loads (ICU, BoringSSL, expat, libcore's), `dalvikvm` and the
+Darwin tests from the fetched sources on arm64 macOS; it reads `Android.bp`
+for source lists and takes aconfig flag values from the pinned build's
+release configuration:
 
 ```sh
 cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/art && ctest --test-dir build/art
 ```
+
+The hello world test (`darwin-dalvikvm-hello`) runs against the ART, i18n
+and Conscrypt APEXes unpacked under `$ANZU_IMAGE_ROOTFS/apex` and needs
+`javac` and Android's `d8`; without them it is skipped.
 
 The runtime keeps its managed heap in a 4 GiB window above the low 4 GiB
 that Darwin leaves unmapped, runs the switch interpreter only, and builds
