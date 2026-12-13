@@ -16,7 +16,7 @@ use anzu_elf::{ElfReport, Linkage};
 
 const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...
        anzu translate [--tp stub|sme] ELF -o IMAGE
-       anzu run IMAGE [ARGS...]";
+       anzu run [--root DIR] IMAGE [ARGS...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -78,7 +78,18 @@ fn translate(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(target_vendor = "apple")]
-fn run(args: &[String]) -> String {
+fn run(mut args: &[String]) -> String {
+    let mut root = None;
+    if args.first().map(String::as_str) == Some("--root") {
+        let Some(dir) = args.get(1) else {
+            return USAGE.into();
+        };
+        root = match std::fs::canonicalize(dir) {
+            Ok(p) => Some(p),
+            Err(e) => return format!("{dir}: {e}"),
+        };
+        args = &args[2..];
+    }
     let Some(image) = args.first() else {
         return USAGE.into();
     };
@@ -98,7 +109,7 @@ fn run(args: &[String]) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    match anzu_runtime::darwin::run(image, &argv, &env) {
+    match anzu_runtime::darwin::run(image, &argv, &env, root.as_deref()) {
         Ok(never) => match never {},
         Err(e) => e,
     }

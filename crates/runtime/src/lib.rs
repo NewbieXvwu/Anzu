@@ -10,6 +10,7 @@
 pub mod errno;
 pub mod stack;
 pub mod uname;
+pub mod vfs;
 
 #[cfg(target_vendor = "apple")]
 pub mod darwin;

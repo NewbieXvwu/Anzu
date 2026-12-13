@@ -60,3 +60,29 @@ image in which a `tpidr_el0` access remains. The runtime refuses to run a
 
 Stubs are reached with `b`, so a code segment and the stubs must be within
 128 MiB of each other.
+
+## Libraries and the file system (M2)
+
+`linker64` loads every dynamic program and library itself, from files, with
+`mmap`. Darwin will not execute pages of an unsigned file, so the guest's
+file system shows translated ELF files and the runtime serves their
+executable pages from signed images.
+
+- **Translated tree.** `anzu translate --tree ROOT -o OUT` translates every
+  ELF file under `ROOT` that has executable code into two files:
+  `OUT/elf/PATH`, the ELF the guest sees, and `OUT/image/PATH.anzu`, its
+  Mach-O image. The guest ELF is the original with code rewritten and two
+  more `PT_LOAD`s after the others, the stubs (`r-x`) and the slots
+  (`rw-`), so `linker64`'s address-space reservation covers them; its
+  program header table moves to the start of the stub segment.
+- **Root.** `anzu run --root ROOT --translated OUT` makes `ROOT` the guest's
+  `/`. A path resolves inside the root, absolute symbolic links included,
+  and a translated file in `OUT/elf` shadows the original. `/dev/null`,
+  `/dev/zero`, `/dev/random` and `/dev/urandom` are the host's.
+- **Mapping.** A guest `mmap` of a translated ELF with `PROT_EXEC` maps the
+  same range of its image instead, after registering the image's signature;
+  every other mapping comes from the guest ELF. When the stub segment is
+  mapped, the runtime fills its slots.
+- **Start.** For a dynamic program the runtime maps the program and its
+  `PT_INTERP` the way Linux does and enters the interpreter with `AT_BASE`
+  set; a static program is entered directly.

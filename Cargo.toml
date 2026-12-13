@@ -18,6 +18,7 @@ anzu-runtime = { path = "crates/runtime" }
 anzu-translate = { path = "crates/translate" }
 libc = "0.2"
 mach2 = "0.6"
+tempfile = "3"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 
 [workspace.lints.rust]
