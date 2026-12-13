@@ -8,10 +8,19 @@
       "name": "platform/art",
       "revision": "17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2"
     },
+    "build/release": {
+      "paths": [
+        "release_configs",
+        "aconfig"
+      ],
+      "name": "platform/build/release",
+      "revision": "1dd4bb079b8d31788dded6bb16758b868944e225"
+    },
     "libcore": {
       "paths": [
         "luni/src/main/native",
-        "ojluni/src/main/native"
+        "ojluni/src/main/native",
+        "libcore.aconfig"
       ],
       "name": "platform/libcore",
       "revision": "ede156937d5b3214b33b6089dcf908d3003262ad"
@@ -108,6 +117,26 @@
       ],
       "name": "platform/external/icu",
       "revision": "1e7e33d3e9d275174ee05ff172ad48c88b710106"
+    },
+    "bionic": {
+      "paths": [
+        "libc/include/elf.h",
+        "libc/include/bits/elf_common.h",
+        "libc/kernel/uapi/linux/elf.h",
+        "libc/kernel/uapi/linux/elf-em.h",
+        "libc/kernel/uapi/linux/membarrier.h",
+        "libc/kernel/uapi/linux/userfaultfd.h"
+      ],
+      "name": "platform/bionic",
+      "revision": "1e1721d77f0129d8c097bc7a745c65cece499ae1"
+    },
+    "external/tinyxml2": {
+      "paths": [
+        "tinyxml2.h",
+        "tinyxml2.cpp"
+      ],
+      "name": "platform/external/tinyxml2",
+      "revision": "b36bcc562b3388f9df6aa70a85f9ef8b183f90ab"
     }
   }
 }
