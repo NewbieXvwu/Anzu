@@ -1,0 +1,15 @@
+[package]
+name = "anzu-image"
+description = "The Mach-O image format the translator writes and the runtime loads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+object = { workspace = true, features = ["macho"] }
+
+[lints]
+workspace = true

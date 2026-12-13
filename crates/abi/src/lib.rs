@@ -5,6 +5,8 @@
 //! Definitions come from bionic's cleaned kernel UAPI headers, never from the
 //! kernel tree (see CONTRIBUTING.md).
 
+pub mod auxv;
+pub mod errno;
 mod syscalls;
 
 pub use syscalls::{TABLE as SYSCALLS, nr};

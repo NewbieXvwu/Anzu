@@ -13,6 +13,9 @@ publish = false
 [workspace.dependencies]
 anzu-abi = { path = "crates/abi" }
 anzu-elf = { path = "crates/elf" }
+anzu-image = { path = "crates/image" }
+anzu-runtime = { path = "crates/runtime" }
+anzu-translate = { path = "crates/translate" }
 libc = "0.2"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 

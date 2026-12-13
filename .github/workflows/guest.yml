@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds the guest test programs, checks them under qemu-user (real Linux
+# semantics) and runs them translated on arm64 macOS.
+name: guest
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: CLANG="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" tests/guest/build.sh target/guest
+      - name: Check under qemu-user
+        timeout-minutes: 5
+        run: |
+          sudo apt-get install -y -q qemu-user >/dev/null
+          set +e
+          qemu-aarch64 -p 16384 -0 hello target/guest/hello one "two words" > target/guest/hello.qemu
+          code=$?
+          set -e
+          diff -u tests/guest/hello.expected target/guest/hello.qemu
+          test "$code" = 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest
+          path: target/guest/hello
+
+  macos:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: target/guest
+      - run: cargo build -p anzu-cli
+      - name: Run translated programs
+        timeout-minutes: 5
+        run: tests/guest/check.sh target/debug/anzu target/guest
