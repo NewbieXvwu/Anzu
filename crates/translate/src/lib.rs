@@ -61,9 +61,11 @@ pub struct Stats {
     pub stub_bytes: u64,
 }
 
-/// A translated image and what the translation did.
+/// A translated image, the ELF file the guest sees in its place, and what
+/// the translation did.
 pub struct Translation {
     pub image: Vec<u8>,
+    pub elf: Vec<u8>,
     pub info: Info,
     pub stats: Stats,
 }
@@ -186,6 +188,36 @@ impl Stubs {
     }
 }
 
+/// Size of an ELF64 program header.
+const PHENT: usize = 56;
+
+struct Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+impl Phdr {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.p_type.to_le_bytes());
+        out.extend_from_slice(&self.p_flags.to_le_bytes());
+        for v in [
+            self.p_offset,
+            self.p_vaddr,
+            self.p_vaddr, // p_paddr
+            self.p_filesz,
+            self.p_memsz,
+            self.p_align,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
 fn vm_prot(flags: u32) -> u32 {
     let mut p = 0;
     if flags & elf::PF_R.0 != 0 {
@@ -217,8 +249,11 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         ));
     }
 
+    if usize::from(header.e_phentsize(endian)) != PHENT {
+        return Err(Error::Unsupported("unexpected program header size".into()));
+    }
     let mut loads = Vec::new();
-    let mut phdr = None;
+    let mut phdr_entry = None;
     for ph in file.elf_program_headers() {
         match ph.p_type(endian) {
             elf::PT_LOAD => loads.push(Load {
@@ -228,7 +263,7 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
                 memsz: ph.p_memsz(endian),
                 flags: ph.p_flags(endian).0,
             }),
-            elf::PT_PHDR => phdr = Some(ph.p_vaddr(endian)),
+            elf::PT_PHDR => phdr_entry = Some(ph.p_vaddr(endian)),
             _ => {}
         }
     }
@@ -254,14 +289,6 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     }
     let elf_base = page_down(loads[0].vaddr);
     let elf_end = prev_end;
-    let phoff = header.e_phoff(endian);
-    let phdr = phdr.or_else(|| {
-        loads
-            .iter()
-            .find(|l| (l.offset..l.offset + l.filesz).contains(&phoff))
-            .map(|l| l.vaddr + (phoff - l.offset))
-    });
-
     // Code to scan: sections marked executable, or whole executable segments
     // when the file has no section headers.
     let mut code: Vec<(u64, u64)> = Vec::new();
@@ -320,8 +347,16 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             v += 4;
         }
     }
-    // The longest stub is 7 instructions.
-    let stub_size = page_up((sites.len() as u64 * 28).max(4));
+    // The stub segment: the stubs (7 instructions at most each), then the
+    // guest ELF's program header table, which gains two load segments and,
+    // if it had none, a PT_PHDR.
+    let old_phnum = header.e_phnum(endian) as usize;
+    let old_phoff = header.e_phoff(endian) as usize;
+    let has_pt_phdr = phdr_entry.is_some();
+    let phnum = old_phnum + 2 + usize::from(!has_pt_phdr);
+    let ph_rel = (sites.len() as u64 * 28).next_multiple_of(8);
+    let ph_size = (phnum * PHENT) as u64;
+    let stub_size = page_up(ph_rel + ph_size);
     stubs.slots = stubs_base + stub_size;
 
     let mut stats = Stats::default();
@@ -382,23 +417,101 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         return Err(Error::TpidrEl0Left(stubs_base + 4 * i as u64));
     }
 
+    // The guest ELF is the original file with code rewritten, then the stub
+    // segment and the slot segment, each on its own file page. Its header
+    // points at the moved program header table, in the image too.
+    let stubs_off = page_up(data.len() as u64);
+    let slots_off = page_up(stubs_off + ph_rel + ph_size);
+    let mut guest_loads = guest.segments;
+    for (l, bytes) in &mut guest_loads {
+        if page_down(l.offset) == 0 && bytes.len() >= 64 {
+            // e_phoff (offset 32) and e_phnum (offset 56).
+            bytes[32..40].copy_from_slice(&(stubs_off + ph_rel).to_le_bytes());
+            bytes[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+        }
+    }
     let mut segments = Vec::new();
-    for (i, (l, bytes)) in guest.segments.into_iter().enumerate() {
+    for (i, (l, bytes)) in guest_loads.iter().enumerate() {
         let vmaddr = page_down(l.vaddr) - elf_base + GUEST_OFFSET;
         segments.push(Segment {
             name: format!("__ELF{i}"),
             vmaddr,
             vmsize: page_up(l.vaddr + l.memsz) - page_down(l.vaddr),
             prot: vm_prot(l.flags),
-            data: bytes,
+            data: bytes.clone(),
         });
     }
+    let mut elf_out = data.to_vec();
+    for (l, bytes) in &guest_loads {
+        let start = page_down(l.offset) as usize;
+        elf_out[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+    let stubs_vaddr = elf_end;
+    let slots_vaddr = elf_end + stub_size;
+    let raw_phdr = |i: usize| &data[old_phoff + i * PHENT..old_phoff + (i + 1) * PHENT];
+    let new_phdr_entry = Phdr {
+        p_type: elf::PT_PHDR.0,
+        p_flags: elf::PF_R.0,
+        p_offset: stubs_off + ph_rel,
+        p_vaddr: stubs_vaddr + ph_rel,
+        p_filesz: ph_size,
+        p_memsz: ph_size,
+        p_align: 8,
+    };
+    let mut table: Vec<u8> = Vec::with_capacity(ph_size as usize);
+    if !has_pt_phdr {
+        new_phdr_entry.write(&mut table);
+    }
+    let last_load = (0..old_phnum)
+        .rfind(|&i| u32::from_le_bytes(raw_phdr(i)[..4].try_into().unwrap()) == elf::PT_LOAD.0)
+        .expect("a load segment");
+    for i in 0..old_phnum {
+        let raw = raw_phdr(i);
+        if u32::from_le_bytes(raw[..4].try_into().unwrap()) == elf::PT_PHDR.0 {
+            new_phdr_entry.write(&mut table);
+        } else {
+            table.extend_from_slice(raw);
+        }
+        if i == last_load {
+            Phdr {
+                p_type: elf::PT_LOAD.0,
+                p_flags: elf::PF_R.0 | elf::PF_X.0,
+                p_offset: stubs_off,
+                p_vaddr: stubs_vaddr,
+                p_filesz: ph_rel + ph_size,
+                p_memsz: ph_rel + ph_size,
+                p_align: PAGE,
+            }
+            .write(&mut table);
+            Phdr {
+                p_type: elf::PT_LOAD.0,
+                p_flags: elf::PF_R.0 | elf::PF_W.0,
+                p_offset: slots_off,
+                p_vaddr: slots_vaddr,
+                p_filesz: slot::SIZE,
+                p_memsz: slot::SIZE,
+                p_align: PAGE,
+            }
+            .write(&mut table);
+        }
+    }
+    debug_assert_eq!(table.len() as u64, ph_size);
+    let mut stub_bytes: Vec<u8> = stubs.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    stub_bytes.resize(ph_rel as usize, 0);
+    stub_bytes.extend_from_slice(&table);
+    elf_out.resize(stubs_off as usize, 0);
+    elf_out.extend_from_slice(&stub_bytes);
+    elf_out.resize((slots_off + slot::SIZE) as usize, 0);
+    // e_phoff (offset 32) and e_phnum (offset 56) of the ELF header.
+    elf_out[32..40].copy_from_slice(&(stubs_off + ph_rel).to_le_bytes());
+    elf_out[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+
     segments.push(Segment {
         name: "__ANZU_STUBS".into(),
         vmaddr: stubs_base,
         vmsize: stub_size,
         prot: prot::READ | prot::EXECUTE,
-        data: stubs.words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        data: stub_bytes,
     });
     segments.push(Segment {
         name: "__ANZU_DATA".into(),
@@ -414,13 +527,18 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         elf_base,
         elf_end,
         entry: header.e_entry(endian),
-        phdr: phdr.unwrap_or(0),
-        phnum: header.e_phnum(endian),
-        phent: header.e_phentsize(endian),
+        phdr: stubs_vaddr + ph_rel,
+        phnum: phnum as u16,
+        phent: PHENT as u16,
         slots: stubs.slots,
     };
     let image = anzu_image::write(&info, &segments).map_err(Error::Image)?;
-    Ok(Translation { image, info, stats })
+    Ok(Translation {
+        image,
+        elf: elf_out,
+        info,
+        stats,
+    })
 }
 
 #[cfg(test)]
@@ -501,7 +619,9 @@ mod tests {
         let image = anzu_image::read(&t.image).unwrap();
         assert_eq!(image.info, t.info);
         assert_eq!(t.info.entry, BASE + CODE_AT);
-        assert_eq!(t.info.phdr, BASE + 0x40);
+        // The program header table moved behind the stubs.
+        assert_eq!(t.info.phdr, t.info.elf_end + 4 * 28);
+        assert_eq!(t.info.phnum, 4);
         let text = &image.segments[0];
         let stubs = image
             .segments
@@ -531,6 +651,48 @@ mod tests {
         // The slot loads point at __ANZU_DATA.
         assert_eq!(t.info.slots, stubs.vmaddr + PAGE);
         assert!(code.iter().chain(&s).all(|&w| !a64::is_tpidr_el0_access(w)));
+    }
+
+    /// The guest ELF loads like the original plus the stub and slot
+    /// segments, with the same bytes as the image.
+    #[test]
+    fn guest_elf() {
+        let t = translate(&exec_with_code(&CODE), TpMode::Stub).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let file = object::read::elf::ElfFile64::<object::LittleEndian>::parse(&*t.elf).unwrap();
+        let e = object::LittleEndian;
+        let phdrs = file.elf_program_headers();
+        let kinds: Vec<u32> = phdrs.iter().map(|p| p.p_type(e).0).collect();
+        assert_eq!(
+            kinds,
+            [
+                elf::PT_PHDR.0,
+                elf::PT_LOAD.0,
+                elf::PT_LOAD.0,
+                elf::PT_LOAD.0
+            ]
+        );
+        assert_eq!(phdrs[0].p_vaddr(e), t.info.phdr);
+        assert_eq!(phdrs[0].p_offset(e), file.elf_header().e_phoff(e));
+        for (ph, seg) in phdrs[1..].iter().zip(&image.segments) {
+            let off = ph.p_offset(e) as usize;
+            let data = &t.image[seg.fileoff as usize..(seg.fileoff + seg.filesize) as usize];
+            let len = (ph.p_filesz(e) as usize).min(data.len());
+            let base = page_down(ph.p_vaddr(e)) - t.info.elf_base + GUEST_OFFSET;
+            assert_eq!(base, seg.vmaddr, "{}", seg.name);
+            let skew = (ph.p_vaddr(e) - page_down(ph.p_vaddr(e))) as usize;
+            assert_eq!(
+                &t.elf[off..off + len],
+                &data[skew..skew + len],
+                "{}",
+                seg.name
+            );
+        }
+        assert_eq!(phdrs[2].p_vaddr(e), t.info.elf_end);
+        assert_eq!(
+            phdrs[3].p_vaddr(e) - t.info.elf_base + GUEST_OFFSET,
+            t.info.slots
+        );
     }
 
     #[test]
