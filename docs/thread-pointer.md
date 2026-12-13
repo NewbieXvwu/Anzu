@@ -122,8 +122,9 @@ After rewriting, the loader scans every instruction it emits and fails the
 build if any `mrs` or `msr` of `TPIDR_EL0` (`S3_3_C13_C0_2`) is left, so no
 image with one is packaged. A single missed `msr` would put a guest value
 where host malloc reads the CPU and cluster fields as unchecked array
-indices ([How malloc reads it](#how-malloc-reads-it)). The interpreter that runs untranslated code handles the
-two instructions the same way as the rewrite.
+indices ([How malloc reads it](#how-malloc-reads-it)). The interpreter that
+runs untranslated code handles the two instructions the same way as the
+rewrite.
 
 ## iOS
 
