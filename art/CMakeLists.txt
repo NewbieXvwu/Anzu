@@ -57,8 +57,10 @@ target_include_directories(art_config INTERFACE
   "${AOSP_ROOT}/art/libnativeloader/include" "${AOSP_ROOT}/art/sigchainlib"
   "${AOSP_ROOT}/art/cmdline" "${AOSP_ROOT}/art/tools/cpp-define-generator"
   "${AOSP_ROOT}/art/odrefresh/include" "${AOSP_ROOT}/art/compiler/export"
-  "${AOSP_ROOT}/libnativehelper/include_jni" "${AOSP_ROOT}/libnativehelper/include"
+  # header_only_include comes first: on a case-insensitive file system
+  # include/nativehelper/Utils.h would otherwise shadow utils.h.
   "${AOSP_ROOT}/libnativehelper/header_only_include"
+  "${AOSP_ROOT}/libnativehelper/include_jni" "${AOSP_ROOT}/libnativehelper/include"
   "${AOSP_ROOT}/libnativehelper/include_platform_header_only"
   "${AOSP_ROOT}/system/libbase/include" "${AOSP_ROOT}/system/logging/liblog/include"
   "${AOSP_ROOT}/system/libziparchive/include" "${AOSP_ROOT}/system/core/libcutils/include"
