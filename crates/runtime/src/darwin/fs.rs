@@ -91,11 +91,10 @@ impl Fs {
 
     fn target(&self, dirfd: i32, path: &str, follow: bool) -> Result<Target, i64> {
         let base = self.base(dirfd, path)?;
-        // /proc/self is synthetic: resolve its parts lexically.
-        let lexical = self.root.resolve(&base, path, false).ok();
-        if let Some(r) = &lexical {
-            let pid = std::process::id().to_string();
-            let g = r.guest.as_str();
+        // /proc/self is synthetic: its paths are matched lexically.
+        let g = crate::vfs::normalize(&base, path);
+        let pid = std::process::id().to_string();
+        {
             let rest = g
                 .strip_prefix("/proc/self")
                 .or_else(|| g.strip_prefix(&format!("/proc/{pid}")));

@@ -134,6 +134,23 @@ impl Root {
     }
 }
 
+/// `path` relative to `base`, with `.` and `..` removed lexically and no
+/// link followed.
+pub fn normalize(base: &str, path: &str) -> String {
+    let mut done: Vec<String> = Vec::new();
+    let start = if path.starts_with('/') { "" } else { base };
+    for c in start.split('/').chain(path.split('/')) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                done.pop();
+            }
+            _ => done.push(c.to_owned()),
+        }
+    }
+    join(&done)
+}
+
 fn push_components(todo: &mut Vec<String>, path: &str) {
     for c in path.split('/').filter(|c| !c.is_empty()).rev() {
         todo.push(c.to_owned());
@@ -191,6 +208,13 @@ mod tests {
         // `..` never climbs above the root.
         assert_eq!(guest(&root, "/../../system").unwrap(), "/system");
         assert_eq!(guest(&root, "/apex/rt/bin/up/system").unwrap(), "/system");
+    }
+
+    #[test]
+    fn normalizes_lexically() {
+        assert_eq!(normalize("/a/b", "../c/./d"), "/a/c/d");
+        assert_eq!(normalize("/a", "/proc/self/fd/3"), "/proc/self/fd/3");
+        assert_eq!(normalize("/", "../.."), "/");
     }
 
     #[test]
