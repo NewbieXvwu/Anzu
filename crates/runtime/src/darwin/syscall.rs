@@ -294,6 +294,12 @@ pub(super) fn not_implemented(nr: u32) -> i64 {
 /// Answers system call `nr` with arguments `a`; returns the value for `x0`.
 pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
     let r = handle(nr, a);
+    trace(nr, a, r);
+    r
+}
+
+/// Prints one traced system call when tracing is on.
+pub(super) fn trace(nr: u32, a: [u64; 6], r: i64) {
     if STRACE.load(Ordering::Relaxed) {
         eprintln!(
             "anzu: {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}",
@@ -304,7 +310,6 @@ pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
             a[3]
         );
     }
-    r
 }
 
 fn handle(nr: u32, a: [u64; 6]) -> i64 {

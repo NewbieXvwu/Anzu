@@ -436,6 +436,17 @@ pub(super) fn syscall(frame: &mut Frame) {
             nr::CLONE => super::process::clone(frame, a),
             _ => super::syscall::dispatch(nr, a),
         };
+        if matches!(
+            nr,
+            nr::RT_SIGACTION
+                | nr::RT_SIGPROCMASK
+                | nr::RT_SIGPENDING
+                | nr::RT_SIGSUSPEND
+                | nr::SIGALTSTACK
+                | nr::CLONE
+        ) {
+            super::syscall::trace(nr, a, r);
+        }
         // An EINTR for a signal the guest is not about to handle would
         // never have happened on Linux.
         if r == -EINTR && restartable(nr) && state().next(PENDING.load(Ordering::SeqCst)).is_none()
@@ -645,8 +656,23 @@ pub(super) fn current_context(frame: &Frame, x0: u64) -> Context {
 }
 
 /// After `fork`, in the child: Linux clears pending signals.
-pub(super) fn forked() {
-    PENDING.store(0, Ordering::SeqCst);
+/// Darwin `fork` for a guest `clone`. Host signals stay blocked until the
+/// child has dropped the pending signals it copied from its parent, so a
+/// signal sent to the new child as soon as it exists is not lost.
+pub(super) fn fork() -> Result<libc::pid_t, i64> {
+    let old = block_all();
+    // SAFETY: the guest has one thread and holds no runtime lock here.
+    let pid = unsafe { libc::fork() };
+    let r = match pid {
+        -1 => Err(-super::syscall::errno()),
+        0 => {
+            PENDING.store(0, Ordering::SeqCst);
+            Ok(0)
+        }
+        pid => Ok(pid),
+    };
+    restore_mask(&old);
+    r
 }
 
 /// The guest's mask and ignored signals, for the program `execve` starts.

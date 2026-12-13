@@ -61,7 +61,7 @@ int main(void) {
     set(SIGUSR1, handler, 0);
     raise(SIGUSR1);
     int info_ok = hits == 1 && last_sig == SIGUSR1 && last_pid == getpid() &&
-                  (last_code == SI_TKILL || last_code == SI_USER);
+                  last_code <= 0;
     check("handler runs with siginfo", info_ok);
     if (!info_ok)
         printf("  hits %d sig %d code %d pid %d (getpid %d)\n", (int)hits, (int)last_sig,

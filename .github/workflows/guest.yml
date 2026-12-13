@@ -114,4 +114,6 @@ jobs:
         timeout-minutes: 5
         run: |
           chmod +x target/guest/dynamic
+          ls -l work/mini-root/system/bin work/mini-root/data/local/tmp
+          id
           tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root

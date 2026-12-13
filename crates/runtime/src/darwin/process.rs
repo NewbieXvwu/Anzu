@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use anzu_abi::errno::*;
 
 use super::entry::Frame;
-use super::syscall::{errno, ret};
+use super::syscall::ret;
 use super::{fs, signal, translated};
 
 /// What `execve` needs to start `anzu` again.
@@ -49,12 +49,9 @@ pub(super) fn clone(frame: &Frame, a: [u64; 6]) -> i64 {
     {
         return super::syscall::not_implemented_clone(flags);
     }
-    // SAFETY: the guest has one thread and holds no runtime lock here.
-    let pid = unsafe { libc::fork() };
-    match pid {
-        -1 => errno(),
-        0 => {
-            signal::forked();
+    match signal::fork() {
+        Err(e) => -e,
+        Ok(0) => {
             // SAFETY: guest pointers the caller passed for these flags.
             let me = unsafe { libc::getpid() };
             unsafe {
@@ -73,7 +70,7 @@ pub(super) fn clone(frame: &Frame, a: [u64; 6]) -> i64 {
             }
             0
         }
-        pid => {
+        Ok(pid) => {
             if flags & CLONE_PARENT_SETTID != 0 {
                 // SAFETY: as above.
                 unsafe { *(a[2] as *mut i32) = pid };
