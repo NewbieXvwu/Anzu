@@ -27,10 +27,42 @@ writes to `TPIDR_EL0` is lost:
 
 A new thread and a fork child start with the CPU data, not their creator's
 value. Darwin's libraries (malloc, pthread mutexes, `os_unfair_lock`,
-`dispatch_sync`, Accelerate) do not write the register, but malloc reads it:
-on an M5 Pro, macOS 27's malloc crashes when the CPU field holds a CPU
-number that does not exist (4095), though not on a three-CPU macOS 27
-virtual machine. A guest value must never be left in `TPIDR_EL0`.
+`dispatch_sync`, Accelerate) do not write the register, but malloc reads it,
+so a guest value must never be left in `TPIDR_EL0`.
+
+### How malloc reads it
+
+XNU puts the CPU number in bits 0–11 and the logical cluster in bits 12–19
+([machine_machdep.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/arm64/machine_machdep.h#L32-L46)), and
+libsyscall's `_os_cpu_number()` and `_os_cpu_cluster_number()` read them
+with `mrs TPIDR_EL0` ([os/tsd.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/libsyscall/os/tsd.h#L50-L108)).
+In libmalloc-812.100.31, the newest published release (April 2026, before
+macOS 27), the xzone allocator uses both as array indices:
+
+- a zone's allocation slot, once contention has moved it off its single
+  slot, is chosen by CPU or by cluster
+  ([xzone_malloc.c](https://github.com/apple-oss-distributions/libmalloc/blob/libmalloc-812.100.31/src/xzone_malloc/xzone_malloc.c#L236-L263),
+  [internal.h](https://github.com/apple-oss-distributions/libmalloc/blob/libmalloc-812.100.31/src/internal.h#L483-L524));
+- on macOS with more than one cluster, the segment group is
+  `segment_groups[front_count * clusterid + front]`
+  ([xzone_malloc.c](https://github.com/apple-oss-distributions/libmalloc/blob/libmalloc-812.100.31/src/xzone_malloc/xzone_malloc.c#L331-L370); per-cluster
+  groups are on by default only on macOS,
+  [L8843-L8846](https://github.com/apple-oss-distributions/libmalloc/blob/libmalloc-812.100.31/src/xzone_malloc/xzone_malloc.c#L8843-L8846)).
+
+Release builds check neither index (`xzm_debug_assert` compiles to nothing,
+[xzone_inline_internal.h](https://github.com/apple-oss-distributions/libmalloc/blob/libmalloc-812.100.31/src/xzone_malloc/xzone_inline_internal.h#L43-L53)),
+which is why the single-cluster runner virtual machines never crash and the
+three-cluster M5 Pro can. The details differ, though: by this source, a
+cluster of 255 would crash and a CPU of 4095 would not, but macOS 27.2 dies
+on CPU 4095 (in `_xzm_segment_group_alloc_segment`, reading address `0x180`)
+and survives cluster 255 and CPU 20. macOS 27's libmalloc is not published
+yet. One explanation fits all three results, and it is only an inference:
+macOS 27 derives the cluster from the CPU number through the commpage's
+256-byte CPU-to-cluster table
+([cpu_capabilities.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/arm/cpu_capabilities.h#L373); 812.100.31
+already has `_malloc_get_cluster_from_cpu`,
+[internal.h](https://github.com/apple-oss-distributions/libmalloc/blob/libmalloc-812.100.31/src/internal.h#L526-L534)), so CPU 20 reads an entry inside the table and
+CPU 4095 reads far past the table.
 
 ## TPIDR2_EL0
 
