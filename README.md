@@ -11,7 +11,9 @@ edition, made for fun.
 
 ## Status
 
-Milestone M0: scaffolding and research. Nothing runs yet.
+M1 to M3 are done, on macOS: Android's own `linker64`, `sh` and `toybox`
+run as translated programs, and ART runs a Java hello world against the
+image's boot classpath. Next is M4, two VMs talking over binder.
 [Roadmap](docs/roadmap.md).
 
 Target: Android 17 with 16 KB pages, so guest and host pages are the same
