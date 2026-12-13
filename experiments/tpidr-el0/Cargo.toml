@@ -1,0 +1,19 @@
+[package]
+name = "anzu-tpidr-probe"
+description = "Measures whether the kernel keeps a user-written TPIDR_EL0 (and TPIDR2_EL0) per thread."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tpidr-probe"
+path = "src/main.rs"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

@@ -17,14 +17,15 @@ system image running in the Android Emulator on the Mac.
 
 ## M1 in detail
 
-1. Measure on macOS whether a value user code writes to `tpidr_el0` survives
-   context switches per thread. If it does, the image's ~225 000 thread-pointer
-   reads need no rewriting.
+1. Done: XNU does not keep a value user code writes to `tpidr_el0`
+   ([thread pointer](thread-pointer.md)), so every access is rewritten.
+   Still open: whether `tpidr2_el0` works on a Mac with SME.
 2. A static arm64 test program built against bionic (NDK, `-static`), so the
    first target is small and known. The image's own static programs
    (`overlay_remounter`, `snapuserd`) and `linker64` follow.
 3. ELF → Mach-O: copy the segments to the same addresses, turn each `svc #0`
-   into a call into the runtime, sign ad hoc.
+   into a call into the runtime and each `tpidr_el0` access into a load or
+   store of the guest thread pointer, sign ad hoc.
 4. Runtime: process start (stack, auxv, TLS), `write`, `exit_group`, `mmap`,
    `brk`, `clock_gettime` and whatever the census in
    [system image](system-image.md) shows the program needs.
