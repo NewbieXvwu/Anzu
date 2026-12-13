@@ -118,9 +118,12 @@ bp_sources(native_loader_sources art/libnativeloader libnativeloader-defaults)
 add_library(nativeloader STATIC ${native_loader_sources})
 target_link_libraries(nativeloader PUBLIC art_config android_base nativebridge)
 
+# libnativehelper is shared, as on Android, so libart and the core native
+# libraries share one JNI helper state.
 bp_sources(native_helper_sources libnativehelper libnativehelper)
-add_library(nativehelper STATIC ${native_helper_sources})
-target_link_libraries(nativehelper PUBLIC art_config)
+bp_sources(native_helper_any_vm_sources libnativehelper libnativehelper_any_vm target.host)
+add_library(nativehelper SHARED ${native_helper_sources} ${native_helper_any_vm_sources})
+target_link_libraries(nativehelper PUBLIC art_config PRIVATE android_log)
 target_include_directories(nativehelper PUBLIC "${AOSP_ROOT}/libnativehelper/include_platform")
 
 add_library(sigchain STATIC "${AOSP_ROOT}/art/sigchainlib/sigchain.cc")
@@ -189,6 +192,13 @@ target_link_options(art_runtime PRIVATE "LINKER:-U,___hwasan_tag_pointer"
 
 include(cmake/CoreNative.cmake)
 
+# Upstream dalvikvm: loads libart through JniInvocation (-XXlib:) and runs a
+# class's main method.
+add_executable(dalvikvm "${AOSP_ROOT}/art/dalvikvm/dalvikvm.cc")
+target_link_libraries(dalvikvm PRIVATE art_config nativehelper)
+add_dependencies(dalvikvm art_runtime icuuc icui18n icu icu_jni crypto expat androidio
+  javacore openjdkjvm openjdk)
+
 enable_testing()
 add_executable(art-platform-test "${DARWIN}/tests/platform_test.cc" "${DARWIN}/platform/futex_darwin.cc")
 target_compile_definitions(art-platform-test PRIVATE ART_APPLE_FUTEX_TESTING=1)
@@ -206,3 +216,12 @@ add_dependencies(art-load-test art_runtime)
 add_test(NAME darwin-art-load COMMAND art-load-test $<TARGET_FILE:art_runtime>)
 set_tests_properties(darwin-platform darwin-native-call-abi darwin-heap-window darwin-art-load
   PROPERTIES TIMEOUT 30)
+
+# Hello world on the image's boot classpath. Skips without an unpacked image
+# (ANZU_IMAGE_ROOTFS) or a Java compiler and d8.
+add_test(NAME darwin-dalvikvm-hello
+  COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/run_hello.py"
+    --dalvikvm $<TARGET_FILE:dalvikvm> --libart $<TARGET_FILE:art_runtime>
+    --lib-dir $<TARGET_FILE_DIR:art_runtime> --source "${DARWIN}/tests/java/Hello.java"
+    --work "${CMAKE_CURRENT_BINARY_DIR}/hello")
+set_tests_properties(darwin-dalvikvm-hello PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
