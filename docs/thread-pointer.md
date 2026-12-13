@@ -26,8 +26,11 @@ writes to `TPIDR_EL0` is lost:
 
 A new thread and a fork child start with the CPU data, not their creator's
 value. Darwin's libraries (malloc, pthread mutexes, `os_unfair_lock`,
-`dispatch_sync`) do not write the register, and malloc keeps working when the
-CPU field holds a CPU that does not exist.
+`dispatch_sync`) do not write the register. A CPU field that names a core the
+machine does not have is mostly harmless, but not always: on macOS 27.2
+(xnu-13432.41.4) the probe's child dies of `SIGSEGV` in
+`_xzm_segment_group_alloc_segment` with the CPU number 4095, while the
+cluster field 255 and the CPU number 20 survive.
 
 ## TPIDR2_EL0
 
@@ -50,8 +53,14 @@ Accelerate's BLAS on SME CPUs among it, must never run with a guest value in
 and restore it on the way back, and guest code built for SME could not run.
 XNU's signal delivery neither saves nor clears it
 ([unix_signal.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/dev/arm/unix_signal.c)),
-so a signal handler that reaches such host code needs the same care. None of
-this is measured yet: it needs SME hardware.
+so a signal handler that reaches such host code needs the same care.
+
+Measured on a Mac17,9 (M5 Pro) running macOS 27.2 (xnu-13432.41.4): user code
+can write `TPIDR2_EL0`, and XNU keeps it per thread through every event the
+probe tries, `nanosleep` and `sched_yield` included, so it survives context
+switches. A new thread starts at zero, and a fork child keeps its creator's
+value. Accelerate's `cblas_sgemm` faults (`SIGSEGV`) when the register holds
+a guest value, as the ABI above predicts.
 
 ## Evidence and limits
 
