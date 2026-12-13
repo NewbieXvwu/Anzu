@@ -28,6 +28,7 @@ jobs:
           name: guest
           path: |
             target/guest/hello
+            target/guest/hello-pie
             target/guest/bionic
 
   qemu:
@@ -46,7 +47,7 @@ jobs:
       - name: Check under qemu-user
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/hello target/guest/bionic
+          chmod +x target/guest/hello target/guest/hello-pie target/guest/bionic
           tests/guest/qemu.sh target/guest
 
   macos:

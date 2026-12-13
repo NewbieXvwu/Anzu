@@ -15,6 +15,10 @@ mkdir -p "$out"
 "$cc" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector \
     -nostdlib -static -fuse-ld=lld -Wall -Werror $ld \
     "$here/start.S" "$here/hello.c" -o "$out/hello"
+# The same program as a position-independent executable (ET_DYN).
+"$cc" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector \
+    -nostdlib -static-pie -fuse-ld=lld -Wall -Werror -Wl,-z,max-page-size=16384 \
+    "$here/start.S" "$here/hello.c" -o "$out/hello-pie"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/bionic.c" -o "$out/bionic"
-echo "built $out/hello $out/bionic"
+echo "built $out/hello $out/hello-pie $out/bionic"
