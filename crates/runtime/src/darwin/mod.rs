@@ -117,29 +117,50 @@ fn map_image(path: &str) -> Result<Loaded, String> {
         .unwrap_or(GUEST_OFFSET);
     let span = (span_end - GUEST_OFFSET) as usize;
     let info = &image.info;
-    // An ET_EXEC goes at its link addresses; anything else where the host
-    // has room.
-    let want = if info.elf_type == 2 { info.elf_base } else { 0 };
-    // SAFETY: a fresh reservation, mapped over below.
-    let base = unsafe {
-        libc::mmap(
-            want as *mut libc::c_void,
-            span,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        )
+    // An ET_EXEC goes at its link addresses, anything else where the host
+    // has room. Darwin's mmap treats an address as a loose hint, so a fixed
+    // range is claimed with vm_allocate, which fails rather than replace.
+    let base = if info.elf_type == 2 {
+        let want = info.elf_base;
+        let mut at: mach2::vm_types::mach_vm_address_t = want;
+        // SAFETY: VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE never touches an
+        // existing mapping.
+        let kr = unsafe {
+            mach2::vm::mach_vm_allocate(
+                mach2::traps::mach_task_self(),
+                &mut at,
+                span as u64,
+                mach2::vm_statistics::VM_FLAGS_FIXED,
+            )
+        };
+        if kr != 0 {
+            return Err(format!(
+                "the program needs {want:#x}..{:#x}, which the host is using (kern_return {kr})",
+                want + span as u64
+            ));
+        }
+        let p = at as *mut libc::c_void;
+        // SAFETY: the range was just allocated; gaps between segments stay
+        // inaccessible, as with the mmap reservation below.
+        unsafe { libc::mprotect(p, span, libc::PROT_NONE) };
+        p
+    } else {
+        // SAFETY: a fresh reservation, mapped over below.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                span,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(os_error("reserving the guest address range"));
+        }
+        p
     };
-    if base == libc::MAP_FAILED {
-        return Err(os_error("reserving the guest address range"));
-    }
-    if want != 0 && base as u64 != want {
-        return Err(format!(
-            "the program needs {want:#x}..{:#x}, which the host is using",
-            want + span as u64
-        ));
-    }
     let slide = base as u64 - GUEST_OFFSET;
     for s in &image.segments {
         let at = slide + s.vmaddr;

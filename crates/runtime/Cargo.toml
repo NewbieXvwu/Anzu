@@ -14,6 +14,7 @@ anzu-abi.workspace = true
 [target.'cfg(target_vendor = "apple")'.dependencies]
 anzu-image.workspace = true
 libc.workspace = true
+mach2.workspace = true
 
 [lints]
 workspace = true
