@@ -30,7 +30,8 @@ value. Darwin's libraries (malloc, pthread mutexes, `os_unfair_lock`,
 machine does not have is mostly harmless, but not always: on macOS 27.2
 (xnu-13432.41.4) the probe's child dies of `SIGSEGV` in
 `_xzm_segment_group_alloc_segment` with the CPU number 4095, while the
-cluster field 255 and the CPU number 20 survive.
+cluster field 255 and the CPU number 20 survive. CI's macOS 15 and 26
+runners ran the same child with 4095 and it exited cleanly.
 
 ## TPIDR2_EL0
 
