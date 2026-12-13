@@ -28,7 +28,8 @@ size and guest addresses can be host addresses.
  loader               Android ELF → signed Mach-O, interpreter fallback
 ```
 
-Details in [docs/architecture.md](docs/architecture.md).
+Details in [docs/architecture.md](docs/architecture.md); existing open-source
+work Anzu builds on is in [docs/prior-art.md](docs/prior-art.md).
 
 ## Building
 
