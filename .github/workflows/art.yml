@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Fetches the pinned Android sources for ART and applies art/patches, so a
-# series that no longer applies fails here.
+# series that no longer applies fails here, then builds libart on arm64 macOS
+# and runs the Darwin tests.
 name: art
 
 on:
@@ -26,3 +27,23 @@ jobs:
         run: |
           python3 tools/fetch-art-sources.py export
           git diff --exit-code -- art/patches
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch sources and apply patches
+        run: python3 tools/fetch-art-sources.py fetch --out work/art-src
+      - name: Install Ninja
+        run: command -v ninja || brew install ninja
+      - name: Configure
+        run: cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build/art -- -k 0
+      - name: Test
+        run: ctest --test-dir build/art --output-on-failure --timeout 60
