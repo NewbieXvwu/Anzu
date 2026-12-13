@@ -231,8 +231,10 @@ pub fn scan_code(code: &[u8], vaddr: u64) -> CodeScan {
 
 fn scan_code_into(code: &[u8], vaddr: u64, scan: &mut CodeScan) {
     let words: Vec<u32> = code
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&w| u32::from_le_bytes(w))
         .collect();
     scan.instructions += words.len() as u64;
     for (i, &w) in words.iter().enumerate() {

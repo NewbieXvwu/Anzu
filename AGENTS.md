@@ -30,8 +30,8 @@ Two kinds of agent work here, and they hand off through this repository.
 
 A cloud agent never claims Darwin behaviour it did not see run, in CI or
 reported from the Mac. When a change needs checking on the Mac, it says so in
-the pull request, with the exact command to run. A local agent records what it measured on the Mac in the
-document that owns the topic, not in a log.
+the pull request, with the exact command to run. A local agent records what
+it measured on the Mac in the document that owns the topic, not in a log.
 
 ## Build and test
 
@@ -42,7 +42,9 @@ cargo test
 ```
 
 CI runs the same on Linux and on arm64 macOS. Code must stay warning-free
-under those flags.
+under those flags. `rust-toolchain.toml` pins the Rust version; moving to a
+new stable release is a one-line pull request that also raises
+`rust-version` in `Cargo.toml`.
 
 `tools/fetch-system-image.py` unpacks the development image into `work/`
 (ignored). `cargo run -p anzu-cli -- elf --syscalls work/images/*/rootfs`
