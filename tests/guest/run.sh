@@ -15,7 +15,7 @@ for t in ${GUEST_TESTS:-hello:7 hello-pie:7 bionic:3 files:0 signals:0}; do
     name=${t%%:*}
     want=${t#*:}
     set +e
-    perl -e 'alarm shift; exec @ARGV' 60 "$@" "$dir/$name" one "two words" \
+    "$here/timeout.pl" 60 "$@" "$dir/$name" one "two words" \
         > "$dir/$name.out" 2> "$dir/$name.err"
     code=$?
     set -e

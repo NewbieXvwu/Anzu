@@ -16,7 +16,7 @@ while IFS= read -r line; do
     printf '$ %s\n' "$line" >> "$out/commands.out"
     printf '$ %s\n' "$line" >> "$out/commands.err"
     set +e
-    eval "perl -e 'alarm shift; exec @ARGV' 30 \"\$@\" $line" \
+    eval "\"$here/timeout.pl\" 30 \"\$@\" $line" \
         >> "$out/commands.out" 2>> "$out/commands.err" < /dev/null
     code=$?
     set -e

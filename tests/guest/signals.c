@@ -60,8 +60,12 @@ static void set(int sig, void (*fn)(int, siginfo_t *, void *), int flags) {
 int main(void) {
     set(SIGUSR1, handler, 0);
     raise(SIGUSR1);
-    check("handler runs with siginfo", hits == 1 && last_sig == SIGUSR1 && last_pid == getpid() &&
-                                           (last_code == SI_TKILL || last_code == SI_USER));
+    int info_ok = hits == 1 && last_sig == SIGUSR1 && last_pid == getpid() &&
+                  (last_code == SI_TKILL || last_code == SI_USER);
+    check("handler runs with siginfo", info_ok);
+    if (!info_ok)
+        printf("  hits %d sig %d code %d pid %d (getpid %d)\n", (int)hits, (int)last_sig,
+               (int)last_code, (int)last_pid, (int)getpid());
 
     struct sigaction old;
     sigaction(SIGUSR1, NULL, &old);
