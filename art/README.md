@@ -32,7 +32,8 @@ and Conscrypt APEXes unpacked under `$ANZU_IMAGE_ROOTFS/apex` and needs
 
 The runtime keeps its managed heap in a 4 GiB window above the low 4 GiB
 that Darwin leaves unmapped, runs the switch interpreter only, and builds
-without a boot image.
+without a boot image. nterp's handlers are generated from their templates
+and linked into `libart`, but not used yet.
 
 ## Licence
 

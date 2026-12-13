@@ -31,21 +31,35 @@ def convert(text):
     # Use a broader token pattern for local labels too.
     text = re.sub(r'(?<![\w.$])([.A-Za-z_][\w.$]*)(?![\w.$])',
                   lambda m: names.get(m[0], m[0]), text)
+    # Other labels that are not linker-visible become temporary too, so they
+    # start no atom either.
+    exported = set(names.values())
+    local = {l for l in re.findall(r'^([A-Za-z_][\w.$]*):', text, re.M)
+             if not l.startswith('L') and l not in exported}
+    text = re.sub(r'(?<![\w.$])([A-Za-z_][\w.$]*)(?![\w.$])',
+                  lambda m: 'L' + m[0] if m[0] in local else m[0], text)
     text = re.sub(r'^\s*\.(type|size)\s+.*$', '', text, flags=re.M)
     text = re.sub(r'\.hidden\b', '.private_extern', text)
     text = re.sub(r'(?m)^(\s*adrp\s+\w+,\s*)([\w.$]+)\s*$', r'\1\2@PAGE', text)
     text = re.sub(r':lo12:([\w.$]+)', r'\1@PAGEOFF', text)
-    # Apple's assembler rejects a symbol label inside a CFI frame unless it is
-    # an alternate entry. Upstream puts some there: the read-barrier
-    # introspection entries and every function's "_end" marker.
-    lines, in_frame = [], False
+    # A symbol label inside a CFI frame starts a new Mach-O atom, and CFI
+    # advances across it no longer assemble. Upstream puts such labels there:
+    # read-barrier introspection entries, every function's "_end" marker and
+    # each nterp handler. Inside a frame the label becomes a temporary one and
+    # the symbol is defined equal to it after the frame.
+    lines, in_frame, aliases = [], False, []
     for line in text.split('\n'):
         if line.strip() == '.cfi_startproc':
             in_frame = True
         elif line.strip() == '.cfi_endproc':
             in_frame = False
-        elif in_frame and re.match(r'^_[\w.$]+:', line):
-            lines.append('.alt_entry ' + line.split(':', 1)[0])
+            lines.append(line)
+            lines.extend(f'.set {sym}, L{sym}' for sym in aliases)
+            aliases = []
+            continue
+        elif in_frame and (m := re.match(r'^(_[\w.$]+):(.*)$', line)):
+            aliases.append(m[1])
+            line = f'L{m[1]}:{m[2]}'
         lines.append(line)
     text = '\n'.join(lines)
     if ':lo12:' in text or ':pg_' in text or re.search(r'^\s*\.(type|size|hidden|section)\b', text, re.M):

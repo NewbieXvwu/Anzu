@@ -159,24 +159,39 @@ target_include_directories(art_darwin_platform PUBLIC "${DARWIN}/include")
 # ELF-style upstream assembly, expanded by Clang's assembler and respelled
 # for Mach-O.
 set(apple_asm)
-foreach(stem quick_entrypoints_arm64 jni_entrypoints_arm64 native_entrypoints_arm64 memcmp16_arm64)
+function(art_apple_asm stem source)
   set(output "${GENERATED}/apple-asm/${stem}.S")
   add_custom_command(OUTPUT "${output}"
     COMMAND "${Python3_EXECUTABLE}" "${TOOLS}/prepare_apple_asm.py"
       --clang "${ART_ASM_CLANG}"
-      --source "${AOSP_ROOT}/art/runtime/arch/arm64/${stem}.S" --output "${output}"
+      --source "${source}" --output "${output}"
       --define ART_HEAP_BASE_RELATIVE=1 --define ART_DEFAULT_GC_TYPE_IS_SS=1
       --define ART_USE_CXX_INTERPRETER=1 --define ART_PAGE_SIZE_AGNOSTIC=1
       "--define=$<$<NOT:$<CONFIG:Debug>>:NDEBUG>"
       --include "${GENERATED}" --include "${AOSP_ROOT}/art/runtime"
       --include "${AOSP_ROOT}/art/libartbase"
-    DEPENDS art_asm_header "${AOSP_ROOT}/art/runtime/arch/arm64/${stem}.S"
+    DEPENDS art_asm_header "${source}"
       "${AOSP_ROOT}/art/runtime/arch/arm64/asm_support_arm64.S"
       "${AOSP_ROOT}/art/runtime/arch/arm64/asm_support_arm64.h"
       "${GENERATED}/asm_defines.h" "${TOOLS}/prepare_apple_asm.py"
     VERBATIM)
-  list(APPEND apple_asm "${output}")
+  set(apple_asm ${apple_asm} "${output}" PARENT_SCOPE)
+endfunction()
+foreach(stem quick_entrypoints_arm64 jni_entrypoints_arm64 native_entrypoints_arm64 memcmp16_arm64)
+  art_apple_asm(${stem} "${AOSP_ROOT}/art/runtime/arch/arm64/${stem}.S")
 endforeach()
+
+# nterp's handlers, generated from their templates as upstream does.
+set(mterp "${AOSP_ROOT}/art/runtime/interpreter/mterp")
+file(GLOB mterp_templates "${mterp}/arm64ng/*.S")
+add_custom_command(OUTPUT "${GENERATED}/mterp/mterp_arm64ng.S"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED}/mterp"
+  COMMAND "${Python3_EXECUTABLE}" "${mterp}/gen_mterp.py"
+    "${GENERATED}/mterp/mterp_arm64ng.S" ${mterp_templates}
+  DEPENDS "${mterp}/gen_mterp.py" "${mterp}/common/gen_setup.py" ${mterp_templates}
+    "${AOSP_ROOT}/art/libdexfile/dex/dex_instruction_list.h"
+  VERBATIM)
+art_apple_asm(mterp_arm64ng "${GENERATED}/mterp/mterp_arm64ng.S")
 add_library(art_runtime_asm OBJECT ${apple_asm})
 
 # Linked strictly: never -undefined dynamic_lookup, which would hide missing

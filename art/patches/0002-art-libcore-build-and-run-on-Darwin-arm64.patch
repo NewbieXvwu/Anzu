@@ -7,8 +7,9 @@ interfaces: Mach thread CPU time and identifiers, sysctl CPU features,
 futexes emulated with pthread waiters, SIGIO in place of real-time
 signals, sigwait() in place of sigwaitinfo(), backtrace() for native
 stack dumps, Darwin's machine context in the arm64 fault handler, Apple's
-arm64 native call frame, and libkern byte order. JIT, nterp and zygote
-image remapping are disabled; the switch interpreter runs everything.
+arm64 native call frame, and libkern byte order. JIT and zygote image
+remapping are disabled, and nterp is built but not yet used; the switch
+interpreter runs everything.
 Linux-only libcore calls throw UnsupportedOperationException, and
 memfd_create() fails with ENOSYS. The page size comes from sysconf() on
 Darwin too: 16 KiB, not the 4 KiB fallback.
@@ -41,10 +42,9 @@ OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
  art/runtime/fault_handler.cc                  |   4 +
  art/runtime/gc/collector/garbage_collector.cc |   4 +
  art/runtime/gc/collector/mark_compact.cc      |  31 ++++
- art/runtime/interpreter/mterp/nterp.cc        |  21 ++-
+ art/runtime/interpreter/mterp/nterp.cc        |   6 +
  art/runtime/jit/jit.cc                        |  18 ++
  art/runtime/native_stack_dump.cc              |  44 +++--
- art/runtime/nterp_helpers.cc                  |   5 +
  art/runtime/oat/oat_file.cc                   |   8 +-
  art/runtime/runtime.cc                        |   4 +
  art/runtime/signal_set.h                      |  19 +-
@@ -60,7 +60,7 @@ OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
  .../ojluni/src/main/native/linux_close.cpp    |   5 +-
  system/core/libutils/include/utils/RWLock.h   |   2 +-
  system/libbase/cmsg.cpp                       |   2 +
- 36 files changed, 565 insertions(+), 60 deletions(-)
+ 35 files changed, 546 insertions(+), 59 deletions(-)
 
 diff --git a/art/libartbase/base/endian_utils.h b/art/libartbase/base/endian_utils.h
 index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123be557f13 100644
@@ -726,33 +726,22 @@ index fdf9f67da8300383bc12af3ef0287d29721faa73..592971ceb0cd72c43df8c9380d04352a
  
  bool MarkCompact::SigbusHandler(siginfo_t* info) {
 diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
-index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..3a78e49a214761b03a181192dd0ed6604292c9f1 100644
+index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..055b6de70d83e62caaf14105f9c325043df3ee94 100644
 --- a/art/runtime/interpreter/mterp/nterp.cc
 +++ b/art/runtime/interpreter/mterp/nterp.cc
-@@ -43,7 +43,10 @@ inline constexpr uintptr_t NterpEncodeMethodPointer(ArtMethod* method) {
- 
- #if defined(__aarch64__) || defined(__arm__) || defined(ART_USE_SIMULATOR)
- uintptr_t nterp_op_aget_start() {
--#ifdef ART_USE_RESTRICTED_MODE
-+#if defined(__APPLE__)
-+  // Darwin builds no nterp handlers, so no fault PC can fall in this range.
-+  return 0u;
-+#elif defined(ART_USE_RESTRICTED_MODE)
-   // In restricted mode we always use the first nterp handler set to simplify dispatch, see
-   // nterp.h for details.
-   return reinterpret_cast<uintptr_t>(nterp0_op_aget);
-@@ -63,6 +66,10 @@ uintptr_t nterp_op_aget_start() {
+@@ -63,6 +63,11 @@ uintptr_t nterp_op_aget_start() {
  #endif
  
  bool IsNterpSupported() {
 +#if defined(__APPLE__)
-+  // The switch interpreter runs everything; nterp's handlers are not built.
++  // Not yet: nterp's handlers use heap references as raw addresses, and the
++  // Darwin heap lives in a window above 4 GiB.
 +  return false;
 +#else
    switch (kRuntimeQuickCodeISA) {
      case InstructionSet::kArm:
      case InstructionSet::kThumb2:
-@@ -76,6 +83,7 @@ bool IsNterpSupported() {
+@@ -76,6 +81,7 @@ bool IsNterpSupported() {
      default:
        return false;
    }
@@ -760,38 +749,6 @@ index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..3a78e49a214761b03a181192dd0ed660
  }
  
  bool CanRuntimeUseNterp() REQUIRES_SHARED(Locks::mutator_lock_) {
-@@ -112,6 +120,13 @@ ArrayRef<const uint8_t> NterpImpl() {
- // Another entrypoint, which does a clinit check at entry.
- extern "C" void ExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock_);
- extern "C" void EndExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock_);
-+#if defined(__APPLE__)
-+// The Darwin build runs the switch interpreter only; nterp's assembly is not built.
-+extern "C" void ExecuteNterpImpl() { LOG(FATAL) << "nterp is not built on Darwin"; }
-+extern "C" void EndExecuteNterpImpl() {}
-+extern "C" void ExecuteNterpWithClinitImpl() { LOG(FATAL) << "nterp is not built on Darwin"; }
-+extern "C" void EndExecuteNterpWithClinitImpl() {}
-+#endif
- 
- const void* GetNterpWithClinitEntryPoint() {
-   return reinterpret_cast<const void*>(interpreter::ExecuteNterpWithClinitImpl);
-@@ -129,6 +144,9 @@ ArrayRef<const uint8_t> NterpWithClinitImpl() {
-  * See comments in nterp.h for details on the layout of the nterp opcode handlers.
-  */
- void CheckNterpAsmConstants() {
-+#if defined(__APPLE__)
-+  CHECK(!IsNterpSupported()) << "nterp is not built on Darwin";
-+#else
-   /*
-    * If we're using computed goto instruction transitions, make sure
-    * none of the handlers overflows the byte limit.  This won't tell
-@@ -145,6 +163,7 @@ void CheckNterpAsmConstants() {
-                << kExpectedSize << " (did an instruction handler exceed " << kNterpHandlerSize
-                << " bytes?)";
-   }
-+#endif
- }
- 
- inline void UpdateHotness(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
 diff --git a/art/runtime/jit/jit.cc b/art/runtime/jit/jit.cc
 index cb20c97569c3aa98e91b55ce04219b22fad1b0b1..ca12af9c3e35f48fd1c7950bd467b50d749b2761 100644
 --- a/art/runtime/jit/jit.cc
@@ -935,23 +892,6 @@ index f633bef51d8474722984573fae932dcdba781bf6..b95cd3ad42490de1793f5bec4503b6eb
  
  #else
  #error "Unsupported architecture for native stack dumps."
-diff --git a/art/runtime/nterp_helpers.cc b/art/runtime/nterp_helpers.cc
-index 90edb54b3f408431af7497255d3d8ae69c21909e..23ab0180007319ac9f2f059c7a19a35c22e2d5ad 100644
---- a/art/runtime/nterp_helpers.cc
-+++ b/art/runtime/nterp_helpers.cc
-@@ -223,7 +223,12 @@ uint32_t NterpGetVRegReference(ArtMethod** frame, uint16_t vreg) {
- uintptr_t NterpGetCatchHandler() {
-   // Nterp uses the same landing pad for all exceptions. The dex_pc_ptr set before
-   // longjmp will actually be used to jmp to the catch handler.
-+#if defined(__APPLE__)
-+  LOG(FATAL) << "nterp catch handler is unavailable in Apple switch-interpreter mode";
-+  UNREACHABLE();
-+#else
-   return reinterpret_cast<uintptr_t>(artNterpAsmInstructionEnd);
-+#endif
- }
- 
- bool CanMethodUseNterp(ArtMethod* method, InstructionSet isa) {
 diff --git a/art/runtime/oat/oat_file.cc b/art/runtime/oat/oat_file.cc
 index 1546b80cbb4f99dcf8f01e7c9702c32bc8396197..5a8ccb92cf1d33830f75b9e1eda08caa080fe259 100644
 --- a/art/runtime/oat/oat_file.cc
