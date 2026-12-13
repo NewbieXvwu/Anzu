@@ -15,6 +15,14 @@ system image running in the Android Emulator on the Mac.
 | **M6** Screen | Graphics HAL and shell app: the launcher on screen on macOS, and it responds to clicks. |
 | **M7** Device | A signed IPA that sideloads and boots on an iPhone or iPad, built for an AOSP and a LineageOS image of the same Android version. |
 
+## Later
+
+- Thread pointer at the source: rebuild the whole Android tree, not only ART
+  and bionic, with compiler flags and a matching bionic TLS layout that move
+  the thread pointer and stack-protector guard off `tpidr_el0`. The loader's
+  rewriting stays as the fallback for apps' own native libraries. Details are
+  decided when it starts.
+
 ## M1 in detail
 
 1. Done: XNU does not keep a value user code writes to `tpidr_el0`
