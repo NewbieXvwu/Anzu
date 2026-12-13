@@ -4,8 +4,8 @@
 # (tools/fetch-system-image.py) into a small guest root: linker64, the
 # runtime APEX, the programs below and every library they need.
 #   tests/guest/mini-root.sh ROOTFS OUT
-# READELF names a readelf (default: readelf). Nothing under OUT may be
-# committed: the image is not redistributable.
+# READELF names a readelf (default: readelf). Nothing under OUT is
+# committed.
 set -eu
 src=$1
 out=$2
