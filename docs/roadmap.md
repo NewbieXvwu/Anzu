@@ -42,3 +42,29 @@ background jobs and `#!` scripts, with the same output and exit statuses as
 qemu. Signals, `fork`, `execve` and `wait4` follow
 [the loader's process model](loader.md#signals-and-processes-m2). Threads
 (`clone` with `CLONE_THREAD`) come with M3, which needs them for ART.
+
+## M3 in detail
+
+ART runs as a native Apple program, built from Android 17's sources with
+art-darwin's patches: a managed heap above 4 GiB (Apple keeps the low 4 GiB
+unmapped), a Darwin platform layer, and the interpreter only. Its sources
+are the ART, libcore and dependency revisions of the
+[AOSP build](system-image.md#the-aosp-build), so the boot jars in that
+build's ART APEX match the libart Anzu builds.
+
+1. **Sources.** The projects the build needs, pinned to the build's
+   manifest, fetched from android.googlesource.com.
+2. **Patches.** art-darwin's three series (Android 13 r84) moved to those
+   revisions. Against them, 144 of their 168 hunks still apply as they are.
+3. **Build.** CMake recipes that take source lists from the projects'
+   `Android.bp`, as art-darwin's do, building `libart` and `dalvikvm` for
+   macOS in CI.
+4. **Hello world.** `dalvikvm`, with no boot image and the switch
+   interpreter, runs a Java program on macOS against the APEX's boot jars,
+   with libcore's native libraries built alongside.
+5. **nterp and a boot image.** nterp with the heap base added to reference
+   loads, then a boot image without compiled code from a patched host
+   `dex2oat`, so a large classpath starts quickly.
+
+The iOS Simulator build, the bridge to translated guest libraries and
+several VMs in one process follow in M4 and M5.
