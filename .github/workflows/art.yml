@@ -91,7 +91,7 @@ jobs:
         run: |
           command -v ninja || brew install ninja
           command -v ccache || brew install ccache
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: ~/Library/Caches/ccache
           key: ccache-art-${{ matrix.os }}-${{ github.sha }}
@@ -106,6 +106,12 @@ jobs:
         run: |
           cmake --build build/art -- -k 0
           ccache --show-stats
+      # Saved even when the build or a test fails, so the next run reuses it.
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-art-${{ matrix.os }}-${{ github.sha }}
       - name: Test
         env:
           ANZU_IMAGE_ROOTFS: ${{ github.workspace }}/work/boot-root
