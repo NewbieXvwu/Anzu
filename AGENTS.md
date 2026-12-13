@@ -100,3 +100,10 @@ happens, not only when it lands.
 - The pinned Roadmap issue (#4) mirrors [docs/roadmap.md](docs/roadmap.md).
   Link each new pull request under its milestone there, and tick a milestone
   when it is done.
+- Issues, pull request descriptions and result comments are written in
+  English with a Simplified Chinese translation below: a horizontal rule, a
+  `## 中文翻译` heading, then the translation, not folded. Code, commands,
+  paths and register names stay as they are. A checklist appears once, each
+  item in both languages on one line (`- [ ] Port the loader / 移植 loader`),
+  and the translation says so instead of repeating it, so ticks stay in sync.
+  A tool's footer, such as the generated-by line, stays last.
