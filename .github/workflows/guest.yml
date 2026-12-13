@@ -23,20 +23,34 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: CLANG="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" tests/guest/build.sh target/guest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest
+          path: target/guest/hello
+
+  qemu:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: target/guest
+      - name: Install qemu-user
+        timeout-minutes: 8
+        run: sudo apt-get update -q >/dev/null && sudo apt-get install -y -q qemu-user >/dev/null
       - name: Check under qemu-user
         timeout-minutes: 5
         run: |
-          sudo apt-get install -y -q qemu-user >/dev/null
+          chmod +x target/guest/hello
           set +e
           qemu-aarch64 -p 16384 -0 hello target/guest/hello one "two words" > target/guest/hello.qemu
           code=$?
           set -e
           diff -u tests/guest/hello.expected target/guest/hello.qemu
           test "$code" = 7
-      - uses: actions/upload-artifact@v4
-        with:
-          name: guest
-          path: target/guest/hello
 
   macos:
     needs: build
@@ -55,6 +69,7 @@ jobs:
           name: guest
           path: target/guest
       - run: cargo build -p anzu-cli
+      - run: chmod +x target/guest/hello
       - name: Run translated programs
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
