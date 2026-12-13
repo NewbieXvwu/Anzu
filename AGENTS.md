@@ -86,3 +86,17 @@ The hard rules, detailed in CONTRIBUTING.md:
   `crates/abi/src/syscalls.rs`); never edit them by hand.
 - Documentation states current contracts briefly. Git history is the worklog:
   no progress logs, investigation diaries or handoff files.
+
+## Showing progress
+
+The owner follows the work on GitHub, so it has to be visible while it
+happens, not only when it lands.
+
+- Open a draft pull request as soon as work that takes more than a few
+  minutes starts. Its description is a checklist of the planned steps; tick
+  each one as it is done and push small commits often.
+- Post key results, from CI or an experiment, as a pull request comment when
+  they come in: what ran, where, and what it showed.
+- The pinned Roadmap issue (#4) mirrors [docs/roadmap.md](docs/roadmap.md).
+  Link each new pull request under its milestone there, and tick a milestone
+  when it is done.
