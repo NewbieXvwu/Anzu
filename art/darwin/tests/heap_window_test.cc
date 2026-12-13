@@ -27,11 +27,14 @@ int main(int,char**argv) {
   const auto base=art::HeapReferenceBase(); const auto page=art::HeapReferencePageSize();
   REQUIRE(base>UINT32_MAX && page==16384 && page==art::GetPageSizeSlow());
   REQUIRE(Protection(base)==VM_PROT_NONE);
+  // Aligned to its size: a reference is the low 32 bits of its address.
+  REQUIRE((base&0xffffffffULL)==0);
   std::string error;
   auto small=art::MemMap::MapAnonymous("native-window-test",page+1,PROT_READ|PROT_WRITE,true,&error);
   REQUIRE(small.IsValid()); REQUIRE(small.Size()==page+1 && small.BaseSize()==2*page);
   auto begin=reinterpret_cast<uintptr_t>(small.Begin()); REQUIRE(begin>=base+page && begin+small.BaseSize()<=base+(1ULL<<32));
   REQUIRE(art::DecodeHeapReference<uint8_t>(art::EncodeHeapReference(small.Begin()))==small.Begin());
+  REQUIRE(art::EncodeHeapReference(small.Begin())==static_cast<uint32_t>(begin));
   REQUIRE(art::EncodeHeapReference(nullptr)==0 && art::DecodeHeapReference<void>(0)==nullptr);
   std::memset(small.Begin(),0x71,small.Size()); small.Reset();
   REQUIRE(Protection(begin)==VM_PROT_NONE);
