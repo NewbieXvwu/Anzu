@@ -31,8 +31,9 @@ From the top:
    scratch.
 6. **Loader and translator.** Rewrites Android ELF shared objects and
    executables into signed Mach-O images: `svc #0` becomes a call into the
-   runtime, and thread-pointer and `x18` uses are rewritten where the host
-   needs it. A dynamic loader maps the result at the ELF's own addresses.
+   runtime, every `tpidr_el0` access is rewritten (XNU keeps the CPU number
+   there, see [thread pointer](thread-pointer.md)), and so are `x18` uses
+   where the host needs it. A dynamic loader maps the result at the ELF's own addresses.
    Code that was not translated runs in an interpreter, slowly.
 
 A build pipeline unpacks a system image, translates it, signs the result and
@@ -63,6 +64,7 @@ interpreter.
 | `crates/abi` (`anzu-abi`) | The arm64 Linux user ABI: syscall numbers now, structures as the runtime needs them. Host-neutral. |
 | `crates/elf` (`anzu-elf`) | Reads Android ELF files and finds what the translator must rewrite. Host-neutral. |
 | `crates/cli` (`anzu`) | Developer commands, starting with `anzu elf`. |
+| `experiments/tpidr-el0` (`tpidr-probe`) | Measures what the host kernel does with `TPIDR_EL0` and `TPIDR2_EL0` ([thread pointer](thread-pointer.md)). |
 
 Crates for the runtime, the Mach-O writer and the loader arrive with the
 milestones that need them ([roadmap](roadmap.md)).
