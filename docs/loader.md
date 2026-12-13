@@ -73,16 +73,24 @@ executable pages from signed images.
   `OUT/elf/PATH`, the ELF the guest sees, and `OUT/image/PATH.anzu`, its
   Mach-O image. The guest ELF is the original with code rewritten and two
   more `PT_LOAD`s after the others, the stubs (`r-x`) and the slots
-  (`rw-`), so `linker64`'s address-space reservation covers them; its
-  program header table moves to the start of the stub segment.
-- **Root.** `anzu run --root ROOT --translated OUT` makes `ROOT` the guest's
-  `/`. A path resolves inside the root, absolute symbolic links included,
+  (`rw-`), so `linker64`'s address-space reservation covers them. Its
+  program header table moves behind the stubs, and the header's
+  `e_phoff`/`e_phnum` with it, in the image too. The stub segment starts
+  past both the last segment and the end of the file, at the address its
+  file offset implies, because `linker64` finds its own program headers at
+  `base + e_phoff`.
+- **Root.** `anzu run --root ROOT --translated OUT PATH` makes `ROOT` the
+  guest's `/` and runs the image of guest path `PATH`. A path resolves inside the root, absolute symbolic links included,
   and a translated file in `OUT/elf` shadows the original. `/dev/null`,
   `/dev/zero`, `/dev/random` and `/dev/urandom` are the host's.
-- **Mapping.** A guest `mmap` of a translated ELF with `PROT_EXEC` maps the
-  same range of its image instead, after registering the image's signature;
-  every other mapping comes from the guest ELF. When the stub segment is
-  mapped, the runtime fills its slots.
+- **Mapping.** A guest `mmap` of a translated ELF at the file offset of an
+  executable segment maps that segment of its image instead, after
+  registering the image's signature; every other mapping comes from the
+  guest ELF. When the slot segment is mapped, the runtime fills its slots.
 - **Start.** For a dynamic program the runtime maps the program and its
   `PT_INTERP` the way Linux does and enters the interpreter with `AT_BASE`
-  set; a static program is entered directly.
+  set; a static program is entered directly. Every image of one run uses
+  the program's thread-pointer mode.
+- **Test.** `tests/guest/mini-root.sh` copies `linker64` and bionic out of an
+  unpacked system image; `tests/guest/check-dynamic.sh` runs
+  `tests/guest/dynamic.c` from there.

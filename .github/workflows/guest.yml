@@ -31,9 +31,32 @@ jobs:
             target/guest/hello-pie
             target/guest/bionic
             target/guest/files
+            target/guest/dynamic
+
+  # A small guest root out of Google's system image for the dynamic test.
+  # It goes into the repository's cache, never into an artifact: the image
+  # is not redistributable.
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/mini-root
+          key: mini-root-android-37.2-ps16k-${{ hashFiles('tests/guest/mini-root.sh') }}
+          enableCrossOsArchive: true
+      - name: Fetch the system image
+        if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 25
+        run: |
+          sudo apt-get update -q >/dev/null && sudo apt-get install -y -q erofs-utils >/dev/null
+          tools/fetch-system-image.py --apex com.android.runtime --out work/images/dev
+          tests/guest/mini-root.sh work/images/dev/rootfs work/mini-root
 
   qemu:
-    needs: build
+    needs: [build, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -42,6 +65,12 @@ jobs:
         with:
           name: guest
           path: target/guest
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/mini-root
+          key: mini-root-android-37.2-ps16k-${{ hashFiles('tests/guest/mini-root.sh') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
       - name: Install qemu-user-static
         timeout-minutes: 8
         run: sudo apt-get update -q >/dev/null && sudo apt-get install -y -q qemu-user-static >/dev/null
@@ -50,9 +79,10 @@ jobs:
         run: |
           chmod +x target/guest/*
           tests/guest/qemu.sh target/guest
+          GUEST_ROOT=work/mini-root GUEST_TESTS=dynamic:5 tests/guest/qemu.sh target/guest
 
   macos:
-    needs: build
+    needs: [build, image]
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +97,19 @@ jobs:
         with:
           name: guest
           path: target/guest
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/mini-root
+          key: mini-root-android-37.2-ps16k-${{ hashFiles('tests/guest/mini-root.sh') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
       - run: cargo build -p anzu-cli
       - name: Run translated programs
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
+      - name: Run the dynamic program through linker64
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          chmod +x target/guest/dynamic
+          tests/guest/check-dynamic.sh target/debug/anzu target/guest work/mini-root

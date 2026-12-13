@@ -4,9 +4,14 @@
 //! - `anzu elf [--page BYTES] [--syscalls] PATH...` inspects every arm64
 //!   ELF file under the given paths and prints one line per file, then a
 //!   summary.
-//! - `anzu translate [--tp stub|sme] ELF -o IMAGE` translates an ELF file
-//!   into an Anzu image (`docs/loader.md`).
-//! - `anzu run IMAGE [ARGS...]` runs a signed image (Apple hosts only).
+//! - `anzu translate [--tp stub|sme] ELF -o IMAGE [--elf GUEST]` translates
+//!   an ELF file into an Anzu image and, with `--elf`, writes the ELF file
+//!   the guest sees in its place (`docs/loader.md`).
+//! - `anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]`
+//!   translates every arm64 program and library under ROOT (or under the
+//!   given paths inside it) into `OUT/elf/PATH` and `OUT/image/PATH.anzu`.
+//! - `anzu run [--root DIR [--translated OUT]] IMAGE [ARGS...]` runs a signed
+//!   image (Apple hosts only).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,8 +20,9 @@ use std::process::ExitCode;
 use anzu_elf::{ElfReport, Linkage};
 
 const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...
-       anzu translate [--tp stub|sme] ELF -o IMAGE
-       anzu run [--root DIR] IMAGE [ARGS...]";
+       anzu translate [--tp stub|sme] ELF -o IMAGE [--elf GUEST]
+       anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]
+       anzu run [--root DIR [--translated OUT]] IMAGE [ARGS...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,8 +55,10 @@ fn main() -> ExitCode {
 
 fn translate(args: &[String]) -> Result<(), String> {
     let mut tp = anzu_image::TpMode::Stub;
-    let mut input = None;
+    let mut tree = None;
     let mut output = None;
+    let mut guest_elf = None;
+    let mut paths = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -61,46 +69,132 @@ fn translate(args: &[String]) -> Result<(), String> {
                     _ => return Err("--tp wants stub or sme".into()),
                 }
             }
-            "-o" => output = Some(it.next().ok_or("-o wants a path")?.clone()),
-            _ if input.is_none() => input = Some(a.clone()),
-            _ => return Err(format!("unexpected argument {a}\n{USAGE}")),
+            "-o" => output = Some(PathBuf::from(it.next().ok_or("-o wants a path")?)),
+            "--elf" => guest_elf = Some(PathBuf::from(it.next().ok_or("--elf wants a path")?)),
+            "--tree" => tree = Some(PathBuf::from(it.next().ok_or("--tree wants a directory")?)),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}")),
+            _ => paths.push(PathBuf::from(a)),
         }
     }
-    let (input, output) = input.zip(output).ok_or(USAGE)?;
-    let data = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
-    let t = anzu_translate::translate(&data, tp).map_err(|e| format!("{input}: {e}"))?;
-    std::fs::write(&output, &t.image).map_err(|e| format!("{output}: {e}"))?;
+    let output = output.ok_or(USAGE)?;
+    if let Some(root) = tree {
+        return translate_tree(tp, &root, &paths, &output);
+    }
+    let [input] = paths.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let data = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let t =
+        anzu_translate::translate(&data, tp).map_err(|e| format!("{}: {e}", input.display()))?;
+    std::fs::write(&output, &t.image).map_err(|e| format!("{}: {e}", output.display()))?;
+    if let Some(path) = guest_elf {
+        std::fs::write(&path, &t.elf).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     eprintln!(
-        "{input}: {} svc, {} tpidr_el0 reads, {} writes; {} bytes of stubs",
-        t.stats.svc, t.stats.tpidr_reads, t.stats.tpidr_writes, t.stats.stub_bytes
+        "{}: {} svc, {} tpidr_el0 reads, {} writes; {} bytes of stubs",
+        input.display(),
+        t.stats.svc,
+        t.stats.tpidr_reads,
+        t.stats.tpidr_writes,
+        t.stats.stub_bytes
     );
+    Ok(())
+}
+
+/// Whether `data` starts like an arm64 ELF program or shared library.
+fn is_arm64_elf(data: &[u8]) -> bool {
+    data.len() >= 20
+        && data[..4] == *b"\x7fELF"
+        && data[4] == 2
+        && data[5] == 1
+        && matches!(u16::from_le_bytes([data[16], data[17]]), 2 | 3)
+        && u16::from_le_bytes([data[18], data[19]]) == 183
+}
+
+fn translate_tree(
+    tp: anzu_image::TpMode,
+    root: &Path,
+    paths: &[PathBuf],
+    output: &Path,
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    let starts: Vec<PathBuf> = if paths.is_empty() {
+        vec![root.to_owned()]
+    } else {
+        paths
+            .iter()
+            .map(|p| root.join(p.strip_prefix("/").unwrap_or(p)))
+            .collect()
+    };
+    for start in &starts {
+        collect(start, &mut files).map_err(|e| format!("{}: {e}", start.display()))?;
+    }
+    files.sort();
+    let (mut done, mut failed) = (0u64, 0u64);
+    for file in &files {
+        let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if !is_arm64_elf(&data) {
+            continue;
+        }
+        let rel = file.strip_prefix(root).expect("collected under the root");
+        let t = match anzu_translate::translate(&data, tp) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("/{}: {e}", rel.display());
+                failed += 1;
+                continue;
+            }
+        };
+        let elf = output.join("elf").join(rel);
+        let mut image = output.join("image").join(rel).into_os_string();
+        image.push(".anzu");
+        for (path, bytes) in [(elf, &t.elf), (PathBuf::from(image), &t.image)] {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        done += 1;
+    }
+    eprintln!("{done} files translated, {failed} failed");
+    if failed > 0 {
+        return Err(format!("{failed} files could not be translated"));
+    }
     Ok(())
 }
 
 #[cfg(target_vendor = "apple")]
 fn run(mut args: &[String]) -> String {
     let mut root = None;
-    if args.first().map(String::as_str) == Some("--root") {
+    let mut translated = None;
+    loop {
+        let slot = match args.first().map(String::as_str) {
+            Some("--root") => &mut root,
+            Some("--translated") => &mut translated,
+            _ => break,
+        };
         let Some(dir) = args.get(1) else {
             return USAGE.into();
         };
-        root = match std::fs::canonicalize(dir) {
+        *slot = match std::fs::canonicalize(dir) {
             Ok(p) => Some(p),
             Err(e) => return format!("{dir}: {e}"),
         };
         args = &args[2..];
     }
-    let Some(image) = args.first() else {
+    let Some(program) = args.first() else {
         return USAGE.into();
     };
     anzu_runtime::darwin::set_strace(std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1"));
-    // The guest's argv[0] is the image name without the .anzu suffix.
+    // The guest's argv[0] is the guest path with --translated, else the
+    // image name without the .anzu suffix.
     let mut argv: Vec<String> = args.to_vec();
-    let name = std::path::Path::new(image)
-        .file_name()
-        .map(|n| n.to_string_lossy().trim_end_matches(".anzu").to_string())
-        .unwrap_or_default();
-    argv[0] = name;
+    if translated.is_none() {
+        argv[0] = Path::new(program)
+            .file_name()
+            .map(|n| n.to_string_lossy().trim_end_matches(".anzu").to_string())
+            .unwrap_or_default();
+    }
     let env: Vec<String> = std::env::var("ANZU_GUEST_ENV")
         .map(|e| {
             e.split(':')
@@ -109,7 +203,7 @@ fn run(mut args: &[String]) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    match anzu_runtime::darwin::run(image, &argv, &env, root.as_deref()) {
+    match anzu_runtime::darwin::run(program, &argv, &env, root.as_deref(), translated.as_deref()) {
         Ok(never) => match never {},
         Err(e) => e,
     }

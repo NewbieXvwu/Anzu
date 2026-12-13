@@ -5,29 +5,19 @@
 mod entry;
 mod fs;
 mod syscall;
+mod translated;
 mod vm;
 
 use std::ffi::CString;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anzu_abi::auxv::*;
-use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode, slot};
+use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode};
 
 use crate::vfs::Root;
 
 pub use syscall::set_strace;
-
-/// `fcntl` command that registers a code signature embedded in the file.
-const F_ADDFILESIGS_RETURN: libc::c_int = 97;
-
-/// `fsignatures_t` from `<sys/fcntl.h>`.
-#[repr(C)]
-struct FSignatures {
-    fs_file_start: libc::off_t,
-    fs_blob_start: *mut libc::c_void,
-    fs_blob_size: libc::size_t,
-}
 
 const STACK_SIZE: usize = 8 << 20;
 
@@ -88,6 +78,8 @@ struct Loaded {
     image: Image,
     /// Host address of image address 0.
     slide: u64,
+    /// The program interpreter the ELF file names, if any.
+    interp: Option<String>,
 }
 
 impl Loaded {
@@ -95,24 +87,16 @@ impl Loaded {
     fn host(&self, v: u64) -> u64 {
         self.slide + self.image.info.image_addr(v)
     }
+
+    /// What the guest's addresses differ from the ELF file's by.
+    fn bias(&self) -> u64 {
+        self.host(self.image.info.elf_base) - self.image.info.elf_base
+    }
 }
 
-fn map_image(path: &str) -> Result<Loaded, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let image = anzu_image::read(&data).map_err(|e| format!("{path}: {e}"))?;
-    let (sig_off, sig_size) = image
-        .code_signature
-        .ok_or_else(|| format!("{path}: not signed (run codesign -s - on it)"))?;
-    let mut sigs = FSignatures {
-        fs_file_start: 0,
-        fs_blob_start: sig_off as usize as *mut libc::c_void,
-        fs_blob_size: sig_size as usize,
-    };
-    // SAFETY: sigs is a valid fsignatures_t for this descriptor.
-    if unsafe { libc::fcntl(file.as_raw_fd(), F_ADDFILESIGS_RETURN, &mut sigs) } == -1 {
-        return Err(os_error("registering the code signature"));
-    }
+fn map_image(path: &Path) -> Result<Loaded, String> {
+    let translated::Opened { file, data, image } = translated::open(path)?;
+    let interp = image.interpreter(&data);
 
     let span_end = image
         .segments
@@ -205,7 +189,13 @@ fn map_image(path: &str) -> Result<Loaded, String> {
             }
         }
     }
-    Ok(Loaded { image, slide })
+    // SAFETY: the slots lie in the writable __ANZU_DATA segment just mapped.
+    unsafe { translated::fill_slots(slide + image.info.slots) };
+    Ok(Loaded {
+        image,
+        slide,
+        interp,
+    })
 }
 
 /// The hardware capabilities to report: what every Apple arm64 CPU has,
@@ -288,30 +278,29 @@ fn host_regions() -> String {
 
 /// Loads the image at `path` and runs it with `args` (the first is the
 /// program's own name) and `env`, with `root` as the guest's `/` (the
-/// host's own `/` when `None`). Returns only on failure.
+/// host's own `/` when `None`). With `translated`, the output of
+/// `anzu translate --tree` for that root, `path` is the program's guest
+/// path, and the files it loads come from there. Returns only on failure.
 pub fn run(
     path: &str,
     args: &[String],
     env: &[String],
     root: Option<&Path>,
+    translated: Option<&Path>,
 ) -> Result<std::convert::Infallible, String> {
+    let root = Root::new(
+        root.unwrap_or(Path::new("/")),
+        translated.map(|t| t.join("elf")),
+    );
     let exe = match args.first() {
         Some(a) if a.starts_with('/') => a.clone(),
         Some(a) => format!("/{a}"),
         None => String::from("/"),
     };
-    fs::init(Root::new(root.unwrap_or(Path::new("/")), None), exe);
-    let loaded = map_image(path)?;
-    let info = loaded.image.info.clone();
-    let sme = match info.tp_mode {
-        TpMode::Sme if !sme_usable() => {
-            return Err(format!(
-                "{path} was translated with --tp sme, and this host has no usable SME"
-            ));
-        }
-        TpMode::Sme => true,
-        TpMode::Stub => false,
-    };
+    fs::init(root, exe.clone());
+    if let Some(t) = translated {
+        translated::set_dir(t);
+    }
 
     // The TSD slot that holds the guest thread pointer on the stub path.
     let mut key: libc::pthread_key_t = 0;
@@ -322,17 +311,46 @@ pub fn run(
         }
         libc::pthread_setspecific(key, std::ptr::null());
     }
-
-    let slots = loaded.slide + info.slots;
+    // Every image of one run has the same thread-pointer mode; the program
+    // decides it.
+    let image_of = |guest: &str| -> Result<PathBuf, String> {
+        let r = fs::resolve(guest).map_err(|e| format!("{guest}: guest errno {e}"))?;
+        translated::image_path(&r.guest).ok_or_else(|| format!("{}: not translated", r.guest))
+    };
+    let program = if translated.is_some() {
+        image_of(path)?
+    } else {
+        PathBuf::from(path)
+    };
+    let header = anzu_image::read(&std::fs::read(&program).map_err(|e| format!("{path}: {e}"))?)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let sme = match header.info.tp_mode {
+        TpMode::Sme if !sme_usable() => {
+            return Err(format!(
+                "{path} was translated with --tp sme, and this host has no usable SME"
+            ));
+        }
+        TpMode::Sme => true,
+        TpMode::Stub => false,
+    };
     let entry_fn = if sme {
         entry::anzu_syscall_entry_sme as *const () as u64
     } else {
         entry::anzu_syscall_entry as *const () as u64
     };
-    // SAFETY: the slots lie in the writable __ANZU_DATA segment just mapped.
-    unsafe {
-        *((slots + slot::SYSCALL_ENTRY) as *mut u64) = entry_fn;
-        *((slots + slot::TP_TSD_OFFSET) as *mut u64) = 8 * key as u64;
+    translated::set_slots([entry_fn, 8 * key as u64]);
+
+    let loaded = map_image(&program)?;
+    let info = loaded.image.info.clone();
+    let interp = match &loaded.interp {
+        Some(i) if translated.is_some() => Some(map_image(&image_of(i)?)?),
+        Some(i) => return Err(format!("{path} needs {i}: run it with --translated")),
+        None => None,
+    };
+    if let Some(i) = &interp
+        && i.image.info.tp_mode != info.tp_mode
+    {
+        return Err("the program and its interpreter use different --tp modes".into());
     }
 
     // SAFETY: a fresh anonymous mapping for the guest stack.
@@ -369,7 +387,7 @@ pub fn run(
         (AT_CLKTCK, 100),
         (AT_PHENT, info.phent.into()),
         (AT_PHNUM, info.phnum.into()),
-        (AT_BASE, 0),
+        (AT_BASE, interp.as_ref().map_or(0, Loaded::bias)),
         (AT_FLAGS, 0),
         (AT_ENTRY, loaded.host(info.entry)),
         (AT_UID, uid.into()),
@@ -391,7 +409,10 @@ pub fn run(
         std::ptr::copy_nonoverlapping(st.bytes.as_ptr(), st.sp as *mut u8, st.bytes.len());
     }
 
-    let entry = loaded.host(info.entry);
-    // SAFETY: entry is the translated program's entry point, mapped above.
+    let entry = match &interp {
+        Some(i) => i.host(i.image.info.entry),
+        None => loaded.host(info.entry),
+    };
+    // SAFETY: entry is the translated entry point, mapped above.
     unsafe { entry::anzu_enter(entry, st.sp, 0, sme.into()) }
 }
