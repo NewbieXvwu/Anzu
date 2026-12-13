@@ -164,6 +164,13 @@ fn translate_tree(
             }
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         }
+        // The ELF copy stands in for the original in the guest's view, so
+        // it keeps the original's permissions (execute bits included).
+        let perms = std::fs::metadata(file)
+            .map_err(|e| format!("{}: {e}", file.display()))?
+            .permissions();
+        let elf = output.join("elf").join(rel);
+        std::fs::set_permissions(&elf, perms).map_err(|e| format!("{}: {e}", elf.display()))?;
         done += 1;
         fips += u64::from(t.stats.fips_hash);
     }
