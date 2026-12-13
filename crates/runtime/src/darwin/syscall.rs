@@ -92,6 +92,83 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
 }
 
 /// Linux clock ids to Darwin ones.
+// Linux open flags that differ from Darwin's (asm-generic/fcntl.h).
+const LINUX_O_APPEND: u64 = 0o2000;
+const LINUX_O_NONBLOCK: u64 = 0o4000;
+const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
+
+fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
+    // SAFETY: none of these commands take a pointer.
+    unsafe {
+        match cmd {
+            0 => ret(libc::fcntl(fd, libc::F_DUPFD, arg as i32).into()),
+            LINUX_F_DUPFD_CLOEXEC => ret(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as i32).into()),
+            1 => ret(libc::fcntl(fd, libc::F_GETFD).into()),
+            2 => ret(libc::fcntl(fd, libc::F_SETFD, arg as i32).into()),
+            3 => {
+                let r = libc::fcntl(fd, libc::F_GETFL);
+                if r == -1 {
+                    return errno();
+                }
+                let mut f = (r & libc::O_ACCMODE) as u64;
+                if r & libc::O_APPEND != 0 {
+                    f |= LINUX_O_APPEND;
+                }
+                if r & libc::O_NONBLOCK != 0 {
+                    f |= LINUX_O_NONBLOCK;
+                }
+                f as i64
+            }
+            4 => {
+                let mut f = 0;
+                if arg & LINUX_O_APPEND != 0 {
+                    f |= libc::O_APPEND;
+                }
+                if arg & LINUX_O_NONBLOCK != 0 {
+                    f |= libc::O_NONBLOCK;
+                }
+                ret(libc::fcntl(fd, libc::F_SETFL, f).into())
+            }
+            _ => -EINVAL,
+        }
+    }
+}
+
+// The guest has one thread until clone arrives: nobody else can wake a
+// waiter or be woken.
+fn futex(addr: u64, op: u64, val: u64) -> i64 {
+    const WAIT: u64 = 0;
+    const WAKE: u64 = 1;
+    const WAIT_BITSET: u64 = 9;
+    const WAKE_BITSET: u64 = 10;
+    match op & 0x7f {
+        WAKE | WAKE_BITSET => 0,
+        WAIT | WAIT_BITSET => {
+            // SAFETY: the guest passed the futex word's address.
+            if unsafe { *(addr as *const u32) } != val as u32 {
+                -EAGAIN
+            } else {
+                not_implemented(nr::FUTEX)
+            }
+        }
+        _ => -ENOSYS,
+    }
+}
+
+fn sched_getaffinity(len: u64, mask: u64) -> i64 {
+    // Linux returns the kernel's cpumask size; one u64 covers any Apple chip.
+    if len < 8 {
+        return -EINVAL;
+    }
+    let n = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(64);
+    let bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    // SAFETY: the guest passed a buffer of at least len bytes.
+    unsafe { *(mask as *mut u64) = bits };
+    8
+}
+
 fn clock(id: u64) -> Option<libc::clockid_t> {
     Some(match id {
         0 | 8 => libc::CLOCK_REALTIME,       // REALTIME, REALTIME_ALARM
@@ -227,8 +304,17 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 if nr == nr::RT_SIGACTION && a[2] != 0 {
                     std::ptr::write_bytes(a[2] as *mut u8, 0, 32);
                 }
+                if nr == nr::SIGALTSTACK && a[1] != 0 {
+                    // stack_t { ss_sp, ss_flags = SS_DISABLE, ss_size }
+                    std::ptr::write_bytes(a[1] as *mut u8, 0, 24);
+                    *((a[1] + 8) as *mut i32) = 2;
+                }
                 0
             }
+            nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
+            nr::FUTEX => futex(a[0], a[1], a[2]),
+            nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
+            nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::PRCTL => 0,
             nr::IOCTL => -ENOTTY,
             nr::OPENAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::NEWFSTATAT => {

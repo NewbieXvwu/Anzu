@@ -2,15 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Builds the guest test programs into OUT (default: target/guest).
 #   tests/guest/build.sh [OUT]
-# CLANG names a clang that can target aarch64 Linux and link with lld
-# (the NDK's works; so does a distribution clang with lld).
+# NDK names an Android NDK (r27 or later); its clang builds both the
+# freestanding program and the static bionic one.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-target/guest}
-cc=${CLANG:-clang}
+: "${NDK:?set NDK to an Android NDK}"
+cc=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin/clang)
+# Guest executables are linked above 4 GiB, clear of the host's __PAGEZERO.
+ld="-Wl,--image-base=0x6000000000 -Wl,-z,max-page-size=16384"
 mkdir -p "$out"
 "$cc" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector \
-    -nostdlib -static -fuse-ld=lld -Wall -Werror \
-    -Wl,--image-base=0x6000000000 -Wl,-z,max-page-size=16384 \
+    -nostdlib -static -fuse-ld=lld -Wall -Werror $ld \
     "$here/start.S" "$here/hello.c" -o "$out/hello"
-echo "built $out/hello"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/bionic.c" -o "$out/bionic"
+echo "built $out/hello $out/bionic"

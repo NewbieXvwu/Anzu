@@ -1,0 +1,11 @@
+hello from bionic
+argv[0] = bionic
+argv[1] = one
+argv[2] = two words
+tls 42
+malloc works
+Linux aarch64
+errno Bad file descriptor
+clock ok
+page size 16384
+self ok
