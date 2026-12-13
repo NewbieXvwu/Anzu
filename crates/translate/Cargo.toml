@@ -12,6 +12,8 @@ publish.workspace = true
 anzu-elf.workspace = true
 anzu-image.workspace = true
 object.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

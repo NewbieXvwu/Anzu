@@ -79,6 +79,10 @@ executable pages from signed images.
   past both the last segment and the end of the file, at the address its
   file offset implies, because `linker64` finds its own program headers at
   `base + e_phoff`.
+- **Self-checking code.** BoringSSL's FIPS module (`libcrypto.so`) checks an
+  HMAC of its own code when it loads. The translator finds the module and
+  its expected hash through the code that loads them (`crates/translate/src/fips.rs`)
+  and stores the HMAC of the translated code in the hash's place.
 - **Root.** `anzu run --root ROOT --translated OUT PATH` makes `ROOT` the
   guest's `/` and runs the image of guest path `PATH`. A path resolves inside the root, absolute symbolic links included,
   and a translated file in `OUT/elf` shadows the original. `/dev/null`,

@@ -315,6 +315,28 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EXIT | nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
             nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => libc::getpid().into(),
             nr::GETPPID => libc::getppid().into(),
+            nr::GETPGID => ret(libc::getpgid(a[0] as i32).into()),
+            nr::SETPGID => ret(libc::setpgid(a[0] as i32, a[1] as i32).into()),
+            nr::GETSID => ret(libc::getsid(a[0] as i32).into()),
+            nr::SETSID => ret(libc::setsid().into()),
+            nr::UMASK => libc::umask(a[0] as libc::mode_t).into(),
+            // struct rusage has the same layout; RUSAGE_THREAD is Linux's.
+            nr::GETRUSAGE if a[0] as i32 == 0 || a[0] as i32 == -1 => {
+                ret(libc::getrusage(a[0] as i32, a[1] as *mut _).into())
+            }
+            nr::GETRUSAGE => -EINVAL,
+            // Until signals are delivered, a signal sent to the process
+            // takes its host default action, which ends it for abort().
+            nr::KILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => {
+                // kill(pid, sig); tgkill and rt_tgsigqueueinfo(tgid, tid, sig, ..).
+                let pid = a[0] as i32;
+                let sig = if nr == nr::KILL { a[1] } else { a[2] } as u32;
+                match crate::signal::to_darwin(sig) {
+                    Some(d) => ret(libc::kill(pid, d as i32).into()),
+                    None if sig == 0 => ret(libc::kill(pid, 0).into()),
+                    None => -EINVAL,
+                }
+            }
             nr::GETUID => libc::getuid().into(),
             nr::GETEUID => libc::geteuid().into(),
             nr::GETGID => libc::getgid().into(),

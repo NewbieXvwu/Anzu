@@ -91,12 +91,17 @@ fn translate(args: &[String]) -> Result<(), String> {
         std::fs::write(&path, &t.elf).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     eprintln!(
-        "{}: {} svc, {} tpidr_el0 reads, {} writes; {} bytes of stubs",
+        "{}: {} svc, {} tpidr_el0 reads, {} writes; {} bytes of stubs{}",
         input.display(),
         t.stats.svc,
         t.stats.tpidr_reads,
         t.stats.tpidr_writes,
-        t.stats.stub_bytes
+        t.stats.stub_bytes,
+        if t.stats.fips_hash {
+            "; FIPS module hash replaced"
+        } else {
+            ""
+        }
     );
     Ok(())
 }
@@ -130,7 +135,7 @@ fn translate_tree(
         collect(start, &mut files).map_err(|e| format!("{}: {e}", start.display()))?;
     }
     files.sort();
-    let (mut done, mut failed) = (0u64, 0u64);
+    let (mut done, mut failed, mut fips) = (0u64, 0u64, 0u64);
     for file in &files {
         let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
         if !is_arm64_elf(&data) {
@@ -155,8 +160,9 @@ fn translate_tree(
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         done += 1;
+        fips += u64::from(t.stats.fips_hash);
     }
-    eprintln!("{done} files translated, {failed} failed");
+    eprintln!("{done} files translated ({fips} FIPS module hashes replaced), {failed} failed");
     if failed > 0 {
         return Err(format!("{failed} files could not be translated"));
     }
