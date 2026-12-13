@@ -25,6 +25,8 @@ it. nterp is then enabled on Darwin.
  art/runtime/arch/arm64/asm_support_arm64.S    | 55 ++++++++++++++++++-
  art/runtime/arch/arm64/fault_handler_arm64.cc |  8 +++
  .../arch/arm64/quick_entrypoints_arm64.S      | 13 +++++
+ .../quick/quick_trampoline_entrypoints.cc     | 23 ++++++--
+ .../quick/runtime_entrypoints_list.h          | 10 ++--
  art/runtime/fault_handler.cc                  | 15 +++++
  art/runtime/interpreter/mterp/arm64ng/array.S | 12 ++--
  .../interpreter/mterp/arm64ng/control_flow.S  |  1 +
@@ -32,7 +34,7 @@ it. nterp is then enabled on Darwin.
  art/runtime/interpreter/mterp/arm64ng/main.S  | 36 ++++++++++++
  .../interpreter/mterp/arm64ng/object.S        | 26 +++++++--
  art/runtime/interpreter/mterp/nterp.cc        |  8 +--
- 11 files changed, 174 insertions(+), 34 deletions(-)
+ 13 files changed, 197 insertions(+), 44 deletions(-)
 
 diff --git a/art/libartbase/base/mem_map.cc b/art/libartbase/base/mem_map.cc
 index edce9871f751307ef14c6ae4a3a8f9a9daf8f078..d1b4e65355dc60b6a0fa8b48605143f1406cbb23 100644
@@ -253,6 +255,122 @@ index 8215fdb9e00304c727e40bf4fc30de4e02adde5f..99a33f0a264d835006af58c4e4113f98
  #if defined(USE_READ_BARRIER) && !defined(USE_BAKER_READ_BARRIER)
      READ_BARRIER_SLOW x3, w3, x0, MIRROR_OBJECT_CLASS_OFFSET
      READ_BARRIER_SLOW x3, w3, x3, MIRROR_CLASS_COMPONENT_TYPE_OFFSET
+diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+index 2e4bc344f565b13c02549adbe23ff7193df4f3ba..7ae1170ff0b7005e286010f26c7ee60b844ff6ac 100644
+--- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+@@ -897,6 +897,14 @@ void BuildQuickArgumentVisitor::Visit() {
+   args_->push_back(val);
+ }
+ 
++// A reference that managed code passes in a register: StackReference bits,
++// which are the low 32 bits of the address. Static calls leave an unrelated
++// value in the receiver register, so this does not check the window.
++static inline mirror::Object* DecodeQuickArgReference(uint32_t ref) {
++  return ref == 0u ? nullptr
++                   : reinterpret_cast<mirror::Object*>(HeapReferenceBase() + ref);
++}
++
+ // Handler for invocation on proxy methods. On entry a frame will exist for the proxy object method
+ // which is responsible for recording callee save registers. We explicitly place into jobjects the
+ // incoming reference arguments (so they survive GC). We invoke the invocation handler, which is a
+@@ -1208,8 +1216,9 @@ static void DumpB74410240DebugData(ArtMethod** sp) REQUIRES_SHARED(Locks::mutato
+ 
+ // Lazily resolve a method for quick. Called by stub code.
+ extern "C" const void* artQuickResolutionTrampoline(
+-    ArtMethod* called, mirror::Object* receiver, Thread* self, ArtMethod** sp)
++    ArtMethod* called, uint32_t receiver_ref, Thread* self, ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++  mirror::Object* receiver = DecodeQuickArgReference(receiver_ref);
+   // The resolution trampoline stashes the resolved method into the callee-save frame to transport
+   // it. Thus, when exiting, the stack cannot be verified (as the resolved method most likely
+   // does not have the same stack layout as the callee-save method).
+@@ -2342,8 +2351,9 @@ static inline InvokeType GetInvokeTypeFromOpcode(Instruction::Code opcode) {
+ }
+ 
+ extern "C" TwoWordReturn artInvokeWithAccessCheck(
+-    uint32_t method_idx, mirror::Object* raw_this_object, Thread* self, ArtMethod** sp)
++    uint32_t method_idx, uint32_t this_object_ref, Thread* self, ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++  mirror::Object* raw_this_object = DecodeQuickArgReference(this_object_ref);
+   ScopedQuickEntrypointChecks sqec(self);
+   DCHECK_EQ(*sp, Runtime::Current()->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsAndArgs));
+   uint32_t dex_pc;
+@@ -2411,10 +2421,11 @@ extern "C" TwoWordReturn artInvokeWithAccessCheck(
+ // Determine target of interface dispatch. The interface method and this object are known non-null.
+ // The interface method is the method returned by the dex cache in the conflict trampoline.
+ extern "C" TwoWordReturn artInvokeInterfaceTrampoline(ArtMethod* interface_method,
+-                                                      mirror::Object* raw_this_object,
++                                                      uint32_t this_object_ref,
+                                                       Thread* self,
+                                                       ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++  mirror::Object* raw_this_object = DecodeQuickArgReference(this_object_ref);
+   ScopedQuickEntrypointChecks sqec(self);
+ 
+   Runtime* runtime = Runtime::Current();
+@@ -2530,8 +2541,9 @@ extern "C" TwoWordReturn artInvokeInterfaceTrampoline(ArtMethod* interface_metho
+ }
+ 
+ // Returns uint64_t representing raw bits from JValue.
+-extern "C" uint64_t artInvokePolymorphic(mirror::Object* raw_receiver, Thread* self, ArtMethod** sp)
++extern "C" uint64_t artInvokePolymorphic(uint32_t receiver_ref, Thread* self, ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++  mirror::Object* raw_receiver = DecodeQuickArgReference(receiver_ref);
+   ScopedQuickEntrypointChecks sqec(self);
+   DCHECK(raw_receiver != nullptr);
+   DCHECK_EQ(*sp, Runtime::Current()->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsAndArgs));
+@@ -2643,10 +2655,11 @@ extern "C" uint64_t artInvokePolymorphic(mirror::Object* raw_receiver, Thread* s
+   return NanBoxResultIfNeeded(result.GetJ(), shorty[0]);
+ }
+ 
+-extern "C" uint64_t artInvokePolymorphicWithHiddenReceiver(mirror::Object* raw_receiver,
++extern "C" uint64_t artInvokePolymorphicWithHiddenReceiver(uint32_t receiver_ref,
+                                                            Thread* self,
+                                                            ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++  mirror::Object* raw_receiver = DecodeQuickArgReference(receiver_ref);
+   ScopedQuickEntrypointChecks sqec(self);
+   DCHECK(raw_receiver != nullptr);
+   DCHECK(raw_receiver->InstanceOf(WellKnownClasses::java_lang_invoke_MethodHandle.Get()));
+diff --git a/art/runtime/entrypoints/quick/runtime_entrypoints_list.h b/art/runtime/entrypoints/quick/runtime_entrypoints_list.h
+index 47d73f5412f712bc40b2925af493faab65b48053..8f1f5e05b938596e42ed8b3ee5708ee44bc3f183 100644
+--- a/art/runtime/entrypoints/quick/runtime_entrypoints_list.h
++++ b/art/runtime/entrypoints/quick/runtime_entrypoints_list.h
+@@ -107,7 +107,7 @@ class InlineCache;
+       ArtMethod** sp)                                                                             \
+   V(artQuickResolutionTrampoline, REQUIRES_SHARED(Locks::mutator_lock_), const void*,             \
+       ArtMethod* called,                                                                          \
+-      mirror::Object* receiver,                                                                   \
++      uint32_t receiver_ref,                                                                      \
+       Thread* self,                                                                               \
+       ArtMethod** sp)                                                                             \
+   V(artQuickGenericJniTrampoline, REQUIRES_SHARED(Locks::mutator_lock_)                           \
+@@ -130,20 +130,20 @@ class InlineCache;
+   V(artInvokeWithAccessCheck, REQUIRES_SHARED(Locks::mutator_lock_),                              \
+       TwoWordReturn,                                                                              \
+       uint32_t method_idx,                                                                        \
+-      mirror::Object* this_object,                                                                \
++      uint32_t this_object_ref,                                                                   \
+       Thread* self,                                                                               \
+       ArtMethod** sp)                                                                             \
+   V(artInvokeInterfaceTrampoline, REQUIRES_SHARED(Locks::mutator_lock_), TwoWordReturn,           \
+       ArtMethod* interface_method,                                                                \
+-      mirror::Object* raw_this_object,                                                            \
++      uint32_t this_object_ref,                                                                   \
+       Thread* self,                                                                               \
+       ArtMethod** sp)                                                                             \
+   V(artInvokePolymorphic, REQUIRES_SHARED(Locks::mutator_lock_), uint64_t,                        \
+-      mirror::Object* raw_receiver,                                                               \
++      uint32_t receiver_ref,                                                                      \
+       Thread* self,                                                                               \
+       ArtMethod** sp)                                                                             \
+   V(artInvokePolymorphicWithHiddenReceiver, REQUIRES_SHARED(Locks::mutator_lock_), uint64_t,      \
+-      mirror::Object* raw_receiver,                                                               \
++      uint32_t receiver_ref,                                                                      \
+       Thread* self,                                                                               \
+       ArtMethod** sp)                                                                             \
+   V(artInvokeCustom, REQUIRES_SHARED(Locks::mutator_lock_), uint64_t,                             \
 diff --git a/art/runtime/fault_handler.cc b/art/runtime/fault_handler.cc
 index 9c5af2e85b42f11e093a9d2af8c727c88a29dfda..d037f14287bba8bb3825d2c8e17c45989a4028f0 100644
 --- a/art/runtime/fault_handler.cc
