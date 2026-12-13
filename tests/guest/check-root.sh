@@ -1,9 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Runs the dynamically linked test program translated on an Apple host:
-# copies it into a guest root made by mini-root.sh, translates and signs the
-# whole root, and starts the program through the root's linker64.
-#   tests/guest/check-dynamic.sh ANZU GUEST_DIR ROOT [--tp stub|sme]
+# Runs programs from a guest root made by mini-root.sh translated on an Apple
+# host: copies the dynamic test program into the root, translates and signs
+# the whole root, then runs that program and commands.list through the
+# root's linker64.
+#   tests/guest/check-root.sh ANZU GUEST_DIR ROOT [--tp stub|sme]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -20,4 +21,9 @@ trap 'rm -f "$runner"' EXIT
 printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" "/data/local/tmp/$(basename "$p")" "$@"\n' \
     "$anzu" "$root" "$out" > "$runner"
 chmod +x "$runner"
-GUEST_TESTS=dynamic:5 "$here/run.sh" "$dir" "$runner"
+status=0
+GUEST_TESTS=dynamic:5 "$here/run.sh" "$dir" "$runner" || status=1
+printf '#!/bin/sh\nexec "%s" run --root "%s" --translated "%s" "$@"\n' \
+    "$anzu" "$root" "$out" > "$runner"
+"$here/commands.sh" "$dir" "$runner" || status=1
+exit $status

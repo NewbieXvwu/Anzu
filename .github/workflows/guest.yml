@@ -80,6 +80,7 @@ jobs:
           chmod +x target/guest/*
           tests/guest/qemu.sh target/guest
           GUEST_ROOT=work/mini-root GUEST_TESTS=dynamic:5 tests/guest/qemu.sh target/guest
+          GUEST_ROOT=work/mini-root GUEST_COMMANDS=1 tests/guest/qemu.sh target/guest
 
   macos:
     needs: [build, image]
@@ -107,9 +108,9 @@ jobs:
       - name: Run translated programs
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
-      - name: Run the dynamic program through linker64
+      - name: Run programs from the system image through linker64
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           chmod +x target/guest/dynamic
-          tests/guest/check-dynamic.sh target/debug/anzu target/guest work/mini-root
+          tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root

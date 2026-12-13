@@ -6,6 +6,8 @@
 
 pub mod a64;
 
+mod fips;
+
 use anzu_elf::insn;
 use anzu_image::{GUEST_OFFSET, Info, PAGE, Segment, TpMode, prot, slot};
 use object::elf;
@@ -59,6 +61,8 @@ pub struct Stats {
     pub tpidr_reads: u64,
     pub tpidr_writes: u64,
     pub stub_bytes: u64,
+    /// Whether a BoringSSL FIPS module's expected hash was replaced.
+    pub fips_hash: bool,
 }
 
 /// A translated image, the ELF file the guest sees in its place, and what
@@ -315,6 +319,30 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             .collect();
     }
 
+    let fips_module = {
+        let text = file.section_by_name(".text");
+        let rodata = file.section_by_name(".rodata");
+        match (text, rodata) {
+            (Some(t), Some(r)) => {
+                let read = |v: u64, n: u64| -> Option<&[u8]> {
+                    let l = loads
+                        .iter()
+                        .find(|l| l.vaddr <= v && v + n <= l.vaddr + l.filesz)?;
+                    let at = (l.offset + v - l.vaddr) as usize;
+                    data.get(at..at + n as usize)
+                };
+                let code = read(t.address(), t.size()).unwrap_or_default();
+                fips::find(
+                    data,
+                    (t.address(), code),
+                    (r.address(), r.address() + r.size()),
+                    read,
+                )
+            }
+            _ => None,
+        }
+    };
+
     let mut guest = Guest {
         elf_base,
         segments: Vec::new(),
@@ -435,6 +463,26 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     // points at the moved program header table, in the image too.
     let slots_off = page_up(stubs_off + ph_rel + ph_size);
     let mut guest_loads = guest.segments;
+    if let Some(m) = fips_module {
+        let read = |v: u64, n: u64| -> Option<&[u8]> {
+            let (l, bytes) = guest_loads
+                .iter()
+                .find(|(l, _)| l.vaddr <= v && v + n <= l.vaddr + l.filesz)?;
+            let at = (v - page_down(l.vaddr)) as usize;
+            bytes.get(at..at + n as usize)
+        };
+        let h = read(m.text.0, m.text.1 - m.text.0)
+            .zip(read(m.rodata.0, m.rodata.1 - m.rodata.0))
+            .map(|(t, r)| fips::hmac(t, r))
+            .expect("the module was found in these segments");
+        let (l, bytes) = guest_loads
+            .iter_mut()
+            .find(|(l, _)| l.vaddr <= m.hash && m.hash + 32 <= l.vaddr + l.filesz)
+            .expect("the hash was found in a segment");
+        let at = (m.hash - page_down(l.vaddr)) as usize;
+        bytes[at..at + 32].copy_from_slice(&h);
+        stats.fips_hash = true;
+    }
     for (l, bytes) in &mut guest_loads {
         if page_down(l.offset) == 0 && bytes.len() >= 64 {
             // e_phoff (offset 32) and e_phnum (offset 56).
@@ -624,7 +672,8 @@ mod tests {
                 svc: 1,
                 tpidr_reads: 2,
                 tpidr_writes: 1,
-                stub_bytes: 4 * (6 + 7 + 7)
+                stub_bytes: 4 * (6 + 7 + 7),
+                fips_hash: false,
             }
         );
         let image = anzu_image::read(&t.image).unwrap();

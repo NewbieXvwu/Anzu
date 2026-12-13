@@ -8,6 +8,7 @@
 //! hosts.
 
 pub mod errno;
+pub mod signal;
 pub mod stack;
 pub mod uname;
 pub mod vfs;

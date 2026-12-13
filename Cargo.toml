@@ -19,6 +19,8 @@ anzu-translate = { path = "crates/translate" }
 libc = "0.2"
 mach2 = "0.6"
 tempfile = "3"
+hmac = "0.12"
+sha2 = "0.10"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 
 [workspace.lints.rust]
@@ -26,3 +28,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The translator hashes whole libraries (BoringSSL's FIPS check).
+[profile.dev.package.sha2]
+opt-level = 3
