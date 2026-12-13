@@ -152,7 +152,8 @@ add_library(art_runtime_cpp OBJECT ${runtime_sources} ${runtime_enums}
 add_dependencies(art_runtime_cpp art_asm_header)
 target_link_libraries(art_runtime_cpp PRIVATE art_config artprofile artelf nativeloader)
 
-add_library(art_darwin_platform STATIC "${DARWIN}/platform/futex_darwin.cc")
+add_library(art_darwin_platform STATIC "${DARWIN}/platform/futex_darwin.cc"
+  "${DARWIN}/platform/thread_niceness_darwin.cc")
 target_include_directories(art_darwin_platform PUBLIC "${DARWIN}/include")
 
 # ELF-style upstream assembly, expanded by Clang's assembler and respelled

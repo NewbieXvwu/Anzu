@@ -16,7 +16,8 @@ Darwin too: 16 KiB, not the 4 KiB fallback.
 Linux-only paths are compiled out: userfaultfd, mremap() and kernel
 version checks in the mark-compact collector (only its stop-the-world
 fallback could run), sealed memfds, seccomp's SIGSYS, posix_fadvise()
-and per-thread scheduler queries.
+and per-thread scheduler queries. Per-thread nice values, which Darwin
+keeps per process, are recorded by the Darwin platform library.
 
 Ported to Android 17 from art-darwin's platform patch
 (https://github.com/tiann/art-darwin, Apache-2.0). Android 17 changes
@@ -47,7 +48,7 @@ OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
  art/runtime/oat/oat_file.cc                   |   8 +-
  art/runtime/runtime.cc                        |   4 +
  art/runtime/signal_set.h                      |  19 +-
- art/runtime/thread.cc                         |  37 +++-
+ art/runtime/thread.cc                         |  56 +++++-
  art/runtime/thread_list.cc                    |   4 +-
  art/sigchainlib/sigchain.cc                   |  14 +-
  .../main/native/AsynchronousCloseMonitor.cpp  |   5 +-
@@ -59,7 +60,7 @@ OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
  .../ojluni/src/main/native/linux_close.cpp    |   5 +-
  system/core/libutils/include/utils/RWLock.h   |   2 +-
  system/libbase/cmsg.cpp                       |   2 +
- 36 files changed, 546 insertions(+), 60 deletions(-)
+ 36 files changed, 565 insertions(+), 60 deletions(-)
 
 diff --git a/art/libartbase/base/endian_utils.h b/art/libartbase/base/endian_utils.h
 index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123be557f13 100644
@@ -1039,7 +1040,7 @@ index ceda92d4584a13569ddeedcd05448ed90eaf97e4..96f779fe363004e7dd4de22ada630027
          return signal_number;
        }
 diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
-index 0812abeb04e3bd28e28a3134843368ab1c250dc8..0750c69c04e42e4881996c9fd673d9de1cc3ae9b 100644
+index 0812abeb04e3bd28e28a3134843368ab1c250dc8..35409e8936c5f15b5c39c9043054a8fc8075ab71 100644
 --- a/art/runtime/thread.cc
 +++ b/art/runtime/thread.cc
 @@ -22,6 +22,9 @@
@@ -1052,7 +1053,17 @@ index 0812abeb04e3bd28e28a3134843368ab1c250dc8..0750c69c04e42e4881996c9fd673d9de
  
  #include <algorithm>
  #include <atomic>
-@@ -132,7 +135,9 @@
+@@ -76,6 +79,9 @@
+ #include "gc/space/space-inl.h"
+ #include "gc/verify_object.h"
+ #include "gc_root.h"
++#if defined(__APPLE__)
++#include "art_apple/thread_niceness.h"
++#endif
+ #include "handle.h"
+ #include "handle_scope-inl.h"
+ #include "handle_scope.h"
+@@ -132,7 +138,9 @@
  #include <android/set_abort_message.h>
  #endif
  
@@ -1063,7 +1074,7 @@ index 0812abeb04e3bd28e28a3134843368ab1c250dc8..0750c69c04e42e4881996c9fd673d9de
  #include <linux/futex.h>
  #include <sys/syscall.h>
  #endif  // ART_USE_FUTEXES
-@@ -1705,9 +1710,23 @@ void Thread::GetThreadName(std::string& name) const {
+@@ -1705,9 +1713,23 @@ void Thread::GetThreadName(std::string& name) const {
  uint64_t Thread::GetCpuMicroTime() const {
  #if defined(__linux__)
    return Thread::GetCpuNanoTime() / 1000;
@@ -1089,7 +1100,7 @@ index 0812abeb04e3bd28e28a3134843368ab1c250dc8..0750c69c04e42e4881996c9fd673d9de
  #endif
  }
  
-@@ -1719,9 +1738,13 @@ uint64_t Thread::GetCpuNanoTime() const {
+@@ -1719,9 +1741,13 @@ uint64_t Thread::GetCpuNanoTime() const {
    clock_gettime(cpu_clock_id, &now);
    return static_cast<uint64_t>(now.tv_sec) * UINT64_C(1000000000) +
           static_cast<uint64_t>(now.tv_nsec);
@@ -1105,7 +1116,19 @@ index 0812abeb04e3bd28e28a3134843368ab1c250dc8..0750c69c04e42e4881996c9fd673d9de
  #endif
  }
  
-@@ -2309,7 +2332,11 @@ void Thread::DumpState(std::ostream& os, const Thread* thread, pid_t tid) {
+@@ -2301,7 +2327,11 @@ void Thread::DumpState(std::ostream& os, const Thread* thread, pid_t tid) {
+     priority = thread->GetNativePriority();
+   } else {
+     errno = 0;
++#if defined(__APPLE__)
++    int niceness = apple::GetThreadNiceness(tid);
++#else
+     int niceness = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
++#endif
+     if (niceness == -1 && errno != 0) {
+       priority = -1;  // A recognizably bogus value.
+     } else {
+@@ -2309,7 +2339,11 @@ void Thread::DumpState(std::ostream& os, const Thread* thread, pid_t tid) {
      }
    }
  
@@ -1117,6 +1140,42 @@ index 0812abeb04e3bd28e28a3134843368ab1c250dc8..0750c69c04e42e4881996c9fd673d9de
    const char* sched_name = nullptr;
    if (scheduler == SCHED_FIFO) {
      sched_name = " SCHED_FIFO!";
+@@ -2374,7 +2408,11 @@ void Thread::DumpState(std::ostream& os, const Thread* thread, pid_t tid) {
+   }
+ 
+   os << "  | sysTid=" << tid
++#if defined(__APPLE__)
++     << " nice=" << apple::GetThreadNiceness(tid)
++#else
+      << " nice=" << getpriority(PRIO_PROCESS, static_cast<id_t>(tid))
++#endif
+      << " cgrp=" << scheduler_group_name;
+   if (thread != nullptr) {
+     int policy;
+@@ -5146,7 +5184,11 @@ int Thread::NicenessToPriority(int niceness) {
+ }
+ 
+ int Thread::SetNativeNiceness(int niceness) {
++#if defined(__APPLE__)
++  int ret = apple::SetThreadNiceness(GetTid(), niceness);
++#else
+   int ret = setpriority(PRIO_PROCESS, static_cast<id_t>(GetTid()), niceness);
++#endif
+   if (ret == 0) {
+     return 0;
+   }
+@@ -5157,7 +5199,11 @@ int Thread::SetNativeNiceness(int niceness) {
+ 
+ int Thread::GetNativeNiceness() const {
+   errno = 0;
++#if defined(__APPLE__)
++  int niceness = apple::GetThreadNiceness(GetTid());
++#else
+   int niceness = getpriority(PRIO_PROCESS, static_cast<id_t>(GetTid()));
++#endif
+   if (niceness == -1 && errno != 0) {
+     LOG(gAborting == 0 ? FATAL_WITHOUT_ABORT : ERROR)
+         << "getpriority() in GetNativeNiceness() failed: " << strerror(errno);
 diff --git a/art/runtime/thread_list.cc b/art/runtime/thread_list.cc
 index 569de49996c448affe6e97631f7f5cbce7c1adaf..2194d5100602fd0549fe12750f1f516b67b0d293 100644
 --- a/art/runtime/thread_list.cc
