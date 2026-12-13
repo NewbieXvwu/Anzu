@@ -43,7 +43,7 @@ BASE_TAG = "pristine"
 STAMP = ".git/anzu-sources"
 
 
-def get(url: str, tries: int = 4) -> bytes:
+def get(url: str, tries: int = 6) -> bytes:
     for attempt in range(tries):
         try:
             with urllib.request.urlopen(url, timeout=600) as r:
@@ -54,7 +54,8 @@ def get(url: str, tries: int = 4) -> bytes:
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             if attempt == tries - 1:
                 raise
-        time.sleep(2 ** attempt)
+        # Gitiles throttles archive downloads with 503s that last a while.
+        time.sleep(15 * 2 ** attempt)
     raise AssertionError
 
 
