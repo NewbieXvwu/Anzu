@@ -9,8 +9,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-target/guest}
 : "${NDK:?set NDK to an Android NDK}"
 cc=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin/clang)
-# Guest executables link at 32 GiB, clear of the host's mappings (docs/loader.md).
-ld="-Wl,--image-base=0x800000000 -Wl,-z,max-page-size=16384"
+# Guest executables link at 1 TiB, clear of the host's mappings (docs/loader.md).
+ld="-Wl,--image-base=0x10000000000 -Wl,-z,max-page-size=16384"
 mkdir -p "$out"
 "$cc" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector \
     -nostdlib -static -fuse-ld=lld -Wall -Werror $ld \

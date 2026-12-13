@@ -28,9 +28,10 @@ ELF address `v` sits at image address `0x4000 + v`, so the guest segments
 and the stubs keep their distances and the runtime can map them at any
 16 KiB-aligned load bias: an `ET_EXEC` at its link addresses, an `ET_DYN`
 where the host has room. An `ET_EXEC` must avoid the host's own mappings:
-on arm64 macOS the first 4 GiB, dyld's shared region up to 12 GiB and a
-reserved range from 63 GiB to 448 GiB are taken, so test programs link at
-32 GiB (`0x800000000`). Every guest segment starts its own file page, and
+on arm64 macOS the first 4 GiB, dyld's shared region up to 12 GiB, malloc's
+randomly placed reservations below 63 GiB and a reserved range from 63 GiB
+to 448 GiB are taken, so test programs link at 1 TiB (`0x10000000000`).
+Android's own executables are all `ET_DYN`. Every guest segment starts its own file page, and
 bytes past `p_filesz` in its last page are zero, as Linux would map them.
 
 The runtime registers the embedded signature with `fcntl(F_ADDFILESIGS_RETURN)`
