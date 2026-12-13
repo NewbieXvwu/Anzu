@@ -17,12 +17,19 @@ target_compile_definitions(art_codegen_arm64 INTERFACE ART_ENABLE_CODEGEN_arm64=
 target_include_directories(art_codegen_arm64 INTERFACE
   "${AOSP_ROOT}/art/compiler" "${AOSP_ROOT}/art/dex2oat" "${AOSP_ROOT}/art/disassembler")
 
+# The compiler's graph visualiser links the disassembler directly in a static
+# dex2oat.
+bp_sources(disassembler_sources art/disassembler libart-disassembler-defaults codegen.arm64)
+add_library(art_disassembler STATIC ${disassembler_sources})
+target_link_libraries(art_disassembler PUBLIC art_config art_codegen_arm64 vixl)
+
 bp_sources(compiler_sources art/compiler libart-compiler-defaults codegen.arm64)
 list(FILTER compiler_sources EXCLUDE REGEX "^:")
 art_enum_source(compiler_enums art/compiler art_compiler_operator_srcs)
 add_library(art_compiler STATIC ${compiler_sources} ${compiler_enums})
 add_dependencies(art_compiler art_asm_header)
-target_link_libraries(art_compiler PUBLIC art_config art_codegen_arm64 vixl artprofile artelf)
+target_link_libraries(art_compiler PUBLIC art_config art_codegen_arm64 art_disassembler vixl
+  artprofile artelf)
 
 bp_sources(dex2oat_lib_sources art/dex2oat libart-dex2oat-defaults codegen.arm64)
 list(FILTER dex2oat_lib_sources EXCLUDE REGEX "^:")

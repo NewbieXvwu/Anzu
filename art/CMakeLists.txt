@@ -248,3 +248,9 @@ foreach(program Hello Opcodes)
     set_tests_properties(${test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
   endforeach()
 endforeach()
+
+# A boot image without compiled code, from the image's boot jars.
+add_test(NAME darwin-dex2oat-boot-image
+  COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/make_boot_image.py"
+    --dex2oat $<TARGET_FILE:dex2oat> --out "${CMAKE_CURRENT_BINARY_DIR}/boot-image")
+set_tests_properties(darwin-dex2oat-boot-image PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)

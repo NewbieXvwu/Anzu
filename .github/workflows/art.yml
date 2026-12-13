@@ -122,6 +122,6 @@ jobs:
       - name: Show the dalvikvm output
         if: always()
         run: |
-          for log in build/art/darwin-dalvikvm-*/dalvikvm.log; do
-            echo "== $log"; cat "$log"
+          for log in build/art/darwin-dalvikvm-*/dalvikvm.log build/art/boot-image/dex2oat.log; do
+            echo "== $log"; cat "$log" || true
           done
