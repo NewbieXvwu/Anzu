@@ -31,3 +31,14 @@ the `guest` workflow translates, signs and runs three test programs on
 macOS 15 and 26: a freestanding one, the same as a static PIE, and a bionic
 `-static` one using stdio, TLS and malloc. The `tpidr2_el0` path (`--tp sme`)
 still needs a run on a Mac with SME; CI runners have none.
+
+## M2 in detail
+
+Done. The translator handles a whole image tree, and the runtime maps the
+image's unmodified `linker64`, which loads bionic and the program's
+libraries. On macOS 15 and 26 the `guest` workflow runs `toybox` applets and
+`sh` from the system image: pipelines, command substitution, `trap`,
+background jobs and `#!` scripts, with the same output and exit statuses as
+qemu. Signals, `fork`, `execve` and `wait4` follow
+[the loader's process model](loader.md#signals-and-processes-m2). Threads
+(`clone` with `CLONE_THREAD`) come with M3, which needs them for ART.
