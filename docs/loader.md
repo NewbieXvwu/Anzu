@@ -1,0 +1,62 @@
+# Loader
+
+The translator turns one Android arm64 ELF file into one signed Mach-O
+image; the runtime maps that image at the ELF's own addresses and runs it.
+Both live in this repository: the translator in `crates/translate`
+(host-neutral) and the loader in `crates/runtime` (Darwin backend).
+
+```sh
+anzu translate PROGRAM -o PROGRAM.anzu [--tp stub|sme]
+codesign -s - PROGRAM.anzu
+anzu run PROGRAM.anzu [ARGS...]
+```
+
+## Image layout
+
+The output is an `MH_BUNDLE` for arm64. Its segments, in file and address
+order:
+
+| Segment | Holds | Protection |
+| --- | --- | --- |
+| `__TEXT` | Mach-O header and load commands only | `r--` |
+| `__ELF0`, `__ELF1`, … | one per ELF `PT_LOAD`, its bytes with code rewritten | the `PT_LOAD`'s |
+| `__ANZU_STUBS` | per-site stubs the rewritten instructions branch to | `r-x` |
+| `__ANZU_DATA` | slots the runtime fills before guest code runs | `rw-` |
+| `__LINKEDIT` | symbol table and code signature | `r--` |
+
+ELF address `v` sits at image address `0x4000 + v`, so the guest segments
+and the stubs keep their distances and the runtime can map them at any
+16 KiB-aligned load bias: an `ET_EXEC` at its link addresses, an `ET_DYN`
+where the host has room. An `ET_EXEC` must avoid the host's own mappings:
+on arm64 macOS the first 4 GiB, dyld's shared region up to 12 GiB, malloc's
+randomly placed reservations below 63 GiB and a reserved range from 63 GiB
+to 448 GiB are taken, so test programs link at 1 TiB (`0x10000000000`).
+Android's own executables are all `ET_DYN`. Every guest segment starts its own file page, and
+bytes past `p_filesz` in its last page are zero, as Linux would map them.
+
+The runtime registers the embedded signature with `fcntl(F_ADDFILESIGS_RETURN)`
+and maps each segment with `mmap(MAP_FIXED)`, as dyld does; dyld itself never
+sees the image.
+
+## Rewriting
+
+Each instruction below is replaced by one instruction of the same size, so
+nothing else in the code moves:
+
+- `svc #0` becomes `b` to a stub that saves `x16` and `x30`, calls the
+  runtime's system-call entry through the `syscall_entry` slot, restores
+  them and branches back past the `svc`. The entry saves every other
+  register, the flags and the vector registers, so a system call clobbers
+  only `x0`, as on Linux.
+- `mrs`/`msr` of `tpidr_el0` follow the [thread pointer](thread-pointer.md)
+  design: with `--tp sme` they become the same access to `tpidr2_el0`; with
+  `--tp stub` (the default) they become `b` to a stub that reads or writes
+  the guest thread pointer in the host thread's TSD slot whose byte offset
+  is in the `tp_tsd_offset` slot.
+
+The translator checks every instruction it emits and refuses to write an
+image in which a `tpidr_el0` access remains. The runtime refuses to run a
+`--tp sme` image on a host that fails the SME check.
+
+Stubs are reached with `b`, so a code segment and the stubs must be within
+128 MiB of each other.

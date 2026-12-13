@@ -52,7 +52,8 @@ interpreter.
 - **System calls.** The runtime implements the arm64 Linux syscall ABI with
   Linux's numbers and errno values, as bionic's UAPI headers define them
   (`crates/abi`). A translated `svc` arrives as a call with the guest's
-  registers.
+  registers. There is no tagged-address ABI (`PR_SET_TAGGED_ADDR_CTRL`
+  fails), because Darwin's own calls reject tagged pointers.
 - **Host neutrality.** Runtime logic (fd tables, VFS, futex and binder
   semantics) is plain Rust that builds and tests on Linux; only a thin
   backend touches Darwin. That keeps most of the runtime testable in cloud CI.
@@ -63,8 +64,11 @@ interpreter.
 | --- | --- |
 | `crates/abi` (`anzu-abi`) | The arm64 Linux user ABI: syscall numbers now, structures as the runtime needs them. Host-neutral. |
 | `crates/elf` (`anzu-elf`) | Reads Android ELF files and finds what the translator must rewrite. Host-neutral. |
-| `crates/cli` (`anzu`) | Developer commands, starting with `anzu elf`. |
+| `crates/image` (`anzu-image`) | Writes and reads translated images, arm64 Mach-O bundles ([loader](loader.md)). Host-neutral. |
+| `crates/translate` (`anzu-translate`) | Turns an ELF executable into an image: rewrites `svc` and `tpidr_el0` access into stubs. Host-neutral. |
+| `crates/runtime` (`anzu-runtime`) | Loads an image and answers its system calls; the Darwin backend sits behind `cfg(target_vendor = "apple")`. |
+| `crates/cli` (`anzu`) | Developer commands: `anzu elf`, `anzu translate`, `anzu run`. |
 | `experiments/tpidr-el0` (`tpidr-probe`) | Measures what the host kernel does with `TPIDR_EL0` and `TPIDR2_EL0` ([thread pointer](thread-pointer.md)). |
 
-Crates for the runtime, the Mach-O writer and the loader arrive with the
-milestones that need them ([roadmap](roadmap.md)).
+`tests/guest` holds Linux test programs; the `guest` workflow runs them
+under qemu-user and translated on arm64 macOS.

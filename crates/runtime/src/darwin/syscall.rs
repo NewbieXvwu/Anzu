@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Linux system calls answered with Darwin ones. Guest pointers are host
+//! pointers and, until the runtime has its own file table, guest file
+//! descriptors are host ones.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anzu_abi::errno::*;
+use anzu_abi::nr;
+
+use crate::errno::from_darwin;
+
+static STRACE: AtomicBool = AtomicBool::new(false);
+
+/// Logs every system call to stderr when set (`ANZU_STRACE=1`).
+pub fn set_strace(on: bool) {
+    STRACE.store(on, Ordering::Relaxed);
+}
+
+fn errno() -> i64 {
+    -from_darwin(std::io::Error::last_os_error().raw_os_error().unwrap_or(5))
+}
+
+/// A Darwin call's result as a Linux one: `-1` becomes `-errno`.
+fn ret(r: i64) -> i64 {
+    if r == -1 { errno() } else { r }
+}
+
+// Linux mmap flags (asm-generic/mman-common.h, linux/mman.h).
+const LINUX_MAP_SHARED: u64 = 0x01;
+const LINUX_MAP_PRIVATE: u64 = 0x02;
+const LINUX_MAP_FIXED: u64 = 0x10;
+const LINUX_MAP_ANONYMOUS: u64 = 0x20;
+const LINUX_MAP_NORESERVE: u64 = 0x4000;
+const LINUX_MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+// Accepted and ignored: GROWSDOWN, DENYWRITE, EXECUTABLE, LOCKED,
+// POPULATE, NONBLOCK, STACK.
+const LINUX_MAP_IGNORED: u64 = 0x100 | 0x800 | 0x1000 | 0x2000 | 0x8000 | 0x1_0000 | 0x2_0000;
+
+fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
+    let known = LINUX_MAP_SHARED
+        | LINUX_MAP_PRIVATE
+        | LINUX_MAP_FIXED
+        | LINUX_MAP_ANONYMOUS
+        | LINUX_MAP_NORESERVE
+        | LINUX_MAP_FIXED_NOREPLACE
+        | LINUX_MAP_IGNORED;
+    if flags & !known != 0 {
+        return -EINVAL;
+    }
+    let mut f = 0;
+    if flags & LINUX_MAP_SHARED != 0 {
+        f |= libc::MAP_SHARED;
+    }
+    if flags & LINUX_MAP_PRIVATE != 0 {
+        f |= libc::MAP_PRIVATE;
+    }
+    if flags & LINUX_MAP_FIXED != 0 {
+        f |= libc::MAP_FIXED;
+    }
+    if flags & LINUX_MAP_NORESERVE != 0 {
+        f |= libc::MAP_NORESERVE;
+    }
+    let fd = if flags & LINUX_MAP_ANONYMOUS != 0 {
+        f |= libc::MAP_ANON;
+        -1
+    } else {
+        fd as i32
+    };
+    let noreplace = flags & LINUX_MAP_FIXED_NOREPLACE != 0 && flags & LINUX_MAP_FIXED == 0;
+    // SAFETY: the guest owns its address space; a MAP_FIXED request
+    // replaces whatever it names, as on Linux.
+    let p = unsafe {
+        libc::mmap(
+            addr as *mut libc::c_void,
+            len as usize,
+            prot as i32,
+            f,
+            fd,
+            off as libc::off_t,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return errno();
+    }
+    if noreplace && p as u64 != addr {
+        // SAFETY: p is the mapping just made.
+        unsafe { libc::munmap(p, len as usize) };
+        return -EEXIST;
+    }
+    p as i64
+}
+
+/// Linux clock ids to Darwin ones.
+// Linux open flags that differ from Darwin's (asm-generic/fcntl.h).
+const LINUX_O_APPEND: u64 = 0o2000;
+const LINUX_O_NONBLOCK: u64 = 0o4000;
+const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
+
+fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
+    // SAFETY: none of these commands take a pointer.
+    unsafe {
+        match cmd {
+            0 => ret(libc::fcntl(fd, libc::F_DUPFD, arg as i32).into()),
+            LINUX_F_DUPFD_CLOEXEC => ret(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as i32).into()),
+            1 => ret(libc::fcntl(fd, libc::F_GETFD).into()),
+            2 => ret(libc::fcntl(fd, libc::F_SETFD, arg as i32).into()),
+            3 => {
+                let r = libc::fcntl(fd, libc::F_GETFL);
+                if r == -1 {
+                    return errno();
+                }
+                let mut f = (r & libc::O_ACCMODE) as u64;
+                if r & libc::O_APPEND != 0 {
+                    f |= LINUX_O_APPEND;
+                }
+                if r & libc::O_NONBLOCK != 0 {
+                    f |= LINUX_O_NONBLOCK;
+                }
+                f as i64
+            }
+            4 => {
+                let mut f = 0;
+                if arg & LINUX_O_APPEND != 0 {
+                    f |= libc::O_APPEND;
+                }
+                if arg & LINUX_O_NONBLOCK != 0 {
+                    f |= libc::O_NONBLOCK;
+                }
+                ret(libc::fcntl(fd, libc::F_SETFL, f).into())
+            }
+            _ => -EINVAL,
+        }
+    }
+}
+
+// The guest has one thread until clone arrives: nobody else can wake a
+// waiter or be woken.
+fn futex(addr: u64, op: u64, val: u64) -> i64 {
+    const WAIT: u64 = 0;
+    const WAKE: u64 = 1;
+    const WAIT_BITSET: u64 = 9;
+    const WAKE_BITSET: u64 = 10;
+    match op & 0x7f {
+        WAKE | WAKE_BITSET => 0,
+        WAIT | WAIT_BITSET => {
+            // SAFETY: the guest passed the futex word's address.
+            if unsafe { *(addr as *const u32) } != val as u32 {
+                -EAGAIN
+            } else {
+                not_implemented(nr::FUTEX)
+            }
+        }
+        _ => -ENOSYS,
+    }
+}
+
+fn prctl(option: u64) -> i64 {
+    // linux/prctl.h
+    const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
+    const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
+    match option {
+        // Darwin's system calls reject tagged pointers with EFAULT, so the
+        // guest gets no tagged-address ABI and bionic leaves pointers plain.
+        PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => -EINVAL,
+        // Naming mappings and the like: accepted and ignored for now.
+        _ => 0,
+    }
+}
+
+fn sched_getaffinity(len: u64, mask: u64) -> i64 {
+    // Linux returns the kernel's cpumask size; one u64 covers any Apple chip.
+    if len < 8 {
+        return -EINVAL;
+    }
+    let n = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(64);
+    let bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    // SAFETY: the guest passed a buffer of at least len bytes.
+    unsafe { *(mask as *mut u64) = bits };
+    8
+}
+
+fn clock(id: u64) -> Option<libc::clockid_t> {
+    Some(match id {
+        0 | 8 => libc::CLOCK_REALTIME,       // REALTIME, REALTIME_ALARM
+        1 | 5 | 6 => libc::CLOCK_MONOTONIC,  // MONOTONIC, *_COARSE
+        4 => libc::CLOCK_MONOTONIC_RAW,      // MONOTONIC_RAW
+        7 | 9 => libc::CLOCK_MONOTONIC,      // BOOTTIME, BOOTTIME_ALARM
+        2 => libc::CLOCK_PROCESS_CPUTIME_ID, // PROCESS_CPUTIME_ID
+        3 => libc::CLOCK_THREAD_CPUTIME_ID,  // THREAD_CPUTIME_ID
+        _ => return None,
+    })
+}
+
+/// Writes a Linux arm64 `struct stat` (128 bytes) for a Darwin one.
+fn linux_stat(s: &libc::stat, out: *mut u8) {
+    let mut b = [0u8; 128];
+    let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+    put(0, &(s.st_dev as u64).to_le_bytes());
+    put(8, &s.st_ino.to_le_bytes());
+    put(16, &u32::from(s.st_mode).to_le_bytes());
+    put(20, &u32::from(s.st_nlink).to_le_bytes());
+    put(24, &s.st_uid.to_le_bytes());
+    put(28, &s.st_gid.to_le_bytes());
+    put(32, &(s.st_rdev as u64).to_le_bytes());
+    put(48, &s.st_size.to_le_bytes());
+    put(56, &s.st_blksize.to_le_bytes());
+    put(64, &s.st_blocks.to_le_bytes());
+    put(72, &s.st_atime.to_le_bytes());
+    put(80, &(s.st_atime_nsec as u64).to_le_bytes());
+    put(88, &s.st_mtime.to_le_bytes());
+    put(96, &(s.st_mtime_nsec as u64).to_le_bytes());
+    put(104, &s.st_ctime.to_le_bytes());
+    put(112, &(s.st_ctime_nsec as u64).to_le_bytes());
+    // SAFETY: the guest passed a buffer for a struct stat.
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+}
+
+fn not_implemented(nr: u32) -> i64 {
+    static WARNED: [AtomicBool; 512] = [const { AtomicBool::new(false) }; 512];
+    if WARNED
+        .get(nr as usize)
+        .is_none_or(|w| !w.swap(true, Ordering::Relaxed))
+    {
+        eprintln!(
+            "anzu: system call {nr} ({}) is not implemented",
+            anzu_abi::syscall_name(nr).unwrap_or("unknown")
+        );
+    }
+    -ENOSYS
+}
+
+/// Answers system call `nr` with arguments `a`; returns the value for `x0`.
+pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
+    let r = handle(nr, a);
+    if STRACE.load(Ordering::Relaxed) {
+        eprintln!(
+            "anzu: {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}",
+            anzu_abi::syscall_name(nr).unwrap_or("?"),
+            a[0],
+            a[1],
+            a[2],
+            a[3]
+        );
+    }
+    r
+}
+
+fn handle(nr: u32, a: [u64; 6]) -> i64 {
+    // SAFETY (whole function): arguments are guest pointers into the shared
+    // address space, used as the corresponding Linux call would use them.
+    unsafe {
+        match nr {
+            nr::WRITE => ret(libc::write(a[0] as i32, a[1] as *const _, a[2] as usize) as i64),
+            nr::READ => ret(libc::read(a[0] as i32, a[1] as *mut _, a[2] as usize) as i64),
+            nr::WRITEV => ret(libc::writev(a[0] as i32, a[1] as *const _, a[2] as i32) as i64),
+            nr::READV => ret(libc::readv(a[0] as i32, a[1] as *const _, a[2] as i32) as i64),
+            nr::CLOSE => ret(libc::close(a[0] as i32).into()),
+            nr::FSTAT => {
+                let mut s: libc::stat = std::mem::zeroed();
+                let r = ret(libc::fstat(a[0] as i32, &mut s).into());
+                if r == 0 {
+                    linux_stat(&s, a[1] as *mut u8);
+                }
+                r
+            }
+            nr::EXIT | nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
+            nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => libc::getpid().into(),
+            nr::GETPPID => libc::getppid().into(),
+            nr::GETUID => libc::getuid().into(),
+            nr::GETEUID => libc::geteuid().into(),
+            nr::GETGID => libc::getgid().into(),
+            nr::GETEGID => libc::getegid().into(),
+            nr::UNAME => {
+                let u = crate::uname::utsname("localhost");
+                std::ptr::copy_nonoverlapping(u.as_ptr(), a[0] as *mut u8, u.len());
+                0
+            }
+            nr::CLOCK_GETTIME | nr::CLOCK_GETRES => match clock(a[0]) {
+                Some(id) => {
+                    let ts = a[1] as *mut libc::timespec;
+                    if nr == nr::CLOCK_GETTIME {
+                        ret(libc::clock_gettime(id, ts).into())
+                    } else if ts.is_null() {
+                        0
+                    } else {
+                        ret(libc::clock_getres(id, ts).into())
+                    }
+                }
+                None => -EINVAL,
+            },
+            nr::GETTIMEOFDAY => {
+                ret(libc::gettimeofday(a[0] as *mut _, std::ptr::null_mut()).into())
+            }
+            nr::NANOSLEEP => ret(libc::nanosleep(a[0] as *const _, a[1] as *mut _).into()),
+            nr::SCHED_YIELD => {
+                libc::sched_yield();
+                0
+            }
+            nr::GETRANDOM => {
+                libc::arc4random_buf(a[0] as *mut _, a[1] as usize);
+                a[1] as i64
+            }
+            nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
+            nr::MUNMAP => ret(libc::munmap(a[0] as *mut _, a[1] as usize).into()),
+            nr::MPROTECT => ret(libc::mprotect(a[0] as *mut _, a[1] as usize, a[2] as i32).into()),
+            nr::MADVISE => 0,
+            nr::BRK => 0,
+            // Signals and process naming come with the signal work; until
+            // then these succeed and change nothing.
+            nr::RT_SIGACTION | nr::RT_SIGPROCMASK | nr::SIGALTSTACK => {
+                if nr == nr::RT_SIGPROCMASK && a[2] != 0 {
+                    std::ptr::write_bytes(a[2] as *mut u8, 0, a[3] as usize);
+                }
+                if nr == nr::RT_SIGACTION && a[2] != 0 {
+                    std::ptr::write_bytes(a[2] as *mut u8, 0, 32);
+                }
+                if nr == nr::SIGALTSTACK && a[1] != 0 {
+                    // stack_t { ss_sp, ss_flags = SS_DISABLE, ss_size }
+                    std::ptr::write_bytes(a[1] as *mut u8, 0, 24);
+                    *((a[1] + 8) as *mut i32) = 2;
+                }
+                0
+            }
+            nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
+            nr::FUTEX => futex(a[0], a[1], a[2]),
+            nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
+            nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
+            nr::PRCTL => prctl(a[0]),
+            nr::IOCTL => -ENOTTY,
+            nr::OPENAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::NEWFSTATAT => {
+                -ENOENT
+            }
+            _ => not_implemented(nr),
+        }
+    }
+}

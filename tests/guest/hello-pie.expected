@@ -1,0 +1,16 @@
+hello from arm64 linux
+argc 3
+argv 0 hello-pie
+argv 1 one
+argv 2 two words
+page size 16384: ok
+thread pointer reads back: ok
+thread pointer survives system calls: ok
+system call keeps registers: ok
+uname: ok
+machine aarch64
+monotonic clock: ok
+mmap: ok
+munmap: ok
+bad fd gives EBADF: ok
+bye

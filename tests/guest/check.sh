@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Translates and signs the guest test programs on an Apple host, then runs
+# them and compares their output with the expected files.
+#   tests/guest/check.sh ANZU GUEST_DIR [--tp stub|sme]
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+dir=$2
+shift 2
+for name in hello hello-pie bionic; do
+    "$anzu" translate "$@" "$dir/$name" -o "$dir/$name.anzu"
+    codesign -s - -f "$dir/$name.anzu"
+done
+runner=$(mktemp)
+trap 'rm -f "$runner"' EXIT
+printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run "$p.anzu" "$@"\n' "$anzu" > "$runner"
+chmod +x "$runner"
+"$here/run.sh" "$dir" "$runner"

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `anzu`: developer commands.
 //!
-//! `anzu elf [--page BYTES] [--syscalls] PATH...` inspects every arm64 ELF
-//! file under the given paths and prints one line per file, then a summary.
+//! - `anzu elf [--page BYTES] [--syscalls] PATH...` inspects every arm64
+//!   ELF file under the given paths and prints one line per file, then a
+//!   summary.
+//! - `anzu translate [--tp stub|sme] ELF -o IMAGE` translates an ELF file
+//!   into an Anzu image (`docs/loader.md`).
+//! - `anzu run IMAGE [ARGS...]` runs a signed image (Apple hosts only).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,7 +14,9 @@ use std::process::ExitCode;
 
 use anzu_elf::{ElfReport, Linkage};
 
-const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...";
+const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...
+       anzu translate [--tp stub|sme] ELF -o IMAGE
+       anzu run IMAGE [ARGS...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,11 +28,85 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("translate") => match translate(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("anzu translate: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        Some("run") => {
+            let msg = run(&args[1..]);
+            eprintln!("anzu run: {msg}");
+            ExitCode::from(127)
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+fn translate(args: &[String]) -> Result<(), String> {
+    let mut tp = anzu_image::TpMode::Stub;
+    let mut input = None;
+    let mut output = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--tp" => {
+                tp = match it.next().map(String::as_str) {
+                    Some("stub") => anzu_image::TpMode::Stub,
+                    Some("sme") => anzu_image::TpMode::Sme,
+                    _ => return Err("--tp wants stub or sme".into()),
+                }
+            }
+            "-o" => output = Some(it.next().ok_or("-o wants a path")?.clone()),
+            _ if input.is_none() => input = Some(a.clone()),
+            _ => return Err(format!("unexpected argument {a}\n{USAGE}")),
+        }
+    }
+    let (input, output) = input.zip(output).ok_or(USAGE)?;
+    let data = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
+    let t = anzu_translate::translate(&data, tp).map_err(|e| format!("{input}: {e}"))?;
+    std::fs::write(&output, &t.image).map_err(|e| format!("{output}: {e}"))?;
+    eprintln!(
+        "{input}: {} svc, {} tpidr_el0 reads, {} writes; {} bytes of stubs",
+        t.stats.svc, t.stats.tpidr_reads, t.stats.tpidr_writes, t.stats.stub_bytes
+    );
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+fn run(args: &[String]) -> String {
+    let Some(image) = args.first() else {
+        return USAGE.into();
+    };
+    anzu_runtime::darwin::set_strace(std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1"));
+    // The guest's argv[0] is the image name without the .anzu suffix.
+    let mut argv: Vec<String> = args.to_vec();
+    let name = std::path::Path::new(image)
+        .file_name()
+        .map(|n| n.to_string_lossy().trim_end_matches(".anzu").to_string())
+        .unwrap_or_default();
+    argv[0] = name;
+    let env: Vec<String> = std::env::var("ANZU_GUEST_ENV")
+        .map(|e| {
+            e.split(':')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    match anzu_runtime::darwin::run(image, &argv, &env) {
+        Ok(never) => match never {},
+        Err(e) => e,
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn run(_args: &[String]) -> String {
+    "running images needs an Apple host".into()
 }
 
 #[derive(Default)]

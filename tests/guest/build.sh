@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds the guest test programs into OUT (default: target/guest).
+#   tests/guest/build.sh [OUT]
+# NDK names an Android NDK (r27 or later); its clang builds both the
+# freestanding program and the static bionic one.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-target/guest}
+: "${NDK:?set NDK to an Android NDK}"
+cc=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin/clang)
+# Guest executables link at 1 TiB, clear of the host's mappings (docs/loader.md).
+ld="-Wl,--image-base=0x10000000000 -Wl,-z,max-page-size=16384"
+mkdir -p "$out"
+"$cc" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector \
+    -nostdlib -static -fuse-ld=lld -Wall -Werror $ld \
+    "$here/start.S" "$here/hello.c" -o "$out/hello"
+# The same program as a position-independent executable (ET_DYN).
+"$cc" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector \
+    -nostdlib -static-pie -fuse-ld=lld -Wall -Werror -Wl,-z,max-page-size=16384 \
+    "$here/start.S" "$here/hello.c" -o "$out/hello-pie"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/bionic.c" -o "$out/bionic"
+echo "built $out/hello $out/hello-pie $out/bionic"
