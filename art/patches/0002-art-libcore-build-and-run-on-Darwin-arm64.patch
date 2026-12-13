@@ -5,45 +5,61 @@ Subject: [PATCH] art, libcore: build and run on Darwin arm64
 Teach ART, libcore's natives and the support libraries Darwin's
 interfaces: Mach thread CPU time and identifiers, sysctl CPU features,
 futexes emulated with pthread waiters, SIGIO in place of real-time
-signals, backtrace() for native stack dumps, Apple's arm64 native call
-frame, and libkern byte order. JIT, nterp and zygote image remapping are
-disabled; the switch interpreter runs everything. Linux-only libcore
-calls throw UnsupportedOperationException.
+signals, sigwait() in place of sigwaitinfo(), backtrace() for native
+stack dumps, Darwin's machine context in the arm64 fault handler, Apple's
+arm64 native call frame, and libkern byte order. JIT, nterp and zygote
+image remapping are disabled; the switch interpreter runs everything.
+Linux-only libcore calls throw UnsupportedOperationException, and
+memfd_create() fails with ENOSYS. The page size comes from sysconf() on
+Darwin too: 16 KiB, not the 4 KiB fallback.
+
+Linux-only paths are compiled out: userfaultfd, mremap() and kernel
+version checks in the mark-compact collector (only its stop-the-world
+fallback could run), sealed memfds, seccomp's SIGSYS, posix_fadvise()
+and per-thread scheduler queries.
 
 Ported to Android 17 from art-darwin's platform patch
 (https://github.com/tiann/art-darwin, Apache-2.0). Android 17 changes
 handled: libunwindstack in place of libbacktrace for stack dumps,
 OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
 ---
- art/libartbase/base/endian_utils.h            |  10 ++
+ art/libartbase/base/endian_utils.h            |  10 +
+ art/libartbase/base/globals.h                 |   3 +-
  art/libartbase/base/time_utils.cc             |  14 +-
+ art/libelffile/elf/elf_utils.h                |   3 +-
  art/libnativeloader/native_loader.cpp         |   7 +
  .../profile/profile_compilation_info.cc       |   4 +-
  art/runtime/arch/arm64/context_arm64.cc       |   4 +-
  art/runtime/arch/arm64/context_arm64.h        |   3 +-
+ art/runtime/arch/arm64/fault_handler_arm64.cc |  47 ++++-
  .../arm64/instruction_set_features_arm64.cc   |  19 +-
- art/runtime/base/mutex-inl.h                  |   8 +-
+ art/runtime/base/mutex-inl.h                  |  11 +-
  art/runtime/base/mutex.h                      |   2 +-
  .../quick/quick_alloc_entrypoints.cc          |   4 +-
  .../quick/quick_trampoline_entrypoints.cc     |  26 +++
- art/runtime/interpreter/mterp/nterp.cc        |  11 ++
- art/runtime/jit/jit.cc                        |  13 ++
+ art/runtime/fault_handler.cc                  |   4 +
+ art/runtime/gc/collector/garbage_collector.cc |   4 +
+ art/runtime/gc/collector/mark_compact.cc      |  31 ++++
+ art/runtime/interpreter/mterp/nterp.cc        |  16 +-
+ art/runtime/jit/jit.cc                        |  18 ++
  art/runtime/native_stack_dump.cc              |  44 +++--
  art/runtime/nterp_helpers.cc                  |   5 +
- art/runtime/signal_set.h                      |   2 +-
- art/runtime/thread.cc                         |  25 ++-
+ art/runtime/oat/oat_file.cc                   |   8 +-
+ art/runtime/runtime.cc                        |   4 +
+ art/runtime/signal_set.h                      |  19 +-
+ art/runtime/thread.cc                         |  37 +++-
  art/runtime/thread_list.cc                    |   4 +-
- art/sigchainlib/sigchain.cc                   |  12 +-
+ art/sigchainlib/sigchain.cc                   |  14 +-
  .../main/native/AsynchronousCloseMonitor.cpp  |   5 +-
  libcore/luni/src/main/native/Portability.h    |   2 +
  .../android_system_OsConstantsHolder.cpp      |  11 ++
- .../luni/src/main/native/libcore_io_Linux.cpp | 166 +++++++++++++++++-
+ .../luni/src/main/native/libcore_io_Linux.cpp | 172 +++++++++++++++++-
  .../src/main/native/FileDescriptor_md.c       |   8 +
  .../ojluni/src/main/native/UNIXProcess_md.c   |  29 ++-
  .../ojluni/src/main/native/linux_close.cpp    |   5 +-
  system/core/libutils/include/utils/RWLock.h   |   2 +-
  system/libbase/cmsg.cpp                       |   2 +
- 28 files changed, 402 insertions(+), 45 deletions(-)
+ 36 files changed, 541 insertions(+), 60 deletions(-)
 
 diff --git a/art/libartbase/base/endian_utils.h b/art/libartbase/base/endian_utils.h
 index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123be557f13 100644
@@ -67,6 +83,27 @@ index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123
  #include <vector>
  
  namespace art {
+diff --git a/art/libartbase/base/globals.h b/art/libartbase/base/globals.h
+index 3ecde7d87db043b098e68da861fda17cdbcb0d47..24f0695fa40e389bc25990670a48332ed37d49bf 100644
+--- a/art/libartbase/base/globals.h
++++ b/art/libartbase/base/globals.h
+@@ -19,6 +19,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include <unistd.h>
+ 
+ #include "base/macros.h"
+ 
+@@ -126,7 +127,7 @@ static constexpr bool kHostStaticBuildEnabled = false;
+ #ifdef ART_PAGE_SIZE_AGNOSTIC
+ inline ALWAYS_INLINE size_t GetPageSizeSlow() {
+   static_assert(kPageSizeAgnostic, "The dynamic version is only for page size agnostic build");
+-#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
+   static const size_t page_size = sysconf(_SC_PAGE_SIZE);
+ #else
+   static const size_t page_size = 4096;
 diff --git a/art/libartbase/base/time_utils.cc b/art/libartbase/base/time_utils.cc
 index 4e420afcd2e7e2ac987bbe0be5b264a38e1e7d3d..5639533d798873f919ce562994f46ec582990147 100644
 --- a/art/libartbase/base/time_utils.cc
@@ -127,6 +164,20 @@ index 4e420afcd2e7e2ac987bbe0be5b264a38e1e7d3d..5639533d798873f919ce562994f46ec5
  #else
      UNUSED(clock);
      timeval tv;
+diff --git a/art/libelffile/elf/elf_utils.h b/art/libelffile/elf/elf_utils.h
+index 0660e515dab23017c1daab4a5498a47b4adb14f5..b2e2dfba9eaacf0dd4147e07b09ef447e2fae763 100644
+--- a/art/libelffile/elf/elf_utils.h
++++ b/art/libelffile/elf/elf_utils.h
+@@ -60,7 +60,8 @@ struct ElfTypes64 {
+ // Only bionic has ELF class generic macros; glibc/musl require you to specify
+ // ELF32 or ELF64, even though they're the same, and that makes call sites look
+ // misleadingly class-specific.
+-#ifndef __BIONIC__
++// Darwin builds use bionic's <elf.h>, which has them too.
++#if !defined(__BIONIC__) && !defined(__APPLE__)
+ #define ELF_ST_BIND(x) ELF64_ST_BIND(x)
+ #define ELF_ST_TYPE(x) ELF64_ST_TYPE(x)
+ #endif
 diff --git a/art/libnativeloader/native_loader.cpp b/art/libnativeloader/native_loader.cpp
 index 82989d7fd8d136638b59fae693f509ee65796c4d..35d58cbb5b01fc7e36b4cd5fb4b649c73c7595a0 100644
 --- a/art/libnativeloader/native_loader.cpp
@@ -203,6 +254,118 @@ index c537365cd6fda3000b436b4722526e2267a01294..0ec7ec75ad84d270a1df4271a0087112
    // Hold values for sp, pc and arg0 if they are not located within a stack frame.
    uintptr_t sp_, pc_, arg0_;
  };
+diff --git a/art/runtime/arch/arm64/fault_handler_arm64.cc b/art/runtime/arch/arm64/fault_handler_arm64.cc
+index 985a3238b0ecdedef3cb971556a5f609d1c9b3e1..f81ff74529eb35f8cb4a1bd23376fce6f44721d0 100644
+--- a/art/runtime/arch/arm64/fault_handler_arm64.cc
++++ b/art/runtime/arch/arm64/fault_handler_arm64.cc
+@@ -42,19 +42,52 @@ extern "C" void art_quick_throw_class_cast_from_signal();
+ // ARM64 specific fault handler functions.
+ //
+ 
++#if defined(__APPLE__)
++namespace {
++// Darwin's arm64 machine context, under the Linux field names this file uses.
++class DarwinMContext {
++ public:
++  struct Registers {
++    uint64_t& operator[](size_t i) {
++      return i < 29 ? state.__x[i] : (i == 29 ? state.__fp : state.__lr);
++    }
++    __darwin_arm_thread_state64& state;
++  };
++  explicit DarwinMContext(ucontext_t* uc)
++      : regs{uc->uc_mcontext->__ss},
++        sp(uc->uc_mcontext->__ss.__sp),
++        pc(uc->uc_mcontext->__ss.__pc),
++        fault_address(uc->uc_mcontext->__es.__far) {}
++  Registers regs;
++  uint64_t& sp;
++  uint64_t& pc;
++  uint64_t fault_address;
++};
++}  // namespace
++#define ART_MCONTEXT(mc, uc) \
++  DarwinMContext mc##_storage(uc); \
++  DarwinMContext* mc = &mc##_storage
++#else
++#define ART_MCONTEXT(mc, uc) mcontext_t* mc = reinterpret_cast<mcontext_t*>(&(uc)->uc_mcontext)
++#endif
++
+ namespace art HIDDEN {
+ 
+ uintptr_t FaultManager::GetFaultPc(siginfo_t* siginfo, void* context) {
+   // SEGV_MTEAERR (Async MTE fault) is delivered at an arbitrary point after the actual fault.
+   // Register contents, including PC and SP, are unrelated to the fault and can only confuse ART
+   // signal handlers.
++#if defined(SEGV_MTEAERR)
+   if (siginfo->si_signo == SIGSEGV && siginfo->si_code == SEGV_MTEAERR) {
+     VLOG(signals) << "Async MTE fault";
+     return 0u;
+   }
++#else
++  UNUSED(siginfo);
++#endif
+ 
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  ART_MCONTEXT(mc, uc);
+   if (mc->sp == 0) {
+     VLOG(signals) << "Missing SP";
+     return 0u;
+@@ -64,7 +97,7 @@ uintptr_t FaultManager::GetFaultPc(siginfo_t* siginfo, void* context) {
+ 
+ uintptr_t FaultManager::GetFaultSp(void* context) {
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  ART_MCONTEXT(mc, uc);
+   return mc->sp;
+ }
+ 
+@@ -84,7 +117,7 @@ bool NullPointerHandler::Action([[maybe_unused]] int sig, siginfo_t* info, void*
+   // that the handler can get the needed data from the Nterp frame.
+ 
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  ART_MCONTEXT(mc, uc);
+   ArtMethod** sp = reinterpret_cast<ArtMethod**>(mc->sp);
+   uintptr_t return_pc = mc->pc + 4u;
+   if (!IsValidMethod(*sp) || !IsValidReturnPc(sp, return_pc)) {
+@@ -126,7 +159,7 @@ bool SuspensionHandler::Action([[maybe_unused]] int sig,
+       0xf9400000 | (kSuspendCheckRegister << 5) | (kSuspendCheckRegister << 0);
+ 
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  ART_MCONTEXT(mc, uc);
+ 
+   if (OatQuickMethodHeader::IsNterpPc(mc->pc)) {
+     // Interpreter does not do suspend check through the exception handler
+@@ -167,7 +200,7 @@ void FaultManager::SuspendFaster(siginfo_t* info, void* context) {
+     return;
+   }
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  ART_MCONTEXT(mc, uc);
+   mc->regs[kSuspendCheckRegister] = reinterpret_cast<uintptr_t>(static_cast<void*>(nullptr));
+   VLOG(signals) << "Accelerating suspension";
+ }
+@@ -179,7 +212,7 @@ bool StackOverflowHandler::Action([[maybe_unused]] int sig,
+   // stay in sync.
+ 
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  ART_MCONTEXT(mc, uc);
+   VLOG(signals) << "stack overflow handler with sp at " << std::hex << &uc;
+   VLOG(signals) << "sigcontext: " << std::hex << mc;
+ 
+@@ -214,7 +247,7 @@ bool StackOverflowHandler::Action([[maybe_unused]] int sig,
+ bool FaultingSlowPathHandler::Action([[maybe_unused]] int sig, siginfo_t* info, void* context) {
+   uint32_t* instructions = reinterpret_cast<uint32_t*>(info->si_addr);
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  ART_MCONTEXT(mc, uc);
+ 
+   constexpr uint32_t kUdfImmMask = 0xffff;
+   constexpr uint32_t kUdfImmFixedMask = 0xffff0000;
 diff --git a/art/runtime/arch/arm64/instruction_set_features_arm64.cc b/art/runtime/arch/arm64/instruction_set_features_arm64.cc
 index a987f7e0044bb657df7f881bcfe619cf0c2b43f5..4808b9d2d9e61a9555c5b6c6d0a074e671daff5b 100644
 --- a/art/runtime/arch/arm64/instruction_set_features_arm64.cc
@@ -241,7 +404,7 @@ index a987f7e0044bb657df7f881bcfe619cf0c2b43f5..4808b9d2d9e61a9555c5b6c6d0a074e6
    return Arm64FeaturesUniquePtr(new Arm64InstructionSetFeatures(false,
                                                                  false,
 diff --git a/art/runtime/base/mutex-inl.h b/art/runtime/base/mutex-inl.h
-index 9b8c80360cb42275472ec71d29e36074cd74bcf2..1aa304b1338749fc66743f27400f2073e214131f 100644
+index 9b8c80360cb42275472ec71d29e36074cd74bcf2..d1f2bb92d050fc36810e6cbd08e3780d47e9942e 100644
 --- a/art/runtime/base/mutex-inl.h
 +++ b/art/runtime/base/mutex-inl.h
 @@ -26,7 +26,9 @@
@@ -255,18 +418,28 @@ index 9b8c80360cb42275472ec71d29e36074cd74bcf2..1aa304b1338749fc66743f27400f2073
  #include <linux/futex.h>
  #include <sys/syscall.h>
  #endif  // ART_USE_FUTEXES
-@@ -42,7 +44,11 @@ static inline int futex(uint32_t* uaddr,
+@@ -42,7 +44,12 @@ static inline int futex(uint32_t* uaddr,
                          const struct timespec* timeout,
                          uint32_t* uaddr2,
                          uint32_t val3) {
 +#if defined(__APPLE__)
-+  return apple::Futex(uaddr, op, val, timeout, uaddr2, val3);
++  return apple::Futex(reinterpret_cast<volatile int*>(uaddr), op, static_cast<int>(val), timeout,
++                      reinterpret_cast<volatile int*>(uaddr2), static_cast<int>(val3));
 +#else
    return syscall(SYS_futex, uaddr, op, val, timeout, uaddr2, val3);
 +#endif
  }
  
  // ReaderWriterMutex treats it state as signed, which is fine.
+@@ -52,7 +59,7 @@ static inline int futex(int32_t* uaddr,
+                         const struct timespec* timeout,
+                         uint32_t* uaddr2,
+                         uint32_t val3) {
+-  return syscall(SYS_futex, reinterpret_cast<uint32_t*>(uaddr), op, val, timeout, uaddr2, val3);
++  return futex(reinterpret_cast<uint32_t*>(uaddr), op, val, timeout, uaddr2, val3);
+ }
+ #endif  // ART_USE_FUTEXES
+ 
 diff --git a/art/runtime/base/mutex.h b/art/runtime/base/mutex.h
 index 00f6fee2e92b571e0065790f1406cee21b427486..f699e515bc6b0aa36f37b354d7b3c2297e9769fd 100644
 --- a/art/runtime/base/mutex.h
@@ -383,11 +556,191 @@ index 3aca9e307fb8ef1b785b88af0e68d29189aae7eb..2e4bc344f565b13c02549adbe23ff719
        current_vreg_ += 1u;
        break;
      case Primitive::kPrimVoid:
+diff --git a/art/runtime/fault_handler.cc b/art/runtime/fault_handler.cc
+index 91863b89c4a9bdfd29c4bff2aafffb5ba2e3fbc2..9c5af2e85b42f11e093a9d2af8c727c88a29dfda 100644
+--- a/art/runtime/fault_handler.cc
++++ b/art/runtime/fault_handler.cc
+@@ -116,6 +116,7 @@ static const char* SignalCodeName(int sig, int code) {
+       case BUS_OBJERR: return "BUS_OBJERR";
+       default:         return "BUS_UNKNOWN";
+     }
++#if defined(__linux__)
+   } else if (sig == SIGSYS) {
+     switch (code) {
+       case SYS_SECCOMP:
+@@ -123,6 +124,7 @@ static const char* SignalCodeName(int sig, int code) {
+       default:
+         return "SYS_UNKNOWN";
+     }
++#endif
+   } else {
+     return "UNKNOWN";
+   }
+@@ -134,8 +136,10 @@ static std::ostream& PrintSignalInfo(std::ostream& os, siginfo_t* info) {
+      << " (" << SignalCodeName(info->si_signo, info->si_code) << ")";
+   if (info->si_signo == SIGSEGV || info->si_signo == SIGBUS) {
+     os << "\n" << "  si_addr: " << info->si_addr;
++#if defined(__linux__)
+   } else if (info->si_signo == SIGSYS) {
+     os << "\n" << " si_syscall: " << info->si_syscall;
++#endif
+   }
+   return os;
+ }
+diff --git a/art/runtime/gc/collector/garbage_collector.cc b/art/runtime/gc/collector/garbage_collector.cc
+index a392c4debce989d4e3f2e4df737c1a6c6335552d..47ced06b1e930a884030013076f0bb597fe33ec5 100644
+--- a/art/runtime/gc/collector/garbage_collector.cc
++++ b/art/runtime/gc/collector/garbage_collector.cc
+@@ -464,7 +464,11 @@ bool GarbageCollector::ShouldEagerlyReleaseMemoryToOS() const {
+   // We have seen old kernels and custom kernel features misbehave in the
+   // presence of too much usage of MADV_FREE. So only release memory eagerly
+   // on platforms we know do not have the bug.
++#if defined(__linux__)
+   static const bool gEnableLazyRelease = !kIsTargetBuild || IsKernelVersionAtLeast(6, 0);
++#else
++  static const bool gEnableLazyRelease = true;
++#endif
+   if (!gEnableLazyRelease) {
+     return true;
+   }
+diff --git a/art/runtime/gc/collector/mark_compact.cc b/art/runtime/gc/collector/mark_compact.cc
+index fdf9f67da8300383bc12af3ef0287d29721faa73..592971ceb0cd72c43df8c9380d04352a3664d4ed 100644
+--- a/art/runtime/gc/collector/mark_compact.cc
++++ b/art/runtime/gc/collector/mark_compact.cc
+@@ -88,6 +88,9 @@ using ::android::modules::sdklevel::IsAtLeastV;
+ 
+ namespace art HIDDEN {
+ 
++// Darwin has neither userfaultfd nor mremap(), so only the stop-the-world
++// fallback of this collector can ever run there.
++#if defined(__linux__)
+ static bool HaveMremapDontunmap() {
+   const size_t page_size = GetPageSizeSlow();
+   void* old = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+@@ -106,6 +109,10 @@ static bool gUffdSupportsMmapTrylock = false;
+ // We require MREMAP_DONTUNMAP functionality of the mremap syscall, which was
+ // introduced in 5.13 kernel version. But it was backported to GKI kernels.
+ static bool gHaveMremapDontunmap = IsKernelVersionAtLeast(5, 13) || HaveMremapDontunmap();
++#else
++static bool gUffdSupportsMmapTrylock = false;
++static bool gHaveMremapDontunmap = false;
++#endif
+ // Bitmap of features supported by userfaultfd. This is obtained via uffd API ioctl.
+ static uint64_t gUffdFeatures = 0;
+ // Both, missing and minor faults on shmem are needed only for minor-fault mode.
+@@ -370,7 +377,11 @@ static constexpr ssize_t kMinFromSpaceMadviseSize = 8 * MB;
+ // introduced in 5.7 (https://android-review.git.corp.google.com/c/kernel/common/+/1540088).
+ // This allows a single page fault to be handled, in turn, by each worker thread, only waking
+ // up the GC thread at the end.
++#if defined(__linux__)
+ static const bool gKernelHasFaultRetry = IsKernelVersionAtLeast(5, 7);
++#else
++static const bool gKernelHasFaultRetry = false;
++#endif
+ 
+ std::pair<bool, bool> MarkCompact::GetUffdAndMinorFault() {
+   bool uffd_available;
+@@ -399,6 +410,7 @@ bool MarkCompact::CreateUserfaultfd(bool post_fork) {
+     if (!kForceSTWCompaction && gHaveMremapDontunmap) {
+       // Don't use O_NONBLOCK as we rely on read waiting on uffd_ if there isn't
+       // any read event available. We don't use poll.
++#if defined(__linux__)
+       uffd_ = syscall(__NR_userfaultfd, O_CLOEXEC | UFFD_USER_MODE_ONLY);
+       // On non-android devices we may not have the kernel patches that restrict
+       // userfaultfd to user mode. But that is not a security concern as we are
+@@ -406,6 +418,10 @@ bool MarkCompact::CreateUserfaultfd(bool post_fork) {
+       if (!kIsTargetAndroid && UNLIKELY(uffd_ == -1 && errno == EINVAL)) {
+         uffd_ = syscall(__NR_userfaultfd, O_CLOEXEC);
+       }
++#else
++      uffd_ = -1;
++      errno = ENOSYS;
++#endif
+       if (UNLIKELY(uffd_ == -1)) {
+         uffd_ = kFallbackMode;
+         LOG(WARNING) << "Userfaultfd isn't supported (reason: " << strerror(errno)
+@@ -1112,6 +1128,7 @@ void TraceFaults() {
+   if (!ATraceEnabled())
+     return;
+ 
++#if defined(__linux__)
+   struct rusage usage = {};
+ 
+   int ret = getrusage(RUSAGE_THREAD, &usage);
+@@ -1120,6 +1137,7 @@ void TraceFaults() {
+ 
+   ATraceIntegerValue("Minflt-GC", usage.ru_minflt);
+   ATraceIntegerValue("Majflt-GC", usage.ru_majflt);
++#endif
+ }
+ 
+ void MarkCompact::RunPhases() {
+@@ -1370,7 +1388,9 @@ bool MarkCompact::MoveIoctlKernelCheck() {
+ 
+   if ((gUffdFeatures & UFFD_FEATURE_MOVE) != 0 && gMoveIoctlRequested) {
+     // MOVE ioctl isn't available before 6.1 even on target devices.
++#if defined(__linux__)
+     DCHECK(IsKernelVersionAtLeast(6, 1));
++#endif
+     static bool safe_to_use_move = [&]() {
+       // Handle the case of no lts in the release by initializing to 0.
+       int major, minor, lts = 0;
+@@ -4715,6 +4735,10 @@ void MarkCompact::CompactionPause() {
+ }
+ 
+ void MarkCompact::KernelPrepareRangeForUffd(uint8_t* to_addr, uint8_t* from_addr, size_t map_size) {
++#if !defined(__linux__)
++  UNUSED(to_addr, from_addr, map_size);
++  LOG(FATAL) << "userfaultfd compaction is not available on Darwin";
++#else
+   int mremap_flags = MREMAP_MAYMOVE | MREMAP_FIXED;
+   if (gHaveMremapDontunmap) {
+     mremap_flags |= MREMAP_DONTUNMAP;
+@@ -4738,6 +4762,7 @@ void MarkCompact::KernelPrepareRangeForUffd(uint8_t* to_addr, uint8_t* from_addr
+     CHECK_EQ(ret, static_cast<void*>(to_addr))
+         << "mmap for moving space failed: " << strerror(errno);
+   }
++#endif
+ }
+ 
+ void MarkCompact::KernelPreparation() {
+@@ -4818,6 +4843,11 @@ void MarkCompact::KernelPreparation() {
+ }
+ 
+ bool MarkCompact::SigsysHandler(siginfo_t* info, void* context) {
++#if !defined(__linux__)
++  // Darwin has no seccomp, so no SIGSYS comes from a filtered ioctl.
++  UNUSED(info, context);
++  return false;
++#else
+ // Arch-specific register access
+ #if defined(__aarch64__)
+ #define REG(ctxt, reg)  ((ctxt)->uc_mcontext.regs[(reg)])
+@@ -4853,6 +4883,7 @@ bool MarkCompact::SigsysHandler(siginfo_t* info, void* context) {
+     }
+   }
+   return false;
++#endif
+ }
+ 
+ bool MarkCompact::SigbusHandler(siginfo_t* info) {
 diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
-index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..34e3e51097fdd63926f70eab5b6db74721bb2559 100644
+index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..9537ae2e67712ad2adc30fb6b5f2fef2cd1c2f3b 100644
 --- a/art/runtime/interpreter/mterp/nterp.cc
 +++ b/art/runtime/interpreter/mterp/nterp.cc
-@@ -112,6 +112,13 @@ ArrayRef<const uint8_t> NterpImpl() {
+@@ -43,7 +43,10 @@ inline constexpr uintptr_t NterpEncodeMethodPointer(ArtMethod* method) {
+ 
+ #if defined(__aarch64__) || defined(__arm__) || defined(ART_USE_SIMULATOR)
+ uintptr_t nterp_op_aget_start() {
+-#ifdef ART_USE_RESTRICTED_MODE
++#if defined(__APPLE__)
++  // Darwin builds no nterp handlers, so no fault PC can fall in this range.
++  return 0u;
++#elif defined(ART_USE_RESTRICTED_MODE)
+   // In restricted mode we always use the first nterp handler set to simplify dispatch, see
+   // nterp.h for details.
+   return reinterpret_cast<uintptr_t>(nterp0_op_aget);
+@@ -112,6 +115,13 @@ ArrayRef<const uint8_t> NterpImpl() {
  // Another entrypoint, which does a clinit check at entry.
  extern "C" void ExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock_);
  extern "C" void EndExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock_);
@@ -401,7 +754,7 @@ index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..34e3e51097fdd63926f70eab5b6db747
  
  const void* GetNterpWithClinitEntryPoint() {
    return reinterpret_cast<const void*>(interpreter::ExecuteNterpWithClinitImpl);
-@@ -129,6 +136,9 @@ ArrayRef<const uint8_t> NterpWithClinitImpl() {
+@@ -129,6 +139,9 @@ ArrayRef<const uint8_t> NterpWithClinitImpl() {
   * See comments in nterp.h for details on the layout of the nterp opcode handlers.
   */
  void CheckNterpAsmConstants() {
@@ -411,7 +764,7 @@ index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..34e3e51097fdd63926f70eab5b6db747
    /*
     * If we're using computed goto instruction transitions, make sure
     * none of the handlers overflows the byte limit.  This won't tell
-@@ -145,6 +155,7 @@ void CheckNterpAsmConstants() {
+@@ -145,6 +158,7 @@ void CheckNterpAsmConstants() {
                 << kExpectedSize << " (did an instruction handler exceed " << kNterpHandlerSize
                 << " bytes?)";
    }
@@ -420,7 +773,7 @@ index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..34e3e51097fdd63926f70eab5b6db747
  
  inline void UpdateHotness(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
 diff --git a/art/runtime/jit/jit.cc b/art/runtime/jit/jit.cc
-index cb20c97569c3aa98e91b55ce04219b22fad1b0b1..091008b7fd9427b76f364f0dd557c2682beb2adf 100644
+index cb20c97569c3aa98e91b55ce04219b22fad1b0b1..ca12af9c3e35f48fd1c7950bd467b50d749b2761 100644
 --- a/art/runtime/jit/jit.cc
 +++ b/art/runtime/jit/jit.cc
 @@ -101,6 +101,10 @@ Jit::Jit(JitCodeCache* code_cache, JitOptions* options)
@@ -478,8 +831,27 @@ index cb20c97569c3aa98e91b55ce04219b22fad1b0b1..091008b7fd9427b76f364f0dd557c268
  }
  
  bool Jit::InZygoteUsingJit() {
+@@ -1222,6 +1235,8 @@ void Jit::CreateThreadPool() {
+     }
+ 
+     // Create the child and zygote mappings to the boot image methods.
++    // Darwin has no sealable memfd; there is no zygote JIT there either.
++#if defined(__linux__)
+     if (total_capacity > 0) {
+       // Start with '/boot' and end with '.art' to match the pattern recognized
+       // by android_os_Debug.cpp for boot images.
+@@ -1272,6 +1287,9 @@ void Jit::CreateThreadPool() {
+       fd_methods_ = unique_fd(mem_fd.release());
+       fd_methods_size_ = total_capacity;
+     }
++#else
++    UNUSED(total_capacity);
++#endif
+   }
+ }
+ 
 diff --git a/art/runtime/native_stack_dump.cc b/art/runtime/native_stack_dump.cc
-index f633bef51d8474722984573fae932dcdba781bf6..e0f734f7216895d0e59ba409b7b46529ddbe36db 100644
+index f633bef51d8474722984573fae932dcdba781bf6..b95cd3ad42490de1793f5bec4503b6eb77a9f365 100644
 --- a/art/runtime/native_stack_dump.cc
 +++ b/art/runtime/native_stack_dump.cc
 @@ -21,6 +21,11 @@
@@ -494,18 +866,18 @@ index f633bef51d8474722984573fae932dcdba781bf6..e0f734f7216895d0e59ba409b7b46529
  
  #include "art_method.h"
  
-@@ -419,20 +424,39 @@ void DumpNativeStack(std::ostream& os,
+@@ -419,20 +424,37 @@ void DumpNativeStack(std::ostream& os,
  
  #elif defined(__APPLE__)
  
 -void DumpNativeStack([[maybe_unused]] std::ostream& os,
 -                     [[maybe_unused]] pid_t tid,
 -                     [[maybe_unused]] const char* prefix,
+-                     [[maybe_unused]] ArtMethod* current_method,
 +// Only the calling thread's own stack can be walked; another thread gets a note.
 +void DumpNativeStack(std::ostream& os,
 +                     pid_t tid,
 +                     const char* prefix,
-                      [[maybe_unused]] ArtMethod* current_method,
                       [[maybe_unused]] void* ucontext_ptr,
 -                     [[maybe_unused]] bool skip_frames) {}
 +                     bool skip_frames) {
@@ -536,10 +908,9 @@ index f633bef51d8474722984573fae932dcdba781bf6..e0f734f7216895d0e59ba409b7b46529
 -                     [[maybe_unused]] bool skip_frames) {}
 +                     pid_t tid,
 +                     const char* prefix,
-+                     ArtMethod* current_method,
 +                     void* ucontext_ptr,
 +                     bool skip_frames) {
-+  DumpNativeStack(os, tid, prefix, current_method, ucontext_ptr, skip_frames);
++  DumpNativeStack(os, tid, prefix, ucontext_ptr, skip_frames);
 +}
  
  #else
@@ -561,11 +932,62 @@ index 90edb54b3f408431af7497255d3d8ae69c21909e..23ab0180007319ac9f2f059c7a19a35c
  }
  
  bool CanMethodUseNterp(ArtMethod* method, InstructionSet isa) {
+diff --git a/art/runtime/oat/oat_file.cc b/art/runtime/oat/oat_file.cc
+index 1546b80cbb4f99dcf8f01e7c9702c32bc8396197..5a8ccb92cf1d33830f75b9e1eda08caa080fe259 100644
+--- a/art/runtime/oat/oat_file.cc
++++ b/art/runtime/oat/oat_file.cc
+@@ -355,7 +355,13 @@ OatFileBase* OatFileBase::OpenOatFileFromSdm(const std::string& sdm_filename,
+   if (sdc_reader == nullptr) {
+     return nullptr;
+   }
+-  if (sdc_reader->GetSdmTimestampNs() != TimeSpecToNs(sdm_st.st_mtim)) {
++  if (sdc_reader->GetSdmTimestampNs() != TimeSpecToNs(
++#if defined(__APPLE__)
++                                                   sdm_st.st_mtimespec
++#else
++                                                   sdm_st.st_mtim
++#endif
++                                                   )) {
+     // The sdm file had been replaced after the sdc file was created.
+     *error_msg = ART_FORMAT("Obsolete sdc file '{}'", sdc_filename);
+     return nullptr;
+diff --git a/art/runtime/runtime.cc b/art/runtime/runtime.cc
+index 41dca279884a8d63cef07508e75ce35841626eb3..cb3c0e4f2ef94d61d8d04f15060635c1860e1957 100644
+--- a/art/runtime/runtime.cc
++++ b/art/runtime/runtime.cc
+@@ -3599,7 +3599,9 @@ size_t Runtime::MadviseFileForRange(size_t madvise_size_limit_bytes,
+       io_transfer_size_bytes = kFadviseSafeIoTransferSizeBytes;
+     }
+     // Note: We temporarily hint the entire file, resetting after madvise completes.
++#if defined(__linux__)
+     posix_fadvise(optional_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
++#endif
+   }
+ 
+   size_t chunks = (target_pos - map_begin + io_transfer_size_bytes - 1) / io_transfer_size_bytes;
+@@ -3625,7 +3627,9 @@ size_t Runtime::MadviseFileForRange(size_t madvise_size_limit_bytes,
+   }
+   if (should_fadvise) {
+     // Restore the default file-backed readahead behavior.
++#if defined(__linux__)
+     posix_fadvise(optional_fd, 0, 0, POSIX_FADV_NORMAL);
++#endif
+   }
+ 
+   DCHECK_LE(madvised_bytes, madvise_size_limit_bytes)
 diff --git a/art/runtime/signal_set.h b/art/runtime/signal_set.h
-index ceda92d4584a13569ddeedcd05448ed90eaf97e4..fb27e5ab775383ade22e00009f6a3e0915075184 100644
+index ceda92d4584a13569ddeedcd05448ed90eaf97e4..96f779fe363004e7dd4de22ada630027c8463137 100644
 --- a/art/runtime/signal_set.h
 +++ b/art/runtime/signal_set.h
-@@ -23,7 +23,7 @@
+@@ -17,13 +17,15 @@
+ #ifndef ART_RUNTIME_SIGNAL_SET_H_
+ #define ART_RUNTIME_SIGNAL_SET_H_
+ 
++#include <errno.h>
+ #include <signal.h>
++#include <string.h>
+ 
+ #include <android-base/logging.h>
  
  #include "base/macros.h"
  
@@ -574,8 +996,31 @@ index ceda92d4584a13569ddeedcd05448ed90eaf97e4..fb27e5ab775383ade22e00009f6a3e09
  #define sigset64_t sigset_t
  #define sigemptyset64 sigemptyset
  #define sigaddset64 sigaddset
+@@ -57,7 +59,22 @@ class SignalSet {
+   int Wait(siginfo_t* info) {
+     // Sleep in sigwait() until a signal arrives. gdb causes EINTR failures.
+     while (true) {
++#if defined(__APPLE__)
++      // Darwin has no sigwaitinfo(); sigwait() reports only the signal number.
++      int signal_number = 0;
++      int result;
++      while ((result = sigwait(&set_, &signal_number)) == EINTR) {
++      }
++      if (result == 0) {
++        memset(info, 0, sizeof(*info));
++        info->si_signo = signal_number;
++      } else {
++        errno = result;
++        signal_number = -1;
++      }
++#else
+       int signal_number = TEMP_FAILURE_RETRY(sigwaitinfo64(&set_, info));
++#endif
+       if (signal_number > 0) {
+         return signal_number;
+       }
 diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
-index 0812abeb04e3bd28e28a3134843368ab1c250dc8..1dc66575c1bf1a98a59c24a3921807d95e359f80 100644
+index 0812abeb04e3bd28e28a3134843368ab1c250dc8..0750c69c04e42e4881996c9fd673d9de1cc3ae9b 100644
 --- a/art/runtime/thread.cc
 +++ b/art/runtime/thread.cc
 @@ -22,6 +22,9 @@
@@ -625,6 +1070,34 @@ index 0812abeb04e3bd28e28a3134843368ab1c250dc8..1dc66575c1bf1a98a59c24a3921807d9
  #endif
  }
  
+@@ -1719,9 +1738,13 @@ uint64_t Thread::GetCpuNanoTime() const {
+   clock_gettime(cpu_clock_id, &now);
+   return static_cast<uint64_t>(now.tv_sec) * UINT64_C(1000000000) +
+          static_cast<uint64_t>(now.tv_nsec);
+-#else  // __APPLE__
++#elif defined(__APPLE__)
++  // Mach reports thread CPU time in microseconds.
++  uint64_t micros = GetCpuMicroTime();
++  return micros == UINT64_MAX ? UINT64_MAX : micros * UINT64_C(1000);
++#else
+   UNIMPLEMENTED(WARNING);
+-  return -1;
++  return UINT64_MAX;
+ #endif
+ }
+ 
+@@ -2309,7 +2332,11 @@ void Thread::DumpState(std::ostream& os, const Thread* thread, pid_t tid) {
+     }
+   }
+ 
++#if defined(__linux__)
+   int scheduler = sched_getscheduler(tid);
++#else
++  int scheduler = SCHED_OTHER;  // Darwin has no per-thread scheduler policy lookup by tid.
++#endif
+   const char* sched_name = nullptr;
+   if (scheduler == SCHED_FIFO) {
+     sched_name = " SCHED_FIFO!";
 diff --git a/art/runtime/thread_list.cc b/art/runtime/thread_list.cc
 index 569de49996c448affe6e97631f7f5cbce7c1adaf..2194d5100602fd0549fe12750f1f516b67b0d293 100644
 --- a/art/runtime/thread_list.cc
@@ -641,10 +1114,19 @@ index 569de49996c448affe6e97631f7f5cbce7c1adaf..2194d5100602fd0549fe12750f1f516b
  #include <sys/syscall.h>
  #endif  // ART_USE_FUTEXES
 diff --git a/art/sigchainlib/sigchain.cc b/art/sigchainlib/sigchain.cc
-index aaaa49f369760d0e338809f6fe9c6ccef1a51443..568d414b254c700f05b660f7639e24b9eea40e17 100644
+index aaaa49f369760d0e338809f6fe9c6ccef1a51443..fe7a0fb5b9a157458c13df11c3bb6b6e833e38fc 100644
 --- a/art/sigchainlib/sigchain.cc
 +++ b/art/sigchainlib/sigchain.cc
-@@ -139,6 +139,8 @@ static void lookup_libc_symbol(T* output, T wrapper, const char* name) {
+@@ -41,6 +41,8 @@
+ #if defined(__APPLE__)
+ #define _NSIG NSIG
+ #define sighandler_t sig_t
++// Darwin has no seccomp, so no SIGSYS carries this code.
++#define SYS_SECCOMP (-1)
+ 
+ // Darwin has an #error when ucontext.h is included without _XOPEN_SOURCE defined.
+ #define _XOPEN_SOURCE
+@@ -139,6 +141,8 @@ static void lookup_libc_symbol(T* output, T wrapper, const char* name) {
  #error unsupported glibc version
  #endif
    constexpr const char* libc_name = "libc.so.6";
@@ -653,7 +1135,7 @@ index aaaa49f369760d0e338809f6fe9c6ccef1a51443..568d414b254c700f05b660f7639e24b9
  #elif defined(ANDROID_HOST_MUSL)
    constexpr const char* libc_name = "libc_musl.so";
  #else
-@@ -292,8 +294,10 @@ class SignalChain {
+@@ -292,8 +296,10 @@ class SignalChain {
  #endif
  
      handler_action.sa_sigaction = SignalChain::Handler;
@@ -666,7 +1148,7 @@ index aaaa49f369760d0e338809f6fe9c6ccef1a51443..568d414b254c700f05b660f7639e24b9
  
  #if defined(__BIONIC__)
      linked_sigaction64(signo, &handler_action, &action_);
-@@ -319,7 +323,7 @@ class SignalChain {
+@@ -319,7 +325,7 @@ class SignalChain {
      //
      // [1] https://github.com/mpe/linux-fullhistory/commit/c0f806c86fc8b07ad426df023f1a4bb0e53c64f6
      // [2] https://lore.kernel.org/linux-arm-kernel/cover.1605235762.git.pcc@google.com/
@@ -675,7 +1157,7 @@ index aaaa49f369760d0e338809f6fe9c6ccef1a51443..568d414b254c700f05b660f7639e24b9
  #define SA_RESTORER 0x04000000
  #endif
      kernel_supported_flags_ = SA_NOCLDSTOP | SA_NOCLDWAIT | SA_SIGINFO | SA_ONSTACK | SA_RESTART |
-@@ -334,10 +338,12 @@ class SignalChain {
+@@ -334,10 +340,12 @@ class SignalChain {
      // SA_UNSUPPORTED has been reserved as an unsupported flag. If the kernel
      // did not clear it then we know that we have an old kernel that would not
      // support SA_EXPOSE_TAGBITS anyway.
@@ -767,7 +1249,7 @@ index 36d9ec6f2e425f0fb1b40d220f82fa9c6446f5ae..8664bafd1489f8a329f3cbd90d4cd8ae
  static void initConstant(JNIEnv* env, jclass c, const char* fieldName, int value) {
      jfieldID field = env->GetStaticFieldID(c, fieldName, "I");
 diff --git a/libcore/luni/src/main/native/libcore_io_Linux.cpp b/libcore/luni/src/main/native/libcore_io_Linux.cpp
-index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d117892317634b874 100644
+index 6251972e57935f4177308392e4acd8beed3f7017..3ce4026861f78c8efb4d151bca46d95deed050cf 100644
 --- a/libcore/luni/src/main/native/libcore_io_Linux.cpp
 +++ b/libcore/luni/src/main/native/libcore_io_Linux.cpp
 @@ -21,20 +21,32 @@
@@ -1105,7 +1587,21 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
              }
          } else {
              // Preserve the entry even if the interface has no interface address.
-@@ -1956,7 +2075,11 @@ static void Linux_mincore(JNIEnv* env, jobject, jlong address, jlong byteCount,
+@@ -1946,7 +2065,13 @@ static jobject Linux_memfd_create(JNIEnv* env, jobject, jstring javaName, jint f
+     if (name.c_str() == NULL) {
+         return NULL;
+     }
++#if defined(__linux__)
+     int fd = throwIfMinusOne(env, "memfd_create", syscall(__NR_memfd_create, name.c_str(), flags));
++#else
++    UNUSED(flags);
++    errno = ENOSYS;
++    int fd = throwIfMinusOne(env, "memfd_create", -1);
++#endif
+     return createFileDescriptorIfOpen(env, fd);
+ }
+ 
+@@ -1956,7 +2081,11 @@ static void Linux_mincore(JNIEnv* env, jobject, jlong address, jlong byteCount,
          return;
      }
      void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
@@ -1117,7 +1613,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
      throwIfMinusOne(env, "mincore", TEMP_FAILURE_RETRY(mincore(ptr, byteCount, vec)));
  }
  
-@@ -2120,22 +2243,34 @@ static jint Linux_poll(JNIEnv* env, jobject, jobjectArray javaStructs, jint time
+@@ -2120,22 +2249,34 @@ static jint Linux_poll(JNIEnv* env, jobject, jobjectArray javaStructs, jint time
  
  static void Linux_posix_fallocate(JNIEnv* env, jobject, jobject javaFd __unused,
                                    jlong offset __unused, jlong length __unused) {
@@ -1152,7 +1648,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
  }
  
  static jint Linux_preadBytes(JNIEnv* env, jobject, jobject javaFd, jobject javaBytes, jint byteOffset, jint byteCount, jlong offset) {
-@@ -2405,6 +2540,11 @@ static void Linux_rename(JNIEnv* env, jobject, jstring javaOldPath, jstring java
+@@ -2405,6 +2546,11 @@ static void Linux_rename(JNIEnv* env, jobject, jstring javaOldPath, jstring java
  }
  
  static jlong Linux_sendfile(JNIEnv* env, jobject, jobject javaOutFd, jobject javaInFd, jobject javaOffset, jlong byteCount) {
@@ -1164,7 +1660,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
      int outFd = jniGetFDFromFileDescriptor(env, javaOutFd);
      int inFd = jniGetFDFromFileDescriptor(env, javaInFd);
      off64_t offset = 0;
-@@ -2421,6 +2561,7 @@ static jlong Linux_sendfile(JNIEnv* env, jobject, jobject javaOutFd, jobject jav
+@@ -2421,6 +2567,7 @@ static jlong Linux_sendfile(JNIEnv* env, jobject, jobject javaOutFd, jobject jav
          env->SetLongField(javaOffset, int64RefValueFid, offset);
      }
      return result;
@@ -1172,7 +1668,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
  }
  
  static jint Linux_sendmsg(JNIEnv* env, jobject, jobject javaFd, jobject structMsghdr, jint flags) {
-@@ -2594,9 +2735,14 @@ static void Linux_setsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level
+@@ -2594,9 +2741,14 @@ static void Linux_setsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level
  }
  
  static void Linux_setsockoptIpMreqn(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jint value) {
@@ -1187,7 +1683,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
  }
  
  static void Linux_setsockoptGroupReq(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jobject javaGroupReq) {
-@@ -2686,9 +2832,11 @@ static void Linux_shutdown(JNIEnv* env, jobject, jobject javaFd, jint how) {
+@@ -2686,9 +2838,11 @@ static void Linux_shutdown(JNIEnv* env, jobject, jobject javaFd, jint how) {
  }
  
  static jobject Linux_socket(JNIEnv* env, jobject, jint domain, jint type, jint protocol) {
@@ -1199,7 +1695,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
      int fd = throwIfMinusOne(env, "socket", TEMP_FAILURE_RETRY(socket(domain, type, protocol)));
      return createFileDescriptorIfOpen(env, fd);
  }
-@@ -2711,6 +2859,11 @@ static void Linux_socketpair(JNIEnv* env, jobject, jint domain, jint type, jint
+@@ -2711,6 +2865,11 @@ static void Linux_socketpair(JNIEnv* env, jobject, jint domain, jint type, jint
  }
  
  static jlong Linux_splice(JNIEnv* env, jobject, jobject javaFdIn, jobject javaOffIn, jobject javaFdOut, jobject javaOffOut, jlong len, jint flags) {
@@ -1211,7 +1707,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
      int fdIn = jniGetFDFromFileDescriptor(env, javaFdIn);
      int fdOut = jniGetFDFromFileDescriptor(env, javaFdOut);
      int spliceErrno;
-@@ -2751,6 +2904,7 @@ static jlong Linux_splice(JNIEnv* env, jobject, jobject javaFdIn, jobject javaOf
+@@ -2751,6 +2910,7 @@ static jlong Linux_splice(JNIEnv* env, jobject, jobject javaFdIn, jobject javaOf
          }
      }
      return ret;
@@ -1219,7 +1715,7 @@ index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d11789231
  }
  
  
-@@ -2774,7 +2928,7 @@ static jobject Linux_statvfs(JNIEnv* env, jobject, jstring javaPath) {
+@@ -2774,7 +2934,7 @@ static jobject Linux_statvfs(JNIEnv* env, jobject, jstring javaPath) {
  
  static jstring Linux_strerror(JNIEnv* env, jobject, jint errnum) {
      char buffer[BUFSIZ];

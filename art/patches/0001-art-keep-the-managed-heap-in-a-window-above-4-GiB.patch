@@ -20,6 +20,7 @@ methods_/fields_ words.
  art/libartbase/base/mem_map.h                 |   9 +
  art/runtime/class_table-inl.h                 |   4 +-
  .../quick/quick_trampoline_entrypoints.cc     |   4 +-
+ .../quick/runtime_entrypoints_list.h          |   2 +-
  art/runtime/gc/heap.cc                        |  16 +-
  art/runtime/gc/space/space.cc                 |  11 +-
  art/runtime/handle_scope-inl.h                |   2 +-
@@ -44,7 +45,7 @@ methods_/fields_ words.
  art/runtime/quick_exception_handler.cc        |   2 +-
  art/runtime/runtime.cc                        |   2 +-
  art/runtime/stack.cc                          |  14 +-
- 29 files changed, 335 insertions(+), 80 deletions(-)
+ 30 files changed, 336 insertions(+), 81 deletions(-)
  create mode 100644 art/libartbase/base/heap_reference.h
 
 diff --git a/art/libartbase/base/heap_reference.h b/art/libartbase/base/heap_reference.h
@@ -447,6 +448,19 @@ index 0bd1b31b702ea6b629a6d98cc2e5b8fa7b95b429..3aca9e307fb8ef1b785b88af0e68d291
    DCHECK(proxy_method->IsProxyMethod()) << proxy_method->PrettyMethod();
    DCHECK(receiver->GetClass()->IsProxyClass()) << proxy_method->PrettyMethod();
    // Ensure we don't get thread suspension until the object arguments are safely in jobjects.
+diff --git a/art/runtime/entrypoints/quick/runtime_entrypoints_list.h b/art/runtime/entrypoints/quick/runtime_entrypoints_list.h
+index 484d481d5f6f3b80b3a598bbde0cb25972f88354..47d73f5412f712bc40b2925af493faab65b48053 100644
+--- a/art/runtime/entrypoints/quick/runtime_entrypoints_list.h
++++ b/art/runtime/entrypoints/quick/runtime_entrypoints_list.h
+@@ -102,7 +102,7 @@ class InlineCache;
+       ArtMethod** sp)                                                                             \
+   V(artQuickProxyInvokeHandler, REQUIRES_SHARED(Locks::mutator_lock_), uint64_t,                  \
+       ArtMethod* proxy_method,                                                                    \
+-      mirror::Object* receiver,                                                                   \
++      uint32_t receiver_reference,                                                                \
+       Thread* self,                                                                               \
+       ArtMethod** sp)                                                                             \
+   V(artQuickResolutionTrampoline, REQUIRES_SHARED(Locks::mutator_lock_), const void*,             \
 diff --git a/art/runtime/gc/heap.cc b/art/runtime/gc/heap.cc
 index addc3c8f0f23266436cbeade106aba4baedea2e1..1bb16d6452ef50e7745ec7a9ad3c9d94209d5cd3 100644
 --- a/art/runtime/gc/heap.cc

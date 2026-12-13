@@ -24,6 +24,7 @@
 #include <android-base/macros.h>  // For ATTRIBUTE_UNUSED
 
 #include "palette_system.h"
+#include "art_apple/futex.h"
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #include <pthread.h>
@@ -176,4 +177,31 @@ palette_status_t PaletteReportLockContention(JNIEnv* env ATTRIBUTE_UNUSED,
                                              const char* proc_name ATTRIBUTE_UNUSED,
                                              const char* thread_name ATTRIBUTE_UNUSED) {
   return PALETTE_STATUS_NOT_SUPPORTED;
+}
+
+palette_status_t PaletteDebugStoreGetString(char* result, size_t max_size) {
+  if (result == nullptr || max_size == 0) return PALETTE_STATUS_INVALID_ARGUMENT;
+  result[0] = '\0';  // Darwin has no debug store.
+  return PALETTE_STATUS_OK;
+}
+
+palette_status_t PaletteMapPriority(int32_t managed_priority, /*out*/ int* result) {
+  if (managed_priority < art::palette::kMinManagedThreadPriority ||
+      managed_priority > art::palette::kMaxManagedThreadPriority) {
+    return PALETTE_STATUS_INVALID_ARGUMENT;
+  }
+  // The same monotonically decreasing niceness as the upstream host palette.
+  *result = 10 - 2 * managed_priority;
+  return PALETTE_STATUS_OK;
+}
+
+palette_status_t PaletteWaitPrivateWithBlockerHint(uint32_t* uaddr,
+                                                   uint32_t val,
+                                                   const struct timespec* timeout,
+                                                   _Atomic(pid_t)* blocker_hint ATTRIBUTE_UNUSED) {
+  // Darwin cannot raise another thread's priority on request, so the hint is
+  // ignored; the wait itself uses ART's process-local futex emulation.
+  int result = art::apple::Futex(reinterpret_cast<volatile int*>(uaddr), FUTEX_WAIT_PRIVATE,
+                                 static_cast<int>(val), timeout, nullptr, 0);
+  return result == 0 ? PALETTE_STATUS_OK : PALETTE_STATUS_CHECK_ERRNO;
 }
