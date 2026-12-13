@@ -233,11 +233,17 @@ add_test(NAME darwin-art-load COMMAND art-load-test $<TARGET_FILE:art_runtime>)
 set_tests_properties(darwin-platform darwin-native-call-abi darwin-heap-window darwin-art-load
   PROPERTIES TIMEOUT 30)
 
-# Hello world on the image's boot classpath. Skips without an unpacked image
-# (ANZU_IMAGE_ROOTFS) or a Java compiler and d8.
-add_test(NAME darwin-dalvikvm-hello
-  COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/run_hello.py"
-    --dalvikvm $<TARGET_FILE:dalvikvm> --libart $<TARGET_FILE:art_runtime>
-    --lib-dir $<TARGET_FILE_DIR:art_runtime> --source "${DARWIN}/tests/java/Hello.java"
-    --work "${CMAKE_CURRENT_BINARY_DIR}/hello")
-set_tests_properties(darwin-dalvikvm-hello PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+# Java programs on the image's boot classpath, in the switch interpreter and in
+# nterp. Each skips without an unpacked image (ANZU_IMAGE_ROOTFS), a JDK or d8.
+foreach(program Hello Opcodes)
+  foreach(interpreter switch nterp)
+    string(TOLOWER "darwin-dalvikvm-${program}-${interpreter}" test)
+    add_test(NAME ${test}
+      COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/run_dalvikvm.py"
+        --dalvikvm $<TARGET_FILE:dalvikvm> --libart $<TARGET_FILE:art_runtime>
+        --lib-dir $<TARGET_FILE_DIR:art_runtime> --interpreter ${interpreter}
+        --source "${DARWIN}/tests/java/${program}.java"
+        --work "${CMAKE_CURRENT_BINARY_DIR}/${test}")
+    set_tests_properties(${test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  endforeach()
+endforeach()
