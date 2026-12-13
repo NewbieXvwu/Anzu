@@ -24,7 +24,7 @@ it. nterp is then enabled on Darwin.
  art/libartbase/base/mem_map.cc                | 18 +++---
  art/runtime/arch/arm64/asm_support_arm64.S    | 55 ++++++++++++++++++-
  art/runtime/arch/arm64/fault_handler_arm64.cc |  8 +++
- .../arch/arm64/quick_entrypoints_arm64.S      |  9 +++
+ .../arch/arm64/quick_entrypoints_arm64.S      | 13 +++++
  art/runtime/fault_handler.cc                  | 15 +++++
  art/runtime/interpreter/mterp/arm64ng/array.S | 12 ++--
  .../interpreter/mterp/arm64ng/control_flow.S  |  1 +
@@ -32,7 +32,7 @@ it. nterp is then enabled on Darwin.
  art/runtime/interpreter/mterp/arm64ng/main.S  | 36 ++++++++++++
  .../interpreter/mterp/arm64ng/object.S        | 26 +++++++--
  art/runtime/interpreter/mterp/nterp.cc        |  8 +--
- 11 files changed, 170 insertions(+), 34 deletions(-)
+ 11 files changed, 174 insertions(+), 34 deletions(-)
 
 diff --git a/art/libartbase/base/mem_map.cc b/art/libartbase/base/mem_map.cc
 index edce9871f751307ef14c6ae4a3a8f9a9daf8f078..d1b4e65355dc60b6a0fa8b48605143f1406cbb23 100644
@@ -223,25 +223,29 @@ index f81ff74529eb35f8cb4a1bd23376fce6f44721d0..dfc6689ce855df054f3b78cde6e7a314
      return false;
    }
 diff --git a/art/runtime/arch/arm64/quick_entrypoints_arm64.S b/art/runtime/arch/arm64/quick_entrypoints_arm64.S
-index 8215fdb9e00304c727e40bf4fc30de4e02adde5f..e94c1515c3c1b7d285a41296e1073b7350b4a33e 100644
+index 8215fdb9e00304c727e40bf4fc30de4e02adde5f..99a33f0a264d835006af58c4e4113f98d1170976 100644
 --- a/art/runtime/arch/arm64/quick_entrypoints_arm64.S
 +++ b/art/runtime/arch/arm64/quick_entrypoints_arm64.S
-@@ -521,6 +521,14 @@ SAVE_SIZE=8*8   // x4, x5, <padding>, x19, x20, x21, FP, LR saved.
+@@ -521,6 +521,18 @@ SAVE_SIZE=8*8   // x4, x5, <padding>, x19, x20, x21, FP, LR saved.
      cmp w10, #'F'
      beq 3f
  
 +#ifdef ART_HEAP_BASE_RELATIVE
-+    // nterp returns the reference, the runtime's bridges the address.
++    // nterp returns the reference, the runtime's bridges the address. x20
++    // holds the caller's value again here, so load the base afresh.
 +    cmp w10, #'L'
 +    bne 4f
 +    mov w0, w0
-+    DECODE_REF_OR_NULL w0
++    cbz w0, 4f
++    adrp x9, art_heap_reference_base
++    ldr x9, [x9, #:lo12:art_heap_reference_base]
++    add x0, x9, x0
 +4:
 +#endif
      // Just store x0. Doesn't matter if it is 64 or 32 bits.
      str x0, [x4]
  
-@@ -1095,6 +1103,7 @@ TWO_ARG_RUNTIME_EXCEPTION_FROM_SIGNAL_SAVE_EVERYTHING \
+@@ -1095,6 +1107,7 @@ TWO_ARG_RUNTIME_EXCEPTION_FROM_SIGNAL_SAVE_EVERYTHING \
  
  ENTRY art_quick_aput_obj
      cbz x2, .Laput_obj_null
