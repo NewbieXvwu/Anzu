@@ -15,18 +15,25 @@ system image running in the Android Emulator on the Mac.
 | **M6** Screen | Graphics HAL and shell app: the launcher on screen on macOS, and it responds to clicks. |
 | **M7** Device | A signed IPA that sideloads and boots on an iPhone or iPad, built for an AOSP and a LineageOS image of the same Android version. |
 
+## Later
+
+- Thread pointer at the source: rebuild the whole Android tree, not only ART
+  and bionic, with compiler flags and a matching bionic TLS layout that move
+  the thread pointer and stack-protector guard off `tpidr_el0`. The loader's
+  rewriting stays as the fallback for apps' own native libraries. Details are
+  decided when it starts.
+
 ## M1 in detail
 
 1. Done: XNU does not keep a value user code writes to `tpidr_el0`
-   ([thread pointer](thread-pointer.md)), so every access is rewritten.
-   XNU does keep `tpidr2_el0` per thread on an SME Mac, measured on macOS 27
-   ([thread pointer](thread-pointer.md)).
+   ([thread pointer](thread-pointer.md)), so every access is rewritten:
+   to `tpidr2_el0` on CPUs with SME, to a stub elsewhere.
 2. A static arm64 test program built against bionic (NDK, `-static`), so the
    first target is small and known. The image's own static programs
    (`overlay_remounter`, `snapuserd`) and `linker64` follow.
 3. ELF → Mach-O: copy the segments to the same addresses, turn each `svc #0`
-   into a call into the runtime and each `tpidr_el0` access into a load or
-   store of the guest thread pointer, sign ad hoc.
+   into a call into the runtime and each `tpidr_el0` access into the same access
+   to `tpidr2_el0` or a call to a stub, sign ad hoc.
 4. Runtime: process start (stack, auxv, TLS), `write`, `exit_group`, `mmap`,
    `brk`, `clock_gettime` and whatever the census in
    [system image](system-image.md) shows the program needs.
