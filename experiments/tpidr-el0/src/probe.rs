@@ -732,6 +732,21 @@ fn install(sig: c_int) {
     }
 }
 
+/// The signal tests leave their handlers installed for the rest of the run,
+/// and a forked child inherits them. A child that faults for real would then
+/// re-enter the handler on the faulting instruction for ever instead of
+/// dying: the parent waits and gets no result. Restore the default action in
+/// a child the probe expects may crash; the signal tests install their own
+/// handlers again where they need them.
+#[cfg(target_os = "macos")]
+fn reset_fault_handlers() {
+    // SAFETY: installs the default action for two signals; no handler runs.
+    unsafe {
+        libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+        libc::signal(libc::SIGBUS, libc::SIG_DFL);
+    }
+}
+
 #[derive(Default)]
 struct SigResult {
     n: u64,
@@ -963,6 +978,7 @@ fn isolated(f: impl FnOnce()) -> String {
     // exits without returning.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
+        reset_fault_handlers();
         f();
         std::io::stdout().flush().ok();
         // SAFETY: leave the child.
