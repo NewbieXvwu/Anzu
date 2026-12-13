@@ -288,6 +288,12 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         prev_end = page_up(l.vaddr + l.memsz);
     }
     let elf_base = page_down(loads[0].vaddr);
+    let loads_first_offset = loads[0].offset;
+    if page_down(loads_first_offset) > elf_base {
+        return Err(Error::Unsupported(
+            "the first load segment's file offset exceeds its address".into(),
+        ));
+    }
     let elf_end = prev_end;
     // Code to scan: sections marked executable, or whole executable segments
     // when the file has no section headers.
@@ -325,7 +331,14 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         guest.segments.push((l, bytes));
     }
 
-    let stubs_base = guest.image_addr(elf_end);
+    // The stub segment goes after the last load segment and after the end
+    // of the file, at the address its file offset implies: memory and file
+    // offsets then agree for it as they do for the first segment, which
+    // code that finds its program headers at `base + e_phoff` relies on.
+    let delta = elf_base - page_down(loads_first_offset);
+    let stubs_off = page_up((data.len() as u64).max(elf_end - delta));
+    let stubs_vaddr = stubs_off + delta;
+    let stubs_base = guest.image_addr(stubs_vaddr);
     let mut stubs = Stubs {
         base: stubs_base,
         slots: 0, // set once the stub segment's size is known
@@ -420,7 +433,6 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     // The guest ELF is the original file with code rewritten, then the stub
     // segment and the slot segment, each on its own file page. Its header
     // points at the moved program header table, in the image too.
-    let stubs_off = page_up(data.len() as u64);
     let slots_off = page_up(stubs_off + ph_rel + ph_size);
     let mut guest_loads = guest.segments;
     for (l, bytes) in &mut guest_loads {
@@ -446,8 +458,7 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         let start = page_down(l.offset) as usize;
         elf_out[start..start + bytes.len()].copy_from_slice(bytes);
     }
-    let stubs_vaddr = elf_end;
-    let slots_vaddr = elf_end + stub_size;
+    let slots_vaddr = stubs_vaddr + stub_size;
     let raw_phdr = |i: usize| &data[old_phoff + i * PHENT..old_phoff + (i + 1) * PHENT];
     let new_phdr_entry = Phdr {
         p_type: elf::PT_PHDR.0,
@@ -525,7 +536,7 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         tp_mode,
         elf_type: elf_type.0,
         elf_base,
-        elf_end,
+        elf_end: slots_vaddr + PAGE,
         entry: header.e_entry(endian),
         phdr: stubs_vaddr + ph_rel,
         phnum: phnum as u16,
@@ -620,7 +631,10 @@ mod tests {
         assert_eq!(image.info, t.info);
         assert_eq!(t.info.entry, BASE + CODE_AT);
         // The program header table moved behind the stubs.
-        assert_eq!(t.info.phdr, t.info.elf_end + 4 * 28);
+        assert_eq!(
+            t.info.phdr,
+            t.info.slots - PAGE - GUEST_OFFSET + t.info.elf_base + 4 * 28
+        );
         assert_eq!(t.info.phnum, 4);
         let text = &image.segments[0];
         let stubs = image
@@ -673,6 +687,15 @@ mod tests {
             ]
         );
         assert_eq!(phdrs[0].p_vaddr(e), t.info.phdr);
+        // The image reads the same table back.
+        let from_image = image.program_headers(&t.image).unwrap();
+        assert_eq!(from_image.len(), phdrs.len());
+        for (a, b) in from_image.iter().zip(phdrs) {
+            assert_eq!(
+                (a.p_type, a.p_offset, a.p_vaddr),
+                (b.p_type(e).0, b.p_offset(e), b.p_vaddr(e))
+            );
+        }
         assert_eq!(phdrs[0].p_offset(e), file.elf_header().e_phoff(e));
         for (ph, seg) in phdrs[1..].iter().zip(&image.segments) {
             let off = ph.p_offset(e) as usize;
@@ -688,7 +711,8 @@ mod tests {
                 seg.name
             );
         }
-        assert_eq!(phdrs[2].p_vaddr(e), t.info.elf_end);
+        assert_eq!(phdrs[2].p_offset(e) + BASE, phdrs[2].p_vaddr(e));
+        assert_eq!(phdrs[3].p_vaddr(e) + PAGE, t.info.elf_end);
         assert_eq!(
             phdrs[3].p_vaddr(e) - t.info.elf_base + GUEST_OFFSET,
             t.info.slots

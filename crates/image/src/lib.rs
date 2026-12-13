@@ -403,6 +403,72 @@ pub struct Image {
     pub code_signature: Option<(u32, u32)>,
 }
 
+/// A program header of the ELF file the image stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramHeader {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+}
+
+/// `PT_LOAD` and `PT_INTERP`.
+pub const PT_LOAD: u32 = 1;
+pub const PT_INTERP: u32 = 3;
+
+impl Image {
+    /// The file bytes `data` holds for ELF addresses `v..v + len`, if one
+    /// segment's file contents cover them.
+    pub fn bytes_at<'a>(&self, data: &'a [u8], v: u64, len: u64) -> Option<&'a [u8]> {
+        let a = v.checked_sub(self.info.elf_base)? + GUEST_OFFSET;
+        let s = self
+            .segments
+            .iter()
+            .find(|s| s.vmaddr <= a && a + len <= s.vmaddr + s.filesize)?;
+        let start = (s.fileoff + a - s.vmaddr) as usize;
+        data.get(start..start + len as usize)
+    }
+
+    /// The ELF file's program headers, read from where the image maps them.
+    pub fn program_headers(&self, data: &[u8]) -> Option<Vec<ProgramHeader>> {
+        let i = &self.info;
+        if i.phdr == 0 || i.phent != 56 {
+            return None;
+        }
+        let table = self.bytes_at(data, i.phdr, u64::from(i.phnum) * 56)?;
+        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        Some(
+            table
+                .as_chunks::<56>()
+                .0
+                .iter()
+                .map(|b| ProgramHeader {
+                    p_type: u32_at(b, 0),
+                    p_flags: u32_at(b, 4),
+                    p_offset: u64_at(b, 8),
+                    p_vaddr: u64_at(b, 16),
+                    p_filesz: u64_at(b, 32),
+                    p_memsz: u64_at(b, 40),
+                })
+                .collect(),
+        )
+    }
+
+    /// The program interpreter (`PT_INTERP`), if the program names one.
+    pub fn interpreter(&self, data: &[u8]) -> Option<String> {
+        let ph = self
+            .program_headers(data)?
+            .into_iter()
+            .find(|p| p.p_type == PT_INTERP)?;
+        let b = self.bytes_at(data, ph.p_vaddr, ph.p_filesz)?;
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        Some(String::from_utf8_lossy(&b[..end]).into_owned())
+    }
+}
+
 /// Reads an image's layout from its file contents (the header page is
 /// enough when no signature is needed).
 pub fn read(data: &[u8]) -> Result<Image, Error> {
