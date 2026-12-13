@@ -1,0 +1,1100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: anzu <anzu@localhost>
+Subject: [PATCH] art: keep the managed heap in a window above 4 GiB
+
+Darwin keeps the low 4 GiB of an arm64 process unmapped, so ART's 32-bit
+heap references cannot be raw addresses there. Reserve one 4 GiB window
+at startup and store references, and the 32-bit ArtMethod and ArtField
+array pointers in mirror::Class, as offsets from its base. Every request
+for low-4 GiB memory is served from the window, which is kept reserved
+PROT_NONE so no other mapping lands in a hole.
+
+Ported to Android 17 from art-darwin's high-heap patches
+(https://github.com/tiann/art-darwin, Apache-2.0), adding the sites
+Android 17 introduced: the interpreter's field cache, string append,
+value-class comparison, local reference sentinels and the Class
+methods_/fields_ words.
+---
+ art/libartbase/base/heap_reference.h          |  73 +++++++
+ art/libartbase/base/mem_map.cc                | 178 +++++++++++++++++-
+ art/libartbase/base/mem_map.h                 |   9 +
+ art/runtime/class_table-inl.h                 |   4 +-
+ .../quick/quick_trampoline_entrypoints.cc     |   4 +-
+ art/runtime/gc/heap.cc                        |  16 +-
+ art/runtime/gc/space/space.cc                 |  11 +-
+ art/runtime/handle_scope-inl.h                |   2 +-
+ art/runtime/hprof/hprof.cc                    |   8 +-
+ art/runtime/interpreter/interpreter.cc        |   2 +-
+ art/runtime/interpreter/interpreter_common.cc |   6 +-
+ art/runtime/interpreter/interpreter_common.h  |   2 +-
+ .../interpreter/interpreter_switch_impl-inl.h |   2 +-
+ art/runtime/interpreter/mterp/nterp.cc        |   6 +-
+ art/runtime/interpreter/unstarted_runtime.cc  |  28 +--
+ art/runtime/jni/local_reference_table.cc      |   6 +-
+ art/runtime/lock_word-inl.h                   |   3 +-
+ art/runtime/lock_word.h                       |   4 +-
+ art/runtime/method_handles.cc                 |   2 +-
+ art/runtime/mirror/class-inl.h                |  10 +-
+ art/runtime/mirror/object_reference.h         |   5 +-
+ art/runtime/monitor.cc                        |   2 +-
+ art/runtime/native/java_lang_Class.cc         |   2 +-
+ art/runtime/oat/string_builder_append.cc      |   4 +-
+ art/runtime/obj_ptr-inl.h                     |   3 +-
+ art/runtime/obj_ptr.h                         |   5 +-
+ art/runtime/quick_exception_handler.cc        |   2 +-
+ art/runtime/runtime.cc                        |   2 +-
+ art/runtime/stack.cc                          |  14 +-
+ 29 files changed, 335 insertions(+), 80 deletions(-)
+ create mode 100644 art/libartbase/base/heap_reference.h
+
+diff --git a/art/libartbase/base/heap_reference.h b/art/libartbase/base/heap_reference.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b2cceef9cd8860dda565d23fbf11e9e708f31de
+--- /dev/null
++++ b/art/libartbase/base/heap_reference.h
+@@ -0,0 +1,73 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
++#define ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
++
++#include <cstddef>
++#include <cstdint>
++
++#include "globals.h"
++#include "logging.h"
++#include "macros.h"
++
++namespace art {
++
++// E0: immutable process-wide window, single Runtime, no serialized heap images.
++// The upper bound is exclusive. The first actual host page remains PROT_NONE.
++constexpr uint64_t kHeapReferenceWindowSize = uint64_t{1} << 32;
++
++#ifdef ART_HEAP_BASE_RELATIVE
++EXPORT uintptr_t HeapReferenceBase();
++EXPORT size_t HeapReferencePageSize();
++#else
++inline uintptr_t HeapReferenceBase() { return 0u; }
++inline size_t HeapReferencePageSize() { return GetPageSizeSlow(); }
++#endif
++
++// This codec does not poison. HeapReference applies poisoning to encoded bits;
++// StackReference, GcRoot and reference-valued DEX registers use these bits directly.
++inline uint32_t EncodeHeapReference(const void* ptr) {
++  if (ptr == nullptr) {
++    return 0u;
++  }
++  uintptr_t value = reinterpret_cast<uintptr_t>(ptr);
++#ifdef ART_HEAP_BASE_RELATIVE
++  uintptr_t base = HeapReferenceBase();
++  CHECK_GT(base, UINT32_MAX);
++  CHECK_GE(value, base + HeapReferencePageSize());
++  CHECK_LT(value - base, kHeapReferenceWindowSize);
++  value -= base;
++#endif
++  CHECK_LE(value, UINT32_MAX);
++  return static_cast<uint32_t>(value);
++}
++
++template <typename T>
++inline T* DecodeHeapReference(uint32_t ref) {
++  if (ref == 0u) {
++    return nullptr;
++  }
++#ifdef ART_HEAP_BASE_RELATIVE
++  CHECK_GE(ref, HeapReferencePageSize());
++  CHECK_GT(HeapReferenceBase(), UINT32_MAX);
++#endif
++  return reinterpret_cast<T*>(HeapReferenceBase() + static_cast<uintptr_t>(ref));
++}
++
++}  // namespace art
++
++#endif  // ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
+diff --git a/art/libartbase/base/mem_map.cc b/art/libartbase/base/mem_map.cc
+index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e337e999d57 100644
+--- a/art/libartbase/base/mem_map.cc
++++ b/art/libartbase/base/mem_map.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <inttypes.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ #if !defined(ANDROID_OS) && !defined(__Fuchsia__) && !defined(_WIN32)
+ #include <sys/resource.h>
+ #endif
+@@ -36,6 +37,7 @@
+ #include "android-base/unique_fd.h"
+ #include "bit_utils.h"
+ #include "globals.h"
++#include "heap_reference.h"
+ #include "logging.h"  // For VLOG_IS_ON.
+ #include "memory_tool.h"
+ #include "mman.h"  // For the PROT_* and MAP_* constants.
+@@ -94,6 +96,160 @@ std::mutex* MemMap::mem_maps_lock_ = nullptr;
+ size_t MemMap::page_size_ = 0;
+ #endif
+ 
++#ifdef ART_HEAP_BASE_RELATIVE
++namespace {
++uintptr_t g_heap_reference_base = 0u;
++size_t g_heap_reference_page_size = 0u;
++std::mutex g_heap_window_lock;
++// Free intervals stay mapped PROT_NONE. Allocation/remapping never opens a hole
++// that a concurrent, unrelated mmap could claim. Values are byte lengths.
++std::map<uintptr_t, size_t> g_heap_window_free;
++}  // namespace
++
++uintptr_t HeapReferenceBase() { return g_heap_reference_base; }
++size_t HeapReferencePageSize() { return g_heap_reference_page_size; }
++
++void MemMap::InitHeapReferenceWindow() {
++  std::lock_guard<std::mutex> lock(g_heap_window_lock);
++  if (g_heap_reference_base != 0u) {
++    return;
++  }
++  long page_size = sysconf(_SC_PAGESIZE);
++  CHECK_GT(page_size, 0);
++  CHECK(IsPowerOfTwo(static_cast<size_t>(page_size)));
++  CHECK_GE(static_cast<size_t>(page_size), kMinPageSize);
++  void* reservation = TargetMMap(nullptr, kHeapReferenceWindowSize, PROT_NONE,
++                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  CHECK(reservation != MAP_FAILED) << "Reserve E0 reference window: " << strerror(errno);
++  uintptr_t base = reinterpret_cast<uintptr_t>(reservation);
++  CHECK_GT(base, UINT32_MAX) << "E0 requires a real high-address heap";
++  CHECK_LE(base, UINTPTR_MAX - kHeapReferenceWindowSize);
++  CHECK(IsAlignedParam(base, static_cast<size_t>(page_size)));
++  g_heap_reference_page_size = static_cast<size_t>(page_size);
++  g_heap_window_free.emplace(base + page_size, kHeapReferenceWindowSize - page_size);
++  // Publication precedes Runtime initialization and all managed worker threads.
++  g_heap_reference_base = base;
++  LOG(INFO) << "E0 reference window [" << reservation << ", "
++            << reinterpret_cast<void*>(base + kHeapReferenceWindowSize)
++            << "), host page " << page_size;
++}
++
++void* MemMap::MapHeapReferenceWindow(void* addr, size_t length, int prot,
++                                   int flags, int fd, off_t offset) {
++  std::lock_guard<std::mutex> lock(g_heap_window_lock);
++  CHECK_NE(g_heap_reference_base, 0u);
++  uintptr_t start = reinterpret_cast<uintptr_t>(addr);
++  uintptr_t limit = g_heap_reference_base + kHeapReferenceWindowSize;
++  const size_t page = g_heap_reference_page_size;
++  if (length == 0u || !IsAlignedParam(length, page) ||
++      !IsAlignedParam(start, page) || !IsAlignedParam(offset, page)) {
++    errno = EINVAL;
++    return MAP_FAILED;
++  }
++  if (addr != nullptr && (start < g_heap_reference_base + page ||
++                         start >= limit || length > limit - start)) {
++    errno = ENOMEM;
++    return MAP_FAILED;
++  }
++#ifdef MAP_32BIT
++  flags &= ~MAP_32BIT;
++#endif
++  if ((flags & MAP_FIXED) != 0) {
++    // Remap only a subrange already allocated to a MemMap, never a free range.
++    if (addr == nullptr) {
++      errno = EINVAL;
++      return MAP_FAILED;
++    }
++    auto next = g_heap_window_free.lower_bound(start);
++    if ((next != g_heap_window_free.end() && next->first < start + length) ||
++        (next != g_heap_window_free.begin() &&
++         std::prev(next)->first + std::prev(next)->second > start)) {
++      errno = EINVAL;
++      return MAP_FAILED;
++    }
++    return TargetMMap(addr, length, prot, flags, fd, offset);
++  }
++  auto slot = g_heap_window_free.end();
++  if (addr == nullptr) {
++    for (auto it = g_heap_window_free.begin(); it != g_heap_window_free.end(); ++it) {
++      if (it->second >= length) {
++        slot = it;
++        start = it->first;
++        break;
++      }
++    }
++  } else {
++    auto next = g_heap_window_free.upper_bound(start);
++    if (next != g_heap_window_free.begin()) {
++      auto it = std::prev(next);
++      if (start - it->first <= it->second && length <= it->second - (start - it->first)) {
++        slot = it;
++      }
++    }
++  }
++  if (slot == g_heap_window_free.end()) {
++    errno = ENOMEM;
++    return MAP_FAILED;
++  }
++  void* actual = TargetMMap(reinterpret_cast<void*>(start), length, prot,
++                           flags | MAP_FIXED, fd, offset);
++  if (actual == MAP_FAILED) {
++    return MAP_FAILED;
++  }
++  CHECK_EQ(reinterpret_cast<uintptr_t>(actual), start);
++  uintptr_t old_start = slot->first;
++  uintptr_t old_end = old_start + slot->second;
++  g_heap_window_free.erase(slot);
++  if (old_start < start) {
++    g_heap_window_free.emplace(old_start, start - old_start);
++  }
++  if (start + length < old_end) {
++    g_heap_window_free.emplace(start + length, old_end - start - length);
++  }
++  return actual;
++}
++#endif  // ART_HEAP_BASE_RELATIVE
++
++int MemMap::UnmapInternal(void* start, size_t len) {
++#ifdef ART_HEAP_BASE_RELATIVE
++  uintptr_t address = reinterpret_cast<uintptr_t>(start);
++  const uintptr_t base = g_heap_reference_base;
++  if (base != 0u && address >= base && address < base + kHeapReferenceWindowSize) {
++    std::lock_guard<std::mutex> lock(g_heap_window_lock);
++    const size_t page = g_heap_reference_page_size;
++    if (address < base + page || len == 0u || len > base + kHeapReferenceWindowSize - address ||
++        !IsAlignedParam(address, page) || !IsAlignedParam(len, page)) {
++      errno = EINVAL;
++      return -1;
++    }
++    auto next = g_heap_window_free.lower_bound(address);
++    CHECK(next == g_heap_window_free.end() || next->first >= address + len);
++    CHECK(next == g_heap_window_free.begin() ||
++          std::prev(next)->first + std::prev(next)->second <= address);
++    void* actual = TargetMMap(start, len, PROT_NONE,
++                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++    if (actual == MAP_FAILED) {
++      return -1;
++    }
++    CHECK_EQ(actual, start);
++    if (next != g_heap_window_free.end() && next->first == address + len) {
++      len += next->second;
++      next = g_heap_window_free.erase(next);
++    }
++    if (next != g_heap_window_free.begin()) {
++      auto previous = std::prev(next);
++      if (previous->first + previous->second == address) {
++        previous->second += len;
++        return 0;
++      }
++    }
++    g_heap_window_free.emplace(address, len);
++    return 0;
++  }
++#endif
++  return TargetMUnmap(start, len);
++}
++
+ #if USE_ART_LOW_4G_ALLOCATOR
+ // Handling mem_map in 32b address range for 64b architectures that do not support MAP_32BIT.
+ 
+@@ -203,7 +359,7 @@ bool MemMap::CheckMapRequest(uint8_t* expected_ptr, void* actual_ptr, size_t byt
+   }
+ 
+   // We asked for an address but didn't get what we wanted, all paths below here should fail.
+-  int result = TargetMUnmap(actual_ptr, byte_count);
++  int result = UnmapInternal(actual_ptr, byte_count);
+   if (result == -1) {
+     PLOG(WARNING) << StringPrintf("munmap(%p, %zd) failed", actual_ptr, byte_count);
+   }
+@@ -270,7 +426,7 @@ void* MemMap::TryMemMapLow4GB(void* ptr,
+     // Since we didn't use MAP_FIXED the kernel may have mapped it somewhere not in the low
+     // 4GB. If this is the case, unmap and retry.
+     if (reinterpret_cast<uintptr_t>(actual) + page_aligned_byte_count >= 4 * GB) {
+-      TargetMUnmap(actual, page_aligned_byte_count);
++      UnmapInternal(actual, page_aligned_byte_count);
+       actual = MAP_FAILED;
+     }
+   }
+@@ -749,7 +905,7 @@ void MemMap::DoReset() {
+   if (!reuse_) {
+     MEMORY_TOOL_MAKE_UNDEFINED(base_begin_, base_size_);
+     if (!already_unmapped_) {
+-      int result = TargetMUnmap(base_begin_, real_base_size);
++      int result = UnmapInternal(base_begin_, real_base_size);
+       if (result == -1) {
+         PLOG(FATAL) << "munmap failed";
+       }
+@@ -1137,6 +1293,9 @@ void MemMap::Init() {
+   gMaps = new Maps;
+ 
+   TargetMMapInit();
++#ifdef ART_HEAP_BASE_RELATIVE
++  InitHeapReferenceWindow();
++#endif
+ }
+ 
+ bool MemMap::IsInitialized() { return mem_maps_lock_ != nullptr; }
+@@ -1173,7 +1332,7 @@ void MemMap::SetSize(size_t new_size) {
+       reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(BaseBegin()) +
+                               new_base_size),
+       base_size_ - new_base_size);
+-  CHECK_EQ(TargetMUnmap(reinterpret_cast<void*>(
++  CHECK_EQ(UnmapInternal(reinterpret_cast<void*>(
+                         reinterpret_cast<uintptr_t>(BaseBegin()) + new_base_size),
+                         base_size_ - new_base_size), 0)
+                         << new_base_size << " " << base_size_;
+@@ -1280,6 +1439,11 @@ void* MemMap::MapInternal(void* addr,
+                           int fd,
+                           off_t offset,
+                           bool low_4gb) {
++#ifdef ART_HEAP_BASE_RELATIVE
++  if (low_4gb) {
++    return MapHeapReferenceWindow(addr, length, prot, flags, fd, offset);
++  }
++#endif
+ #ifdef __LP64__
+   // When requesting low_4g memory and having an expectation, the requested range should fit into
+   // 4GB.
+@@ -1321,7 +1485,7 @@ void* MemMap::MapInternal(void* addr,
+     if (orig_prot != prot_non_exec) {
+       if (mprotect(actual, length, orig_prot) != 0) {
+         PLOG(ERROR) << "Could not protect to requested prot: " << orig_prot;
+-        TargetMUnmap(actual, length);
++        UnmapInternal(actual, length);
+         errno = ENOMEM;
+         return MAP_FAILED;
+       }
+@@ -1467,7 +1631,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
+   CHECK_LE(base_begin, aligned_base_begin);
+   if (base_begin < aligned_base_begin) {
+     MEMORY_TOOL_MAKE_UNDEFINED(base_begin, aligned_base_begin - base_begin);
+-    CHECK_EQ(TargetMUnmap(base_begin, aligned_base_begin - base_begin), 0)
++    CHECK_EQ(UnmapInternal(base_begin, aligned_base_begin - base_begin), 0)
+         << "base_begin=" << reinterpret_cast<void*>(base_begin)
+         << " aligned_base_begin=" << reinterpret_cast<void*>(aligned_base_begin);
+   }
+@@ -1483,7 +1647,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
+     CHECK_GE(aligned_base_size, alignment);
+     if (aligned_base_end < base_end) {
+       MEMORY_TOOL_MAKE_UNDEFINED(aligned_base_end, base_end - aligned_base_end);
+-      CHECK_EQ(TargetMUnmap(aligned_base_end, base_end - aligned_base_end), 0)
++      CHECK_EQ(UnmapInternal(aligned_base_end, base_end - aligned_base_end), 0)
+           << "base_end=" << reinterpret_cast<void*>(base_end)
+           << " aligned_base_end=" << reinterpret_cast<void*>(aligned_base_end);
+     }
+diff --git a/art/libartbase/base/mem_map.h b/art/libartbase/base/mem_map.h
+index faeaa9802b53a92b12a97ea255f3844658c9ed87..e60f9336216645c3ef3a12027397baac063aba80 100644
+--- a/art/libartbase/base/mem_map.h
++++ b/art/libartbase/base/mem_map.h
+@@ -420,6 +420,15 @@ class MemMap {
+                                              off_t offset)
+       REQUIRES(!MemMap::mem_maps_lock_);
+ 
++  // Low-4GB requests denote reference-addressable storage in the E0 high-heap
++  // configuration. OS wrappers below remain raw mmap/munmap operations.
++  static int UnmapInternal(void* start, size_t len);
++#ifdef ART_HEAP_BASE_RELATIVE
++  static void InitHeapReferenceWindow();
++  static void* MapHeapReferenceWindow(void* addr, size_t length, int prot,
++                                    int flags, int fd, off_t offset);
++#endif
++
+   // Release memory owned by a reservation mapping.
+   void ReleaseReservedMemory(size_t byte_count);
+ 
+diff --git a/art/runtime/class_table-inl.h b/art/runtime/class_table-inl.h
+index 276bbabbefa34b5cd30cc7e8b4ee7d5c3459ab60..8340a519308b041cedfe8a23885a17161b33bfc8 100644
+--- a/art/runtime/class_table-inl.h
++++ b/art/runtime/class_table-inl.h
+@@ -216,12 +216,12 @@ inline void ClassTable::TableSlot::VisitRoot(const Visitor& visitor) const {
+ }
+ 
+ inline ObjPtr<mirror::Class> ClassTable::TableSlot::ExtractPtr(uint32_t data) {
+-  return reinterpret_cast<mirror::Class*>(data & ~kHashMask);
++  return DecodeHeapReference<mirror::Class>(data & ~kHashMask);
+ }
+ 
+ inline uint32_t ClassTable::TableSlot::Encode(ObjPtr<mirror::Class> klass, uint32_t hash_bits) {
+   DCHECK_LE(hash_bits, kHashMask);
+-  return reinterpret_cast<uintptr_t>(klass.Ptr()) | hash_bits;
++  return EncodeHeapReference(klass.Ptr()) | hash_bits;
+ }
+ 
+ inline ClassTable::TableSlot::TableSlot(ObjPtr<mirror::Class> klass, uint32_t descriptor_hash)
+diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+index 0bd1b31b702ea6b629a6d98cc2e5b8fa7b95b429..3aca9e307fb8ef1b785b88af0e68d29189aae7eb 100644
+--- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+@@ -899,8 +899,10 @@ void BuildQuickArgumentVisitor::Visit() {
+ // incoming reference arguments (so they survive GC). We invoke the invocation handler, which is a
+ // field within the proxy object, which will box the primitive arguments and deal with error cases.
+ extern "C" uint64_t artQuickProxyInvokeHandler(
+-    ArtMethod* proxy_method, mirror::Object* receiver, Thread* self, ArtMethod** sp)
++    ArtMethod* proxy_method, uint32_t receiver_reference, Thread* self, ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++  // Quick argument registers contain StackReference bits, including the receiver.
++  mirror::Object* receiver = DecodeHeapReference<mirror::Object>(receiver_reference);
+   DCHECK(proxy_method->IsProxyMethod()) << proxy_method->PrettyMethod();
+   DCHECK(receiver->GetClass()->IsProxyClass()) << proxy_method->PrettyMethod();
+   // Ensure we don't get thread suspension until the object arguments are safely in jobjects.
+diff --git a/art/runtime/gc/heap.cc b/art/runtime/gc/heap.cc
+index addc3c8f0f23266436cbeade106aba4baedea2e1..1bb16d6452ef50e7745ec7a9ad3c9d94209d5cd3 100644
+--- a/art/runtime/gc/heap.cc
++++ b/art/runtime/gc/heap.cc
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include "base/heap_reference.h"
+ #include "heap.h"
+ 
+ #include <sys/types.h>
+@@ -601,9 +602,11 @@ Heap::Heap(size_t initial_size,
+     CHECK(non_moving_space_mem_map.IsValid()) << error_str;
+     DCHECK(!heap_reservation.IsValid());
+     // Try to reserve virtual memory at a lower address if we have a separate non moving space.
+-    request_begin = non_moving_space_mem_map.Begin() == kPreferredAllocSpaceBegin
+-                        ? non_moving_space_mem_map.End()
+-                        : kPreferredAllocSpaceBegin;
++    request_begin = HeapReferenceBase() != 0u
++        ? nullptr
++        : non_moving_space_mem_map.Begin() == kPreferredAllocSpaceBegin
++            ? non_moving_space_mem_map.End()
++            : kPreferredAllocSpaceBegin;
+   }
+   // Attempt to create 2 mem maps at or after the requested begin.
+   if (foreground_collector_type_ != kCollectorTypeCC) {
+@@ -759,9 +762,10 @@ Heap::Heap(size_t initial_size,
+   UNUSED(heap_capacity);
+   // Start at 4 KB, we can be sure there are no spaces mapped this low since the address range is
+   // reserved by the kernel.
+-  static constexpr size_t kMinHeapAddress = 4 * KB;
+-  card_table_.reset(accounting::CardTable::Create(reinterpret_cast<uint8_t*>(kMinHeapAddress),
+-                                                  4 * GB - kMinHeapAddress));
++  const uintptr_t min_heap_address = HeapReferenceBase() + HeapReferencePageSize();
++  card_table_.reset(accounting::CardTable::Create(
++      reinterpret_cast<uint8_t*>(min_heap_address),
++      kHeapReferenceWindowSize - HeapReferencePageSize()));
+   CHECK(card_table_.get() != nullptr) << "Failed to create card table";
+   if (foreground_collector_type_ == kCollectorTypeCC && kUseTableLookupReadBarrier) {
+     rb_table_.reset(new accounting::ReadBarrierTable());
+diff --git a/art/runtime/gc/space/space.cc b/art/runtime/gc/space/space.cc
+index 5fc09b83df526af0cee72ac001a45e6b92a89f7a..95cbd4ae78381d481b64ff0cae173022f49718f9 100644
+--- a/art/runtime/gc/space/space.cc
++++ b/art/runtime/gc/space/space.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "space.h"
+ 
++#include "base/heap_reference.h"
++
+ #include <android-base/logging.h>
+ 
+ #include "base/macros.h"
+@@ -79,11 +81,12 @@ ContinuousMemMapAllocSpace* Space::AsContinuousMemMapAllocSpace() {
+ DiscontinuousSpace::DiscontinuousSpace(const std::string& name,
+                                        GcRetentionPolicy gc_retention_policy) :
+     Space(name, gc_retention_policy) {
+-  // TODO: Fix this if we ever support objects not in the low 32 bit.
+-  const size_t capacity = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+-  live_bitmap_ = accounting::LargeObjectBitmap::Create("large live objects", nullptr, capacity);
++  // Discontinuous allocations still share the single reference-addressable window.
++  uint8_t* begin = reinterpret_cast<uint8_t*>(HeapReferenceBase() + HeapReferencePageSize());
++  const size_t capacity = kHeapReferenceWindowSize - HeapReferencePageSize();
++  live_bitmap_ = accounting::LargeObjectBitmap::Create("large live objects", begin, capacity);
+   CHECK(live_bitmap_.IsValid());
+-  mark_bitmap_ = accounting::LargeObjectBitmap::Create("large marked objects", nullptr, capacity);
++  mark_bitmap_ = accounting::LargeObjectBitmap::Create("large marked objects", begin, capacity);
+   CHECK(mark_bitmap_.IsValid());
+ }
+ 
+diff --git a/art/runtime/handle_scope-inl.h b/art/runtime/handle_scope-inl.h
+index 6d0bb595ed77533bbe227581854faf7bb6194b18..adef511797afd53e13288d93b06bc2b8ceb1b797 100644
+--- a/art/runtime/handle_scope-inl.h
++++ b/art/runtime/handle_scope-inl.h
+@@ -44,7 +44,7 @@ inline FixedSizeHandleScope<kNumReferences>::FixedSizeHandleScope(BaseHandleScop
+   if (kIsDebugBuild) {
+     // Fill storage with "DEAD HAndleSCope", mapping H->"4" and S->"5".
+     for (size_t i = 0; i < kNumReferences; ++i) {
+-      GetReferences()[i].Assign(reinterpret_cast32<mirror::Object*>(0xdead4a5c));
++      GetReferences()[i].Assign(DecodeHeapReference<mirror::Object>(0xdead4a5c));
+     }
+   }
+ }
+diff --git a/art/runtime/hprof/hprof.cc b/art/runtime/hprof/hprof.cc
+index 6bc28b44339c2ea7c93375f07689e207e182e0d8..93c2d046560914dfa4f0a37d85dd6b96ec14d0ff 100644
+--- a/art/runtime/hprof/hprof.cc
++++ b/art/runtime/hprof/hprof.cc
+@@ -210,7 +210,7 @@ class EndianOutput {
+   }
+ 
+   void AddObjectId(const mirror::Object* value) {
+-    AddU4(PointerToLowMemUInt32(value));
++    AddU4(EncodeHeapReference(value));
+   }
+ 
+   void AddStackTraceSerialNumber(HprofStackTraceSerialNumber value) {
+@@ -219,7 +219,7 @@ class EndianOutput {
+ 
+   // The ID for the synthetic object generated to account for class static overhead.
+   void AddClassStaticsId(const mirror::Class* value) {
+-    AddU4(1 | PointerToLowMemUInt32(value));
++    AddU4(1 | EncodeHeapReference(value));
+   }
+ 
+   void AddJniGlobalRefId(jobject value) {
+@@ -630,7 +630,7 @@ class Hprof : public SingleRootVisitor {
+         LookupClassNameId(c);
+       }
+     }
+-    return PointerToLowMemUInt32(c);
++    return EncodeHeapReference(c);
+   }
+ 
+   HprofStackTraceSerialNumber LookupStackTraceSerialNumber(const mirror::Object* obj)
+@@ -1007,7 +1007,7 @@ void Hprof::MarkRootObject(const mirror::Object* obj, jobject jni_obj, HprofHeap
+     case HPROF_ROOT_INTERNED_STRING:
+     case HPROF_ROOT_DEBUGGER:
+     case HPROF_ROOT_VM_INTERNAL: {
+-      uint64_t key = (static_cast<uint64_t>(heap_tag) << 32) | PointerToLowMemUInt32(obj);
++      uint64_t key = (static_cast<uint64_t>(heap_tag) << 32) | EncodeHeapReference(obj);
+       if (simple_roots_.insert(key).second) {
+         __ AddU1(heap_tag);
+         __ AddObjectId(obj);
+diff --git a/art/runtime/interpreter/interpreter.cc b/art/runtime/interpreter/interpreter.cc
+index 81fad99dcea159f29ceccd9bd94f12a0366151aa..802bb75e46e31e33949fd3b02f508541029292ff 100644
+--- a/art/runtime/interpreter/interpreter.cc
++++ b/art/runtime/interpreter/interpreter.cc
+@@ -43,7 +43,7 @@ namespace interpreter {
+ 
+ ALWAYS_INLINE static ObjPtr<mirror::Object> ObjArg(uint32_t arg)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
+-  return reinterpret_cast<mirror::Object*>(arg);
++  return DecodeHeapReference<mirror::Object>(arg);
+ }
+ 
+ static void InterpreterJni(Thread* self,
+diff --git a/art/runtime/interpreter/interpreter_common.cc b/art/runtime/interpreter/interpreter_common.cc
+index 8a2a1c0865a13b02a5dfede801e3805e277ca618..df02ddc022d89585876ff3af8128504421e63ed4 100644
+--- a/art/runtime/interpreter/interpreter_common.cc
++++ b/art/runtime/interpreter/interpreter_common.cc
+@@ -307,10 +307,10 @@ void SetStringInitValueToAllAliases(ShadowFrame* shadow_frame,
+   for (uint32_t i = 0, e = shadow_frame->NumberOfVRegs(); i < e; ++i) {
+     if (shadow_frame->GetVRegReference(i) == existing) {
+       DCHECK_EQ(shadow_frame->GetVRegReference(i),
+-                reinterpret_cast32<mirror::Object*>(shadow_frame->GetVReg(i)));
++                DecodeHeapReference<mirror::Object>(shadow_frame->GetVReg(i)));
+       shadow_frame->SetVRegReference(i, result.GetL());
+       DCHECK_EQ(shadow_frame->GetVRegReference(i),
+-                reinterpret_cast32<mirror::Object*>(shadow_frame->GetVReg(i)));
++                DecodeHeapReference<mirror::Object>(shadow_frame->GetVReg(i)));
+     }
+   }
+ }
+@@ -1160,7 +1160,7 @@ static inline void AssignRegister(ShadowFrame* new_shadow_frame, const ShadowFra
+   // If both register locations contains the same value, the register probably holds a reference.
+   // Note: As an optimization, non-moving collectors leave a stale reference value
+   // in the references array even after the original vreg was overwritten to a non-reference.
+-  if (src_value == reinterpret_cast32<uint32_t>(o.Ptr())) {
++  if (src_value == EncodeHeapReference(o.Ptr())) {
+     new_shadow_frame->SetVRegReference(dest_reg, o);
+   } else {
+     new_shadow_frame->SetVReg(dest_reg, src_value);
+diff --git a/art/runtime/interpreter/interpreter_common.h b/art/runtime/interpreter/interpreter_common.h
+index 30fcd22ff1f989b4e165bdd41d79b52c7c24c643..fbbe65374f158d42dd382387cc960f077ac848c8 100644
+--- a/art/runtime/interpreter/interpreter_common.h
++++ b/art/runtime/interpreter/interpreter_common.h
+@@ -322,7 +322,7 @@ static inline void GetFieldInfo(Thread* self,
+   *is_volatile = (static_cast<int32_t>(tls_value) < 0);
+   *offset = MemberOffset(std::abs(static_cast<int32_t>(tls_value)));
+   if (is_static) {
+-    mirror::Class* temp = reinterpret_cast<mirror::Class*>(tls_value >> 32);
++    mirror::Class* temp = DecodeHeapReference<mirror::Class>(static_cast<uint32_t>(tls_value >> 32));
+     *cls = ReadBarrier::BarrierForRoot(&temp);
+   }
+ }
+diff --git a/art/runtime/interpreter/interpreter_switch_impl-inl.h b/art/runtime/interpreter/interpreter_switch_impl-inl.h
+index 7c950bc6f0b83714638f2be56682dbcca65b0917..e993bfa9cedc4965017e3333034cb50b15664c6d 100644
+--- a/art/runtime/interpreter/interpreter_switch_impl-inl.h
++++ b/art/runtime/interpreter/interpreter_switch_impl-inl.h
+@@ -498,7 +498,7 @@ class InstructionHandler {
+       if (lhs_ref != nullptr && lhs_ref->IsValueObject()) {
+         // `rhs` must be a reference. No need to retrieve `GetVRegReference(B)`.
+         ObjPtr<mirror::Object> rhs_ref(
+-            reinterpret_cast32<mirror::Object*>(static_cast<uint32_t>(rhs)));
++            DecodeHeapReference<mirror::Object>(static_cast<uint32_t>(rhs)));
+         result = rhs_ref != nullptr &&
+             lhs_ref->GetClass() == rhs_ref->GetClass() &&
+             art::mirror::Object::CompareStatewise(lhs_ref, rhs_ref);
+diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
+index 1aa68c2d11ca7ad5ad1e6b0f6ecb1f742bfba84d..378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989 100644
+--- a/art/runtime/interpreter/mterp/nterp.cc
++++ b/art/runtime/interpreter/mterp/nterp.cc
+@@ -412,7 +412,7 @@ static ArtMethod* FindMethodFast(ArtMethod* caller,
+   if (registers != nullptr && type != kStatic) {
+     uint16_t this_reg =
+         (opcode >= Instruction::INVOKE_VIRTUAL_RANGE) ? inst->VRegC_3rc() : inst->VRegC_35c();
+-    mirror::Object* obj = reinterpret_cast32<mirror::Object*>(registers[this_reg]);
++    mirror::Object* obj = DecodeHeapReference<mirror::Object>(registers[this_reg]);
+     if (obj != nullptr) {
+       mirror::Class* obj_cls = obj->GetClass();
+       if (obj_cls->GetDexTypeIndex() == method_id.class_idx_ &&
+@@ -581,7 +581,7 @@ static std::pair<ObjPtr<mirror::Class>, ArtField*> FindFieldFast(ArtMethod* call
+   }
+ 
+   if (!kStatic) {
+-    mirror::Object* obj = reinterpret_cast32<mirror::Object*>(registers[inst->VRegB_22c()]);
++    mirror::Object* obj = DecodeHeapReference<mirror::Object>(registers[inst->VRegB_22c()]);
+     if (obj != nullptr) {
+       mirror::Class* obj_cls = obj->GetClass();
+       if (obj_cls->GetDexTypeIndex() == field_id.class_idx_ &&
+@@ -620,7 +620,7 @@ static uint64_t EncodeField(ObjPtr<mirror::Class> cls,
+                             bool is_volatile = false)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
+   uint32_t offset = resolved_field->GetOffset().Uint32Value();
+-  return (static_cast<uint64_t>(reinterpret_cast32<uint32_t>(cls.Ptr())) << 32) |
++  return (static_cast<uint64_t>(EncodeHeapReference(cls.Ptr())) << 32) |
+       (is_volatile ? -offset : offset);
+ }
+ 
+diff --git a/art/runtime/interpreter/unstarted_runtime.cc b/art/runtime/interpreter/unstarted_runtime.cc
+index 5668c4bb0f49a524528e224fcd5bc5c9907baf16..27315fbea03dac69f29a4b3bbb458b9f349e5cb7 100644
+--- a/art/runtime/interpreter/unstarted_runtime.cc
++++ b/art/runtime/interpreter/unstarted_runtime.cc
+@@ -654,7 +654,7 @@ static void GetResourceAsStream(Thread* self,
+   }
+ 
+   uint32_t args[1];
+-  args[0] = reinterpret_cast32<uint32_t>(h_array.Get());
++  args[0] = EncodeHeapReference(h_array.Get());
+   EnterInterpreterFromInvoke(self, constructor, h_obj.Get(), args, nullptr);
+ 
+   if (self->IsExceptionPending()) {
+@@ -1954,7 +1954,7 @@ void UnstartedRuntime::UnstartedJNIVMRuntimeNewUnpaddedArray(
+     JValue* result) {
+   int32_t length = args[1];
+   DCHECK_GE(length, 0);
+-  ObjPtr<mirror::Object> element_class = reinterpret_cast32<mirror::Object*>(args[0])->AsClass();
++  ObjPtr<mirror::Object> element_class = DecodeHeapReference<mirror::Object>(args[0])->AsClass();
+   if (element_class == nullptr) {
+     AbortTransactionOrFail(self, "VMRuntime.newUnpaddedArray with null element_class.");
+     return;
+@@ -2066,7 +2066,7 @@ void UnstartedRuntime::UnstartedJNIStringCompareTo(Thread* self,
+                                                    mirror::Object* receiver,
+                                                    uint32_t* args,
+                                                    JValue* result) {
+-  ObjPtr<mirror::Object> rhs = reinterpret_cast32<mirror::Object*>(args[0]);
++  ObjPtr<mirror::Object> rhs = DecodeHeapReference<mirror::Object>(args[0]);
+   if (rhs == nullptr) {
+     AbortTransactionOrFail(self, "String.compareTo with null object.");
+     return;
+@@ -2083,7 +2083,7 @@ void UnstartedRuntime::UnstartedJNIStringFillBytesLatin1(Thread* self,
+   Handle<mirror::String> h_receiver(hs.NewHandle(
+       reinterpret_cast<mirror::String*>(receiver)->AsString()));
+   Handle<mirror::ByteArray> h_buffer(hs.NewHandle(
+-      reinterpret_cast<mirror::ByteArray*>(args[0])->AsByteArray()));
++      DecodeHeapReference<mirror::ByteArray>(args[0])->AsByteArray()));
+   int32_t index = static_cast<int32_t>(args[1]);
+   h_receiver->FillBytesLatin1(h_buffer, index);
+ }
+@@ -2097,7 +2097,7 @@ void UnstartedRuntime::UnstartedJNIStringFillBytesUTF16(Thread* self,
+   Handle<mirror::String> h_receiver(hs.NewHandle(
+       reinterpret_cast<mirror::String*>(receiver)->AsString()));
+   Handle<mirror::ByteArray> h_buffer(hs.NewHandle(
+-      reinterpret_cast<mirror::ByteArray*>(args[0])->AsByteArray()));
++      DecodeHeapReference<mirror::ByteArray>(args[0])->AsByteArray()));
+   int32_t index = static_cast<int32_t>(args[1]);
+   h_receiver->FillBytesUTF16(h_buffer, index);
+ }
+@@ -2116,8 +2116,8 @@ void UnstartedRuntime::UnstartedJNIArrayCreateMultiArray(Thread* self,
+                                                          uint32_t* args,
+                                                          JValue* result) {
+   StackHandleScope<2> hs(self);
+-  auto h_class(hs.NewHandle(reinterpret_cast<mirror::Class*>(args[0])->AsClass()));
+-  auto h_dimensions(hs.NewHandle(reinterpret_cast<mirror::IntArray*>(args[1])->AsIntArray()));
++  auto h_class(hs.NewHandle(DecodeHeapReference<mirror::Class>(args[0])->AsClass()));
++  auto h_dimensions(hs.NewHandle(DecodeHeapReference<mirror::IntArray>(args[1])->AsIntArray()));
+   result->SetL(mirror::Array::CreateMultiArray(self, h_class, h_dimensions));
+ }
+ 
+@@ -2131,7 +2131,7 @@ void UnstartedRuntime::UnstartedJNIArrayCreateObjectArray(Thread* self,
+     ThrowNegativeArraySizeException(length);
+     return;
+   }
+-  ObjPtr<mirror::Class> element_class = reinterpret_cast<mirror::Class*>(args[0])->AsClass();
++  ObjPtr<mirror::Class> element_class = DecodeHeapReference<mirror::Class>(args[0])->AsClass();
+   Runtime* runtime = Runtime::Current();
+   ClassLinker* class_linker = runtime->GetClassLinker();
+   ObjPtr<mirror::Class> array_class = class_linker->FindArrayClass(self, element_class);
+@@ -2222,7 +2222,7 @@ void UnstartedRuntime::UnstartedJNIJdkUnsafeCompareAndSetInt(
+     [[maybe_unused]] mirror::Object* receiver,
+     uint32_t* args,
+     JValue* result) {
+-  ObjPtr<mirror::Object> obj = reinterpret_cast32<mirror::Object*>(args[0]);
++  ObjPtr<mirror::Object> obj = DecodeHeapReference<mirror::Object>(args[0]);
+   if (obj == nullptr) {
+     AbortTransactionOrFail(self, "Cannot access null object, retry at runtime.");
+     return;
+@@ -2258,7 +2258,7 @@ void UnstartedRuntime::UnstartedJNIJdkUnsafeGetIntVolatile(
+     [[maybe_unused]] mirror::Object* receiver,
+     uint32_t* args,
+     JValue* result) {
+-  ObjPtr<mirror::Object> obj = reinterpret_cast32<mirror::Object*>(args[0]);
++  ObjPtr<mirror::Object> obj = DecodeHeapReference<mirror::Object>(args[0]);
+   if (obj == nullptr) {
+     AbortTransactionOrFail(self, "Unsafe.getIntVolatile with null object.");
+     return;
+@@ -2273,13 +2273,13 @@ void UnstartedRuntime::UnstartedJNIJdkUnsafePutReference(Thread* self,
+                                                          [[maybe_unused]] mirror::Object* receiver,
+                                                          uint32_t* args,
+                                                          [[maybe_unused]] JValue* result) {
+-  ObjPtr<mirror::Object> obj = reinterpret_cast32<mirror::Object*>(args[0]);
++  ObjPtr<mirror::Object> obj = DecodeHeapReference<mirror::Object>(args[0]);
+   if (obj == nullptr) {
+     AbortTransactionOrFail(self, "Unsafe.putObject with null object.");
+     return;
+   }
+   jlong offset = (static_cast<uint64_t>(args[2]) << 32) | args[1];
+-  ObjPtr<mirror::Object> new_value = reinterpret_cast32<mirror::Object*>(args[3]);
++  ObjPtr<mirror::Object> new_value = DecodeHeapReference<mirror::Object>(args[3]);
+   Runtime* runtime = Runtime::Current();
+   if (runtime->IsActiveTransaction()) {
+     if (runtime->GetClassLinker()->TransactionWriteConstraint(self, obj) ||
+@@ -2307,7 +2307,7 @@ void UnstartedRuntime::UnstartedJNIJdkUnsafeGetArrayBaseOffsetForComponentType(
+     [[maybe_unused]] mirror::Object* receiver,
+     uint32_t* args,
+     JValue* result) {
+-  ObjPtr<mirror::Object> component = reinterpret_cast32<mirror::Object*>(args[0]);
++  ObjPtr<mirror::Object> component = DecodeHeapReference<mirror::Object>(args[0]);
+   if (component == nullptr) {
+     AbortTransactionOrFail(self, "Unsafe.getArrayBaseOffsetForComponentType with null component.");
+     return;
+@@ -2322,7 +2322,7 @@ void UnstartedRuntime::UnstartedJNIJdkUnsafeGetArrayIndexScaleForComponentType(
+     [[maybe_unused]] mirror::Object* receiver,
+     uint32_t* args,
+     JValue* result) {
+-  ObjPtr<mirror::Object> component = reinterpret_cast32<mirror::Object*>(args[0]);
++  ObjPtr<mirror::Object> component = DecodeHeapReference<mirror::Object>(args[0]);
+   if (component == nullptr) {
+     AbortTransactionOrFail(self, "Unsafe.getArrayIndexScaleForComponentType with null component.");
+     return;
+diff --git a/art/runtime/jni/local_reference_table.cc b/art/runtime/jni/local_reference_table.cc
+index 670db19a2259ab463b4ba3f62abe562b0826da5a..363b3577a983cc2f31807ef71663b43d511875ac 100644
+--- a/art/runtime/jni/local_reference_table.cc
++++ b/art/runtime/jni/local_reference_table.cc
+@@ -509,7 +509,7 @@ bool LocalReferenceTable::Remove(IndirectRef iref) {
+   if (is_top_entry) {
+     // Top-most entry. Scan up and consume holes created with the current CheckJNI setting.
+     constexpr uint32_t kDeadLocalValue = 0xdead10c0;
+-    entry->SetReference(reinterpret_cast32<mirror::Object*>(kDeadLocalValue));
++    entry->SetReference(DecodeHeapReference<mirror::Object>(kDeadLocalValue));
+ 
+     // TODO: Maybe we should not prune free entries from the top of the segment
+     // because it has quadratic worst-case complexity. We could still prune while
+@@ -554,7 +554,7 @@ bool LocalReferenceTable::Remove(IndirectRef iref) {
+         DCHECK_NE(free_index, kFreeListEnd);
+         LrtEntry* pruned_entry = GetEntry(free_index);
+         free_index = pruned_entry->GetNextFree();
+-        pruned_entry->SetReference(reinterpret_cast32<mirror::Object*>(kDeadLocalValue));
++        pruned_entry->SetReference(DecodeHeapReference<mirror::Object>(kDeadLocalValue));
+         --remaining;
+       }
+       free_entries_list_ = FirstFreeField::Update(free_index, free_entries_list_);
+@@ -570,7 +570,7 @@ bool LocalReferenceTable::Remove(IndirectRef iref) {
+         }
+         LrtEntry* pruned_entry = GetEntry(free_entry->GetNextFree());
+         free_entry->SetNextFree(pruned_entry->GetNextFree());
+-        pruned_entry->SetReference(reinterpret_cast32<mirror::Object*>(kDeadLocalValue));
++        pruned_entry->SetReference(DecodeHeapReference<mirror::Object>(kDeadLocalValue));
+         --remaining;
+       }
+       DCHECK(free_index == kFreeListEnd || free_index < prune_start)
+diff --git a/art/runtime/lock_word-inl.h b/art/runtime/lock_word-inl.h
+index 4108b1a6e8672d9f3f8ee7461e01b52d8251fa25..8da4e4afb9c5ae0ec072946c59d9d30b6ed55a6b 100644
+--- a/art/runtime/lock_word-inl.h
++++ b/art/runtime/lock_word-inl.h
+@@ -43,7 +43,8 @@ inline Monitor* LockWord::FatLockMonitor() const {
+ 
+ inline size_t LockWord::ForwardingAddress() const {
+   DCHECK_EQ(GetState(), kForwardingAddress);
+-  return value_ << kForwardingAddressShift;
++  return reinterpret_cast<size_t>(DecodeHeapReference<void>(
++      static_cast<uint32_t>(value_ << kForwardingAddressShift)));
+ }
+ 
+ inline LockWord::LockWord() : value_(0) {
+diff --git a/art/runtime/lock_word.h b/art/runtime/lock_word.h
+index 8289be14bfe3ee5ce6d7b1ae1834590de1cc17eb..351b183cb7ddcc096089bb130479bd375df30736 100644
+--- a/art/runtime/lock_word.h
++++ b/art/runtime/lock_word.h
+@@ -17,6 +17,7 @@
+ #ifndef ART_RUNTIME_LOCK_WORD_H_
+ #define ART_RUNTIME_LOCK_WORD_H_
+ 
++#include "base/heap_reference.h"
+ #include <cstdint>
+ #include <iosfwd>
+ 
+@@ -151,7 +152,8 @@ class LockWord {
+ 
+   static LockWord FromForwardingAddress(size_t target) {
+     DCHECK_ALIGNED(target, (1 << kStateSize));
+-    return LockWord((target >> kForwardingAddressShift) | kStateForwardingAddressShifted);
++    uint32_t reference = EncodeHeapReference(reinterpret_cast<const void*>(target));
++    return LockWord((reference >> kForwardingAddressShift) | kStateForwardingAddressShifted);
+   }
+ 
+   static LockWord FromHashCode(uint32_t hash_code, uint32_t gc_state) {
+diff --git a/art/runtime/method_handles.cc b/art/runtime/method_handles.cc
+index de6459d005e4a833aabe9a5eaaaadbc5bf125c76..2ac2e19b6340b719d6338da1c77e310f57d46a35 100644
+--- a/art/runtime/method_handles.cc
++++ b/art/runtime/method_handles.cc
+@@ -339,7 +339,7 @@ inline void CopyArgumentsFromCallerFrame(const ShadowFrame& caller_frame,
+     // If both register locations contains the same value, the register probably holds a reference.
+     // Note: As an optimization, non-moving collectors leave a stale reference value
+     // in the references array even after the original vreg was overwritten to a non-reference.
+-    if (src_value == reinterpret_cast<uintptr_t>(o.Ptr())) {
++    if (src_value == EncodeHeapReference(o.Ptr())) {
+       callee_frame->SetVRegReference(dst_reg, o);
+     } else {
+       callee_frame->SetVReg(dst_reg, src_value);
+diff --git a/art/runtime/mirror/class-inl.h b/art/runtime/mirror/class-inl.h
+index 4938d25ce9d0e6a5cb4734b4ec647aa533a58458..3835b58fa83e9e410d76a0b9425b2088edd0deaf 100644
+--- a/art/runtime/mirror/class-inl.h
++++ b/art/runtime/mirror/class-inl.h
+@@ -141,7 +141,7 @@ inline ArraySlice<ArtMethod> Class::GetCopiedMethodsSliceUnchecked(PointerSize p
+ 
+ inline LengthPrefixedArray<ArtMethod>* Class::GetMethodsPtr() {
+   uint32_t methods = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, methods_)));
+-  return reinterpret_cast<LengthPrefixedArray<ArtMethod>*>(methods);
++  return DecodeHeapReference<LengthPrefixedArray<ArtMethod>>(methods);
+ }
+ 
+ template<VerifyObjectFlags kVerifyFlags>
+@@ -196,7 +196,7 @@ inline void Class::SetMethodsPtrUnchecked(LengthPrefixedArray<ArtMethod>* new_me
+                                           [[maybe_unused]] uint32_t num_virtual) {
+   DCHECK_LE(num_direct + num_virtual, (new_methods == nullptr) ? 0 : new_methods->size());
+   SetField32<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, methods_),
+-                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(new_methods)));
++                           EncodeHeapReference(new_methods));
+ }
+ 
+ template<VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
+@@ -574,7 +574,7 @@ inline void Class::SetIfTable(ObjPtr<IfTable> new_iftable) {
+ inline LengthPrefixedArray<ArtField>* Class::GetFieldsPtr() {
+   DCHECK(IsLoaded() || IsErroneous()) << GetStatus();
+   uint32_t fields = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
+-  return reinterpret_cast<LengthPrefixedArray<ArtField>*>(fields);
++  return DecodeHeapReference<LengthPrefixedArray<ArtField>>(fields);
+ }
+ 
+ template<VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
+@@ -616,12 +616,12 @@ inline void Class::SetFieldsPtr(LengthPrefixedArray<ArtField>* new_fields) {
+ 
+ inline void Class::SetFieldsPtrUnchecked(LengthPrefixedArray<ArtField>* new_fields) {
+   SetField32<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, fields_),
+-                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(new_fields)));
++                           EncodeHeapReference(new_fields));
+ }
+ 
+ inline LengthPrefixedArray<ArtField>* Class::GetFieldsPtrUnchecked() {
+   uint32_t fields = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
+-  return reinterpret_cast<LengthPrefixedArray<ArtField>*>(fields);
++  return DecodeHeapReference<LengthPrefixedArray<ArtField>>(fields);
+ }
+ 
+ inline ArtField* Class::GetField(uint32_t i) {
+diff --git a/art/runtime/mirror/object_reference.h b/art/runtime/mirror/object_reference.h
+index db8901c37f243bd05f49c81d6b17a0a5cb3e63d1..4af62f1f9e330fa309bebda6912850ff0ac31846 100644
+--- a/art/runtime/mirror/object_reference.h
++++ b/art/runtime/mirror/object_reference.h
+@@ -17,6 +17,7 @@
+ #ifndef ART_RUNTIME_MIRROR_OBJECT_REFERENCE_H_
+ #define ART_RUNTIME_MIRROR_OBJECT_REFERENCE_H_
+ 
++#include "base/heap_reference.h"
+ #include <array>
+ #include <string_view>
+ 
+@@ -102,14 +103,14 @@ class PtrCompression {
+  public:
+   // Compress reference to its bit representation.
+   static uint32_t Compress(MirrorType* mirror_ptr) {
+-    uint32_t as_bits = reinterpret_cast32<uint32_t>(mirror_ptr);
++    uint32_t as_bits = EncodeHeapReference(mirror_ptr);
+     return kPoisonReferences ? -as_bits : as_bits;
+   }
+ 
+   // Uncompress an encoded reference from its bit representation.
+   static MirrorType* Decompress(uint32_t ref) {
+     uint32_t as_bits = kPoisonReferences ? -ref : ref;
+-    return reinterpret_cast32<MirrorType*>(as_bits);
++    return DecodeHeapReference<MirrorType>(as_bits);
+   }
+ 
+   // Convert an ObjPtr to a compressed reference.
+diff --git a/art/runtime/monitor.cc b/art/runtime/monitor.cc
+index bc7108732be25a864ae8f783176fbacc4b1c72cb..5c68d7fe66a4c6f0d3c7e26a52abbeb09da560b7 100644
+--- a/art/runtime/monitor.cc
++++ b/art/runtime/monitor.cc
+@@ -1726,7 +1726,7 @@ void Monitor::VisitLocks(StackVisitor* stack_visitor,
+       // not be optimized out.
+       success = stack_visitor->GetVReg(m, dex_reg, kReferenceVReg, &value);
+       if (success) {
+-        mirror::Object* mp = reinterpret_cast<mirror::Object*>(value);
++        mirror::Object* mp = DecodeHeapReference<mirror::Object>(value);
+         // TODO(b/299577730) Remove the extra checks here once the underlying bug is fixed.
+         const gc::Verification* v = Runtime::Current()->GetHeap()->GetVerification();
+         if (v->IsValidObject(mp)) {
+diff --git a/art/runtime/native/java_lang_Class.cc b/art/runtime/native/java_lang_Class.cc
+index edc119f59e3f25165df939bd902bee61c17c9f2a..7836bc1fb04396664b4df3ef821153c8de7f0d57 100644
+--- a/art/runtime/native/java_lang_Class.cc
++++ b/art/runtime/native/java_lang_Class.cc
+@@ -979,7 +979,7 @@ static jobject Class_newInstance(JNIEnv* env, jobject javaThis) {
+   }
+   // Invoke the constructor.
+   JValue result;
+-  uint32_t args[1] = { static_cast<uint32_t>(reinterpret_cast<uintptr_t>(receiver.Get())) };
++  uint32_t args[1] = { EncodeHeapReference(receiver.Get()) };
+   constructor->Invoke(soa.Self(), args, sizeof(args), &result, "V");
+   if (UNLIKELY(soa.Self()->IsExceptionPending())) {
+     return nullptr;
+diff --git a/art/runtime/oat/string_builder_append.cc b/art/runtime/oat/string_builder_append.cc
+index 7f3413b641aa27b3044344adf7ddd8ec3f9f5f99..4f5a470ab492e52649f2686a5287c1f4677ebed8 100644
+--- a/art/runtime/oat/string_builder_append.cc
++++ b/art/runtime/oat/string_builder_append.cc
+@@ -315,7 +315,7 @@ inline int32_t StringBuilderAppend::Builder::CalculateLengthWithFlag() {
+     DCHECK_LE(f & kArgMask, static_cast<uint32_t>(Argument::kLast));
+     switch (static_cast<Argument>(f & kArgMask)) {
+       case Argument::kString: {
+-        ObjPtr<mirror::String> str(reinterpret_cast32<mirror::String*>(*current_arg));
++        ObjPtr<mirror::String> str(DecodeHeapReference<mirror::String>(*current_arg));
+         if (str != nullptr) {
+           length += str->GetLength();
+           compressible = compressible && str->IsCompressed();
+@@ -398,7 +398,7 @@ inline void StringBuilderAppend::Builder::StoreData(ObjPtr<mirror::String> new_s
+     DCHECK_LE(f & kArgMask, static_cast<uint32_t>(Argument::kLast));
+     switch (static_cast<Argument>(f & kArgMask)) {
+       case Argument::kString: {
+-        ObjPtr<mirror::String> str(reinterpret_cast32<mirror::String*>(*current_arg));
++        ObjPtr<mirror::String> str(DecodeHeapReference<mirror::String>(*current_arg));
+         if (str != nullptr) {
+           data = AppendString(new_string, data, str);
+         } else {
+diff --git a/art/runtime/obj_ptr-inl.h b/art/runtime/obj_ptr-inl.h
+index 039c32baa2a9d5d79250192860cf07182bf67618..718ff8d4aafeacece9e67506ac453f58bb80962a 100644
+--- a/art/runtime/obj_ptr-inl.h
++++ b/art/runtime/obj_ptr-inl.h
+@@ -55,8 +55,7 @@ inline uintptr_t ObjPtr<MirrorType>::Encode(MirrorType* ptr) {
+   uintptr_t ref = reinterpret_cast<uintptr_t>(ptr);
+   DCHECK_ALIGNED(ref, kObjectAlignment);
+   if (kObjPtrPoisoning && ref != 0) {
+-    DCHECK_LE(ref, 0xFFFFFFFFU);
+-    ref >>= kObjectAlignmentShift;
++    ref = EncodeHeapReference(ptr) >> kObjectAlignmentShift;
+     // Put cookie in high bits.
+     ref |= GetCurrentTrimedCookie() << kCookieShift;
+   }
+diff --git a/art/runtime/obj_ptr.h b/art/runtime/obj_ptr.h
+index 9c756a12d97b1a66681c634f0a2d2f922c40522a..cb729397f9ecde96d9d3ff1e71528fbb0259c98b 100644
+--- a/art/runtime/obj_ptr.h
++++ b/art/runtime/obj_ptr.h
+@@ -17,6 +17,7 @@
+ #ifndef ART_RUNTIME_OBJ_PTR_H_
+ #define ART_RUNTIME_OBJ_PTR_H_
+ 
++#include "base/heap_reference.h"
+ #include <iosfwd>
+ #include <type_traits>
+ 
+@@ -91,8 +92,8 @@ class ObjPtr {
+   // Ptr unchecked does not check that object pointer is valid. Do not use if you can avoid it.
+   OBJPTR_INLINE MirrorType* PtrUnchecked() const {
+     if (kObjPtrPoisoning) {
+-      return reinterpret_cast<MirrorType*>(
+-          static_cast<uintptr_t>(static_cast<uint32_t>(reference_ << kObjectAlignmentShift)));
++      return DecodeHeapReference<MirrorType>(
++          static_cast<uint32_t>(reference_ << kObjectAlignmentShift));
+     } else {
+       return reinterpret_cast<MirrorType*>(reference_);
+     }
+diff --git a/art/runtime/quick_exception_handler.cc b/art/runtime/quick_exception_handler.cc
+index df07b128121ffafde05d23b87355715ba5178075..4a3bb328e320babaf92d513c9a67b9542de6357f 100644
+--- a/art/runtime/quick_exception_handler.cc
++++ b/art/runtime/quick_exception_handler.cc
+@@ -679,7 +679,7 @@ class DeoptimizeStackVisitor final : public StackVisitor {
+         }
+       }
+       if (is_reference) {
+-        new_frame->SetVRegReference(vreg, reinterpret_cast<mirror::Object*>(value));
++        new_frame->SetVRegReference(vreg, DecodeHeapReference<mirror::Object>(value));
+       } else {
+         new_frame->SetVReg(vreg, value);
+       }
+diff --git a/art/runtime/runtime.cc b/art/runtime/runtime.cc
+index 0a422f1bdf96c6822a780acccad73f071f425dfe..41dca279884a8d63cef07508e75ce35841626eb3 100644
+--- a/art/runtime/runtime.cc
++++ b/art/runtime/runtime.cc
+@@ -1683,7 +1683,7 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+                                                  reinterpret_cast<uint8_t*>(sentinel_addr),
+                                                  gPageSize,
+                                                  PROT_NONE,
+-                                                 /*low_4gb=*/ true,
++                                                 /*low_4gb=*/ HeapReferenceBase() == 0u,
+                                                  /*reuse=*/ false,
+                                                  /*reservation=*/ nullptr,
+                                                  /*error_msg=*/ nullptr);
+diff --git a/art/runtime/stack.cc b/art/runtime/stack.cc
+index 2ff3d7ffe939032952a33edfcd4ec292e500ed04..db462f58a56e185ec442889c50db5fba5cf6f03b 100644
+--- a/art/runtime/stack.cc
++++ b/art/runtime/stack.cc
+@@ -213,7 +213,7 @@ ObjPtr<mirror::Object> StackVisitor::GetThisObject() const {
+       if (!GetVReg(m, reg, kReferenceVReg, &value)) {
+         return nullptr;
+       }
+-      return reinterpret_cast<mirror::Object*>(value);
++      return DecodeHeapReference<mirror::Object>(value);
+     }
+   }
+ }
+@@ -234,8 +234,7 @@ bool StackVisitor::GetVRegFromDebuggerShadowFrame(uint16_t vreg,
+     if (updated_vreg_flags[vreg]) {
+       // Value is set by the debugger.
+       if (kind == kReferenceVReg) {
+-        *val = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+-            shadow_frame->GetVRegReference(vreg)));
++        *val = EncodeHeapReference(shadow_frame->GetVRegReference(vreg));
+       } else {
+         *val = shadow_frame->GetVReg(vreg);
+       }
+@@ -281,17 +280,14 @@ bool StackVisitor::GetVReg(ArtMethod* m,
+     }
+     if (kind == kReferenceVReg) {
+       // Perform a read barrier in case we are in a different thread and GC is ongoing.
+-      mirror::Object* out = reinterpret_cast<mirror::Object*>(static_cast<uintptr_t>(*val));
+-      uintptr_t ptr_out = reinterpret_cast<uintptr_t>(GcRoot<mirror::Object>(out).Read());
+-      DCHECK_LT(ptr_out, std::numeric_limits<uint32_t>::max());
+-      *val = static_cast<uint32_t>(ptr_out);
++      mirror::Object* out = DecodeHeapReference<mirror::Object>(*val);
++      *val = EncodeHeapReference(GcRoot<mirror::Object>(out).Read());
+     }
+     return result;
+   } else {
+     DCHECK(cur_shadow_frame_ != nullptr);
+     if (kind == kReferenceVReg) {
+-      *val = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+-          cur_shadow_frame_->GetVRegReference(vreg)));
++      *val = EncodeHeapReference(cur_shadow_frame_->GetVRegReference(vreg));
+     } else {
+       *val = cur_shadow_frame_->GetVReg(vreg);
+     }

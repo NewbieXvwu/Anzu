@@ -1,0 +1,1349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: anzu <anzu@localhost>
+Subject: [PATCH] art, libcore: build and run on Darwin arm64
+
+Teach ART, libcore's natives and the support libraries Darwin's
+interfaces: Mach thread CPU time and identifiers, sysctl CPU features,
+futexes emulated with pthread waiters, SIGIO in place of real-time
+signals, backtrace() for native stack dumps, Apple's arm64 native call
+frame, and libkern byte order. JIT, nterp and zygote image remapping are
+disabled; the switch interpreter runs everything. Linux-only libcore
+calls throw UnsupportedOperationException.
+
+Ported to Android 17 from art-darwin's platform patch
+(https://github.com/tiann/art-darwin, Apache-2.0). Android 17 changes
+handled: libunwindstack in place of libbacktrace for stack dumps,
+OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
+---
+ art/libartbase/base/endian_utils.h            |  10 ++
+ art/libartbase/base/time_utils.cc             |  14 +-
+ art/libnativeloader/native_loader.cpp         |   7 +
+ .../profile/profile_compilation_info.cc       |   4 +-
+ art/runtime/arch/arm64/context_arm64.cc       |   4 +-
+ art/runtime/arch/arm64/context_arm64.h        |   3 +-
+ .../arm64/instruction_set_features_arm64.cc   |  19 +-
+ art/runtime/base/mutex-inl.h                  |   8 +-
+ art/runtime/base/mutex.h                      |   2 +-
+ .../quick/quick_alloc_entrypoints.cc          |   4 +-
+ .../quick/quick_trampoline_entrypoints.cc     |  26 +++
+ art/runtime/interpreter/mterp/nterp.cc        |  11 ++
+ art/runtime/jit/jit.cc                        |  13 ++
+ art/runtime/native_stack_dump.cc              |  44 +++--
+ art/runtime/nterp_helpers.cc                  |   5 +
+ art/runtime/signal_set.h                      |   2 +-
+ art/runtime/thread.cc                         |  25 ++-
+ art/runtime/thread_list.cc                    |   4 +-
+ art/sigchainlib/sigchain.cc                   |  12 +-
+ .../main/native/AsynchronousCloseMonitor.cpp  |   5 +-
+ libcore/luni/src/main/native/Portability.h    |   2 +
+ .../android_system_OsConstantsHolder.cpp      |  11 ++
+ .../luni/src/main/native/libcore_io_Linux.cpp | 166 +++++++++++++++++-
+ .../src/main/native/FileDescriptor_md.c       |   8 +
+ .../ojluni/src/main/native/UNIXProcess_md.c   |  29 ++-
+ .../ojluni/src/main/native/linux_close.cpp    |   5 +-
+ system/core/libutils/include/utils/RWLock.h   |   2 +-
+ system/libbase/cmsg.cpp                       |   2 +
+ 28 files changed, 402 insertions(+), 45 deletions(-)
+
+diff --git a/art/libartbase/base/endian_utils.h b/art/libartbase/base/endian_utils.h
+index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123be557f13 100644
+--- a/art/libartbase/base/endian_utils.h
++++ b/art/libartbase/base/endian_utils.h
+@@ -18,7 +18,17 @@
+ #define ART_LIBARTBASE_BASE_ENDIAN_UTILS_H_
+ 
+ #include <stdint.h>
++#include <string.h>
++#if defined(__APPLE__)
++#include <libkern/OSByteOrder.h>
++#ifndef htobe16
++#define htobe16(x) OSSwapHostToBigInt16(x)
++#define htobe32(x) OSSwapHostToBigInt32(x)
++#define htobe64(x) OSSwapHostToBigInt64(x)
++#endif
++#else
+ #include <endian.h>
++#endif
+ #include <vector>
+ 
+ namespace art {
+diff --git a/art/libartbase/base/time_utils.cc b/art/libartbase/base/time_utils.cc
+index 4e420afcd2e7e2ac987bbe0be5b264a38e1e7d3d..5639533d798873f919ce562994f46ec582990147 100644
+--- a/art/libartbase/base/time_utils.cc
++++ b/art/libartbase/base/time_utils.cc
+@@ -153,7 +153,7 @@ std::string GetIsoDate() {
+ }
+ 
+ uint64_t MilliTime() {
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+   timespec now;
+   clock_gettime(CLOCK_MONOTONIC, &now);
+   return static_cast<uint64_t>(now.tv_sec) * UINT64_C(1000) + now.tv_nsec / UINT64_C(1000000);
+@@ -165,7 +165,7 @@ uint64_t MilliTime() {
+ }
+ 
+ uint64_t MicroTime() {
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+   timespec now;
+   clock_gettime(CLOCK_MONOTONIC, &now);
+   return static_cast<uint64_t>(now.tv_sec) * UINT64_C(1000000) + now.tv_nsec / UINT64_C(1000);
+@@ -177,7 +177,7 @@ uint64_t MicroTime() {
+ }
+ 
+ uint64_t NanoTime() {
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+   timespec now;
+   clock_gettime(CLOCK_MONOTONIC, &now);
+   return static_cast<uint64_t>(now.tv_sec) * UINT64_C(1000000000) + now.tv_nsec;
+@@ -189,7 +189,7 @@ uint64_t NanoTime() {
+ }
+ 
+ uint64_t ThreadCpuNanoTime() {
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+   timespec now;
+   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) {
+     // TODO(415170313): For now just log an error. Once we have verified that
+@@ -204,7 +204,7 @@ uint64_t ThreadCpuNanoTime() {
+ }
+ 
+ uint64_t ProcessCpuNanoTime() {
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+   timespec now;
+   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
+   return static_cast<uint64_t>(now.tv_sec) * UINT64_C(1000000000) + now.tv_nsec;
+@@ -228,8 +228,8 @@ void NanoSleep(uint64_t ns) {
+ 
+ void InitTimeSpec(bool absolute, int clock, int64_t ms, int32_t ns, timespec* ts) {
+   if (absolute) {
+-#if defined(__linux__)
+-    clock_gettime(clock, ts);
++#if defined(__linux__) || defined(__APPLE__)
++    clock_gettime(static_cast<clockid_t>(clock), ts);
+ #else
+     UNUSED(clock);
+     timeval tv;
+diff --git a/art/libnativeloader/native_loader.cpp b/art/libnativeloader/native_loader.cpp
+index 82989d7fd8d136638b59fae693f509ee65796c4d..35d58cbb5b01fc7e36b4cd5fb4b649c73c7595a0 100644
+--- a/art/libnativeloader/native_loader.cpp
++++ b/art/libnativeloader/native_loader.cpp
+@@ -479,6 +479,13 @@ void* OpenNativeLibrary(JNIEnv* env,
+     library_path = library_path_utf_chars.c_str();
+   }
+ 
++#if defined(__APPLE__)
++  // The boot class loader has no search path. Resolve its bare library names
++  // through the signed bundle's rpaths, not the working directory or DYLD_*.
++  if (library_path.empty() && path != nullptr && strchr(path, '/') == nullptr) {
++    library_path = "@rpath";
++  }
++#endif
+   std::vector<std::string> library_paths = base::Split(library_path, ":");
+ 
+   for (const std::string& lib_path : library_paths) {
+diff --git a/art/libprofile/profile/profile_compilation_info.cc b/art/libprofile/profile/profile_compilation_info.cc
+index d65e3336b44c492021ed9886a2932d82dab2a874..664319ee64143a08f6f3d033c4f6c7ecf2cf0f72 100644
+--- a/art/libprofile/profile/profile_compilation_info.cc
++++ b/art/libprofile/profile/profile_compilation_info.cc
+@@ -1307,7 +1307,7 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
+   }
+ 
+   // Write section infos.
+-  if (lseek64(fd, sizeof(FileHeader), SEEK_SET) != sizeof(FileHeader)) {
++  if (lseek(fd, sizeof(FileHeader), SEEK_SET) != sizeof(FileHeader)) {
+     return false;
+   }
+   SafeBuffer section_infos_buffer(section_index * sizeof(FileSectionInfo));
+@@ -1729,7 +1729,7 @@ bool ProfileCompilationInfo::ProfileSource::Seek(off_t offset) {
+     mem_map_cur_ = offset;
+     return true;
+   } else {
+-    if (lseek64(fd_, offset, SEEK_SET) != offset) {
++    if (lseek(fd_, offset, SEEK_SET) != offset) {
+       return false;
+     }
+     return true;
+diff --git a/art/runtime/arch/arm64/context_arm64.cc b/art/runtime/arch/arm64/context_arm64.cc
+index 9b5afb55d29b6052137a24fcc4ce0f8ab20121f1..78271787066f6325638863279a8725787855cf1c 100644
+--- a/art/runtime/arch/arm64/context_arm64.cc
++++ b/art/runtime/arch/arm64/context_arm64.cc
+@@ -33,7 +33,7 @@ extern "C" __attribute__((weak)) void __hwasan_handle_longjmp(const void* sp_dst
+ namespace art HIDDEN {
+ namespace arm64 {
+ 
+-static constexpr uint64_t gZero = 0;
++static constexpr uintptr_t gZero = 0;
+ 
+ void Arm64Context::Reset() {
+   std::fill_n(gprs_, arraysize(gprs_), nullptr);
+@@ -83,7 +83,7 @@ void Arm64Context::SetFPR(uint32_t reg, uintptr_t value) {
+ 
+ void Arm64Context::SmashCallerSaves() {
+   // This needs to be 0 because we want a null/zero return value.
+-  gprs_[X0] = const_cast<uint64_t*>(&gZero);
++  gprs_[X0] = const_cast<uintptr_t*>(&gZero);
+   gprs_[X1] = nullptr;
+   gprs_[X2] = nullptr;
+   gprs_[X3] = nullptr;
+diff --git a/art/runtime/arch/arm64/context_arm64.h b/art/runtime/arch/arm64/context_arm64.h
+index c537365cd6fda3000b436b4722526e2267a01294..0ec7ec75ad84d270a1df4271a00871120553996f 100644
+--- a/art/runtime/arch/arm64/context_arm64.h
++++ b/art/runtime/arch/arm64/context_arm64.h
+@@ -95,7 +95,8 @@ class Arm64Context final : public Context {
+   // Pointers to register locations, initialized to null or the specific registers below. We need
+   // an additional one for the PC.
+   uintptr_t* gprs_[kNumberOfXRegisters + 1];
+-  uint64_t * fprs_[kNumberOfDRegisters];
++  static_assert(sizeof(uintptr_t) == sizeof(uint64_t));
++  uintptr_t* fprs_[kNumberOfDRegisters];
+   // Hold values for sp, pc and arg0 if they are not located within a stack frame.
+   uintptr_t sp_, pc_, arg0_;
+ };
+diff --git a/art/runtime/arch/arm64/instruction_set_features_arm64.cc b/art/runtime/arch/arm64/instruction_set_features_arm64.cc
+index a987f7e0044bb657df7f881bcfe619cf0c2b43f5..4808b9d2d9e61a9555c5b6c6d0a074e671daff5b 100644
+--- a/art/runtime/arch/arm64/instruction_set_features_arm64.cc
++++ b/art/runtime/arch/arm64/instruction_set_features_arm64.cc
+@@ -32,6 +32,9 @@
+ #include "base/stl_util.h"
+ 
+ #include <cpu_features_macros.h>
++#if defined(__APPLE__)
++#include <sys/sysctl.h>
++#endif
+ 
+ #ifdef CPU_FEATURES_ARCH_AARCH64
+ // This header can only be included on aarch64 targets,
+@@ -287,7 +290,21 @@ Arm64FeaturesUniquePtr Arm64InstructionSetFeatures::FromAssembly() {
+ Arm64FeaturesUniquePtr Arm64InstructionSetFeatures::FromCpuFeatures() {
+   DCHECK_EQ(kRuntimeISA, kRuntimeQuickCodeISA);
+ 
+-#ifdef CPU_FEATURES_ARCH_AARCH64
++#if defined(__APPLE__) && defined(__aarch64__)
++  auto has = [](const char* name) {
++    int value = 0;
++    size_t size = sizeof(value);
++    if (sysctlbyname(name, &value, &size, nullptr, 0) != 0) {
++      if (errno != ENOENT) PLOG(WARNING) << "sysctlbyname " << name;
++      return false;  // An absent capability must not enable code using it.
++    }
++    return size == sizeof(value) && value != 0;
++  };
++  return Arm64FeaturesUniquePtr(new Arm64InstructionSetFeatures(false, false,
++      has("hw.optional.armv8_crc32"), has("hw.optional.arm.FEAT_LSE"),
++      has("hw.optional.arm.FEAT_FP16"), has("hw.optional.arm.FEAT_DotProd"),
++      has("hw.optional.arm.FEAT_SVE")));
++#elif defined(CPU_FEATURES_ARCH_AARCH64)
+   auto features = cpu_features::GetAarch64Info().features;
+   return Arm64FeaturesUniquePtr(new Arm64InstructionSetFeatures(false,
+                                                                 false,
+diff --git a/art/runtime/base/mutex-inl.h b/art/runtime/base/mutex-inl.h
+index 9b8c80360cb42275472ec71d29e36074cd74bcf2..1aa304b1338749fc66743f27400f2073e214131f 100644
+--- a/art/runtime/base/mutex-inl.h
++++ b/art/runtime/base/mutex-inl.h
+@@ -26,7 +26,9 @@
+ #include "base/value_object.h"
+ #include "thread.h"
+ 
+-#if ART_USE_FUTEXES
++#if defined(__APPLE__)
++#include "art_apple/futex.h"
++#elif ART_USE_FUTEXES
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif  // ART_USE_FUTEXES
+@@ -42,7 +44,11 @@ static inline int futex(uint32_t* uaddr,
+                         const struct timespec* timeout,
+                         uint32_t* uaddr2,
+                         uint32_t val3) {
++#if defined(__APPLE__)
++  return apple::Futex(uaddr, op, val, timeout, uaddr2, val3);
++#else
+   return syscall(SYS_futex, uaddr, op, val, timeout, uaddr2, val3);
++#endif
+ }
+ 
+ // ReaderWriterMutex treats it state as signed, which is fine.
+diff --git a/art/runtime/base/mutex.h b/art/runtime/base/mutex.h
+index 00f6fee2e92b571e0065790f1406cee21b427486..f699e515bc6b0aa36f37b354d7b3c2297e9769fd 100644
+--- a/art/runtime/base/mutex.h
++++ b/art/runtime/base/mutex.h
+@@ -34,7 +34,7 @@
+ #include "base/macros.h"
+ #include "locks.h"
+ 
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+ #define ART_USE_FUTEXES 1
+ #else
+ #define ART_USE_FUTEXES 0
+diff --git a/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc b/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
+index 5b5527c05476f9090bb81559f3c21da49129cff9..94c9ffb24fbb394c94c888ea55326eab008b98f2 100644
+--- a/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
+@@ -194,7 +194,7 @@ void SetQuickAllocEntryPoints##suffix(QuickEntryPoints* qpoints, bool instrument
+ }
+ 
+ // Generate the entrypoint functions.
+-#if !defined(__APPLE__) || !defined(__LP64__)
++#if !defined(__APPLE__) || !defined(__LP64__) || defined(__aarch64__)
+ GENERATE_ENTRYPOINTS(_dlmalloc)
+ GENERATE_ENTRYPOINTS(_rosalloc)
+ GENERATE_ENTRYPOINTS(_bump_pointer)
+@@ -215,7 +215,7 @@ void SetQuickAllocEntryPointsInstrumented(bool instrumented) {
+ }
+ 
+ void ResetQuickAllocEntryPoints(QuickEntryPoints* qpoints) {
+-#if !defined(__APPLE__) || !defined(__LP64__)
++#if !defined(__APPLE__) || !defined(__LP64__) || defined(__aarch64__)
+   switch (entry_points_allocator) {
+     case gc::kAllocatorTypeDlMalloc: {
+       SetQuickAllocEntryPoints_dlmalloc(qpoints, entry_points_instrumented);
+diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+index 3aca9e307fb8ef1b785b88af0e68d29189aae7eb..2e4bc344f565b13c02549adbe23ff7193df4f3ba 100644
+--- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+@@ -15,6 +15,9 @@
+  */
+ 
+ #include "android-base/logging.h"
++#if defined(__APPLE__) && defined(__aarch64__)
++#include "art_apple/native_call_frame.h"
++#endif
+ #include "arch/context.h"
+ #include "arch/instruction_set.h"
+ #include "art_method-inl.h"
+@@ -1453,6 +1456,9 @@ extern "C" const void* artQuickResolutionTrampoline(
+  *
+  * void PushStack(uintptr_t): Push a value to the stack.
+  */
++#if defined(__APPLE__) && defined(__aarch64__)
++template<class T> using BuildNativeCallFrameStateMachine = apple::NativeCallFrame<T>;
++#else
+ template<class T> class BuildNativeCallFrameStateMachine {
+  public:
+   static constexpr bool kNaNBoxing = QuickArgumentVisitor::NaNBoxing();
+@@ -1730,6 +1736,8 @@ template<class T> class BuildNativeCallFrameStateMachine {
+   T* const delegate_;             // What Push implementation gets called
+ };
+ 
++#endif
++
+ // Computes the sizes of register stacks and call stack area. Handling of references can be extended
+ // in subclasses.
+ //
+@@ -1772,7 +1780,11 @@ class ComputeNativeCallFrameSize {
+         case Primitive::kPrimChar:
+         case Primitive::kPrimShort:
+         case Primitive::kPrimInt:
++#if defined(__APPLE__) && defined(__aarch64__)
++          sm.AdvanceInt(0, Primitive::ComponentSize(cur_type_));
++#else
+           sm.AdvanceInt(0);
++#endif
+           break;
+         case Primitive::kPrimFloat:
+           sm.AdvanceFloat(0);
+@@ -1804,6 +1816,10 @@ class ComputeNativeCallFrameSize {
+     // not optimizing registers, yet
+   }
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++  void PushStackAt(uint64_t, size_t, size_t) {}  // Counted by the state machine.
++#endif
++
+   void PushStack(uintptr_t /* val */) {
+     // counting is already done in the superclass
+   }
+@@ -1911,6 +1927,12 @@ class FillNativeCall {
+     cur_fpr_reg_ += 2;
+   }
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++  void PushStackAt(uint64_t bits, size_t offset, size_t width) {
++    memcpy(reinterpret_cast<uint8_t*>(cur_stack_arg_) + offset, &bits, width);
++  }
++#endif
++
+   void PushStack(uintptr_t val) {
+     *cur_stack_arg_ = val;
+     cur_stack_arg_++;
+@@ -2048,7 +2070,11 @@ void BuildGenericJniFrameVisitor::Visit() {
+     case Primitive::kPrimChar:     // Fall-through.
+     case Primitive::kPrimShort:    // Fall-through.
+     case Primitive::kPrimInt:      // Fall-through.
++#if defined(__APPLE__) && defined(__aarch64__)
++      sm_.AdvanceInt(*reinterpret_cast<jint*>(GetParamAddress()), Primitive::ComponentSize(type));
++#else
+       sm_.AdvanceInt(*reinterpret_cast<jint*>(GetParamAddress()));
++#endif
+       current_vreg_ += 1u;
+       break;
+     case Primitive::kPrimVoid:
+diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
+index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..34e3e51097fdd63926f70eab5b6db74721bb2559 100644
+--- a/art/runtime/interpreter/mterp/nterp.cc
++++ b/art/runtime/interpreter/mterp/nterp.cc
+@@ -112,6 +112,13 @@ ArrayRef<const uint8_t> NterpImpl() {
+ // Another entrypoint, which does a clinit check at entry.
+ extern "C" void ExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock_);
+ extern "C" void EndExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock_);
++#if defined(__APPLE__)
++// The Darwin build runs the switch interpreter only; nterp's assembly is not built.
++extern "C" void ExecuteNterpImpl() { LOG(FATAL) << "nterp is not built on Darwin"; }
++extern "C" void EndExecuteNterpImpl() {}
++extern "C" void ExecuteNterpWithClinitImpl() { LOG(FATAL) << "nterp is not built on Darwin"; }
++extern "C" void EndExecuteNterpWithClinitImpl() {}
++#endif
+ 
+ const void* GetNterpWithClinitEntryPoint() {
+   return reinterpret_cast<const void*>(interpreter::ExecuteNterpWithClinitImpl);
+@@ -129,6 +136,9 @@ ArrayRef<const uint8_t> NterpWithClinitImpl() {
+  * See comments in nterp.h for details on the layout of the nterp opcode handlers.
+  */
+ void CheckNterpAsmConstants() {
++#if defined(__APPLE__)
++  CHECK(!IsNterpSupported()) << "nterp is not built on Darwin";
++#else
+   /*
+    * If we're using computed goto instruction transitions, make sure
+    * none of the handlers overflows the byte limit.  This won't tell
+@@ -145,6 +155,7 @@ void CheckNterpAsmConstants() {
+                << kExpectedSize << " (did an instruction handler exceed " << kNterpHandlerSize
+                << " bytes?)";
+   }
++#endif
+ }
+ 
+ inline void UpdateHotness(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
+diff --git a/art/runtime/jit/jit.cc b/art/runtime/jit/jit.cc
+index cb20c97569c3aa98e91b55ce04219b22fad1b0b1..091008b7fd9427b76f364f0dd557c2682beb2adf 100644
+--- a/art/runtime/jit/jit.cc
++++ b/art/runtime/jit/jit.cc
+@@ -101,6 +101,10 @@ Jit::Jit(JitCodeCache* code_cache, JitOptions* options)
+       fd_methods_size_(0) {}
+ 
+ std::unique_ptr<Jit> Jit::Create(JitCodeCache* code_cache, JitOptions* options) {
++#if defined(__APPLE__)
++  LOG(FATAL) << "JIT is not available on Darwin";
++  UNREACHABLE();
++#else
+   jit_compiler_ = jit_create();
+   std::unique_ptr<Jit> jit(new Jit(code_cache, options));
+ 
+@@ -155,6 +159,7 @@ std::unique_ptr<Jit> Jit::Create(JitCodeCache* code_cache, JitOptions* options)
+   jit->DumpTypeInfoForLoadedTypes(Runtime::Current()->GetClassLinker());
+ 
+   return jit;
++#endif
+ }
+ 
+ 
+@@ -589,6 +594,9 @@ void Jit::AddMemoryUsage(ArtMethod* method, size_t bytes) {
+ }
+ 
+ void Jit::NotifyZygoteCompilationDone() {
++#if defined(__APPLE__)
++  LOG(FATAL) << "Zygote JIT image remapping is not available on Darwin";
++#else
+   if (fd_methods_ == -1) {
+     return;
+   }
+@@ -715,6 +723,7 @@ void Jit::NotifyZygoteCompilationDone() {
+   // Mark that compilation of boot classpath is done, and memory can now be
+   // shared. Other processes will pick up this information.
+   code_cache_->GetZygoteMap()->SetCompilationState(ZygoteCompilationState::kNotifiedOk);
++#endif
+ }
+ 
+ class JitCompileTask final : public Task {
+@@ -1041,6 +1050,9 @@ static void CopyIfDifferent(void* s1, const void* s2, size_t n) {
+ }
+ 
+ void Jit::MapBootImageMethods() {
++#if defined(__APPLE__)
++  LOG(FATAL) << "Zygote JIT image remapping is not available on Darwin";
++#else
+   if (Runtime::Current()->IsJavaDebuggable()) {
+     LOG(INFO) << "Not mapping boot image methods due to process being debuggable";
+     return;
+@@ -1161,6 +1173,7 @@ void Jit::MapBootImageMethods() {
+   }
+ 
+   LOG(INFO) << "Successfully mapped boot image methods";
++#endif
+ }
+ 
+ bool Jit::InZygoteUsingJit() {
+diff --git a/art/runtime/native_stack_dump.cc b/art/runtime/native_stack_dump.cc
+index f633bef51d8474722984573fae932dcdba781bf6..e0f734f7216895d0e59ba409b7b46529ddbe36db 100644
+--- a/art/runtime/native_stack_dump.cc
++++ b/art/runtime/native_stack_dump.cc
+@@ -21,6 +21,11 @@
+ #include <string_view>
+ 
+ #include <stdio.h>
++#if defined(__APPLE__)
++#include <execinfo.h>
++#include <cstdlib>
++#include "base/utils.h"
++#endif
+ 
+ #include "art_method.h"
+ 
+@@ -419,20 +424,39 @@ void DumpNativeStack(std::ostream& os,
+ 
+ #elif defined(__APPLE__)
+ 
+-void DumpNativeStack([[maybe_unused]] std::ostream& os,
+-                     [[maybe_unused]] pid_t tid,
+-                     [[maybe_unused]] const char* prefix,
++// Only the calling thread's own stack can be walked; another thread gets a note.
++void DumpNativeStack(std::ostream& os,
++                     pid_t tid,
++                     const char* prefix,
+                      [[maybe_unused]] ArtMethod* current_method,
+                      [[maybe_unused]] void* ucontext_ptr,
+-                     [[maybe_unused]] bool skip_frames) {}
++                     bool skip_frames) {
++  if (static_cast<uint32_t>(tid) != GetTid()) {
++    os << prefix << "(no native stack for thread " << tid << " on Darwin)\n";
++    return;
++  }
++  void* frames[128];
++  int count = backtrace(frames, 128);
++  char** symbols = backtrace_symbols(frames, count);
++  for (int i = skip_frames ? 1 : 0; i < count; ++i) {
++    os << prefix << "#" << i << " " << frames[i];
++    if (symbols != nullptr) {
++      os << " " << symbols[i];
++    }
++    os << "\n";
++  }
++  free(symbols);
++}
+ 
+-void DumpNativeStack([[maybe_unused]] std::ostream& os,
++void DumpNativeStack(std::ostream& os,
+                      [[maybe_unused]] unwindstack::AndroidLocalUnwinder& existing_map,
+-                     [[maybe_unused]] pid_t tid,
+-                     [[maybe_unused]] const char* prefix,
+-                     [[maybe_unused]] ArtMethod* current_method,
+-                     [[maybe_unused]] void* ucontext_ptr,
+-                     [[maybe_unused]] bool skip_frames) {}
++                     pid_t tid,
++                     const char* prefix,
++                     ArtMethod* current_method,
++                     void* ucontext_ptr,
++                     bool skip_frames) {
++  DumpNativeStack(os, tid, prefix, current_method, ucontext_ptr, skip_frames);
++}
+ 
+ #else
+ #error "Unsupported architecture for native stack dumps."
+diff --git a/art/runtime/nterp_helpers.cc b/art/runtime/nterp_helpers.cc
+index 90edb54b3f408431af7497255d3d8ae69c21909e..23ab0180007319ac9f2f059c7a19a35c22e2d5ad 100644
+--- a/art/runtime/nterp_helpers.cc
++++ b/art/runtime/nterp_helpers.cc
+@@ -223,7 +223,12 @@ uint32_t NterpGetVRegReference(ArtMethod** frame, uint16_t vreg) {
+ uintptr_t NterpGetCatchHandler() {
+   // Nterp uses the same landing pad for all exceptions. The dex_pc_ptr set before
+   // longjmp will actually be used to jmp to the catch handler.
++#if defined(__APPLE__)
++  LOG(FATAL) << "nterp catch handler is unavailable in Apple switch-interpreter mode";
++  UNREACHABLE();
++#else
+   return reinterpret_cast<uintptr_t>(artNterpAsmInstructionEnd);
++#endif
+ }
+ 
+ bool CanMethodUseNterp(ArtMethod* method, InstructionSet isa) {
+diff --git a/art/runtime/signal_set.h b/art/runtime/signal_set.h
+index ceda92d4584a13569ddeedcd05448ed90eaf97e4..fb27e5ab775383ade22e00009f6a3e0915075184 100644
+--- a/art/runtime/signal_set.h
++++ b/art/runtime/signal_set.h
+@@ -23,7 +23,7 @@
+ 
+ #include "base/macros.h"
+ 
+-#if defined(__GLIBC__) || defined(ANDROID_HOST_MUSL)
++#if defined(__GLIBC__) || defined(ANDROID_HOST_MUSL) || defined(__APPLE__)
+ #define sigset64_t sigset_t
+ #define sigemptyset64 sigemptyset
+ #define sigaddset64 sigaddset
+diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
+index 0812abeb04e3bd28e28a3134843368ab1c250dc8..1dc66575c1bf1a98a59c24a3921807d95e359f80 100644
+--- a/art/runtime/thread.cc
++++ b/art/runtime/thread.cc
+@@ -22,6 +22,9 @@
+ #include <stdlib.h>
+ #include <sys/resource.h>
+ #include <sys/time.h>
++#if defined(__APPLE__)
++#include <mach/mach.h>
++#endif
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -132,7 +135,9 @@
+ #include <android/set_abort_message.h>
+ #endif
+ 
+-#if ART_USE_FUTEXES
++#if defined(__APPLE__)
++#include "art_apple/futex.h"
++#elif ART_USE_FUTEXES
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif  // ART_USE_FUTEXES
+@@ -1705,9 +1710,23 @@ void Thread::GetThreadName(std::string& name) const {
+ uint64_t Thread::GetCpuMicroTime() const {
+ #if defined(__linux__)
+   return Thread::GetCpuNanoTime() / 1000;
+-#else  // __APPLE__
++#elif defined(__APPLE__)
++  thread_basic_info_data_t info;
++  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++  kern_return_t kr = thread_info(pthread_mach_thread_np(tlsPtr_.pthread_self),
++                                THREAD_BASIC_INFO,
++                                reinterpret_cast<thread_info_t>(&info), &count);
++  if (kr != KERN_SUCCESS) {
++    LOG(WARNING) << "thread_info(THREAD_BASIC_INFO) failed: " << kr;
++    return UINT64_MAX;  // Explicit unavailable sentinel, not fabricated CPU time.
++  }
++  return (static_cast<uint64_t>(info.user_time.seconds) +
++          static_cast<uint64_t>(info.system_time.seconds)) * UINT64_C(1000000) +
++         static_cast<uint64_t>(info.user_time.microseconds) +
++         static_cast<uint64_t>(info.system_time.microseconds);
++#else
+   UNIMPLEMENTED(WARNING);
+-  return -1;
++  return UINT64_MAX;
+ #endif
+ }
+ 
+diff --git a/art/runtime/thread_list.cc b/art/runtime/thread_list.cc
+index 569de49996c448affe6e97631f7f5cbce7c1adaf..2194d5100602fd0549fe12750f1f516b67b0d293 100644
+--- a/art/runtime/thread_list.cc
++++ b/art/runtime/thread_list.cc
+@@ -60,7 +60,9 @@
+ #include "unwindstack/AndroidUnwinder.h"
+ #include "well_known_classes.h"
+ 
+-#if ART_USE_FUTEXES
++#if defined(__APPLE__)
++#include "art_apple/futex.h"
++#elif ART_USE_FUTEXES
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif  // ART_USE_FUTEXES
+diff --git a/art/sigchainlib/sigchain.cc b/art/sigchainlib/sigchain.cc
+index aaaa49f369760d0e338809f6fe9c6ccef1a51443..568d414b254c700f05b660f7639e24b9eea40e17 100644
+--- a/art/sigchainlib/sigchain.cc
++++ b/art/sigchainlib/sigchain.cc
+@@ -139,6 +139,8 @@ static void lookup_libc_symbol(T* output, T wrapper, const char* name) {
+ #error unsupported glibc version
+ #endif
+   constexpr const char* libc_name = "libc.so.6";
++#elif defined(__APPLE__)
++  constexpr const char* libc_name = "/usr/lib/libSystem.B.dylib";
+ #elif defined(ANDROID_HOST_MUSL)
+   constexpr const char* libc_name = "libc_musl.so";
+ #else
+@@ -292,8 +294,10 @@ class SignalChain {
+ #endif
+ 
+     handler_action.sa_sigaction = SignalChain::Handler;
+-    handler_action.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK |
+-                              SA_UNSUPPORTED | SA_EXPOSE_TAGBITS;
++    handler_action.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
++#if !defined(__APPLE__)
++    handler_action.sa_flags |= SA_UNSUPPORTED | SA_EXPOSE_TAGBITS;
++#endif
+ 
+ #if defined(__BIONIC__)
+     linked_sigaction64(signo, &handler_action, &action_);
+@@ -319,7 +323,7 @@ class SignalChain {
+     //
+     // [1] https://github.com/mpe/linux-fullhistory/commit/c0f806c86fc8b07ad426df023f1a4bb0e53c64f6
+     // [2] https://lore.kernel.org/linux-arm-kernel/cover.1605235762.git.pcc@google.com/
+-#if !defined(__BIONIC__)
++#if !defined(__BIONIC__) && !defined(__APPLE__)
+ #define SA_RESTORER 0x04000000
+ #endif
+     kernel_supported_flags_ = SA_NOCLDSTOP | SA_NOCLDWAIT | SA_SIGINFO | SA_ONSTACK | SA_RESTART |
+@@ -334,10 +338,12 @@ class SignalChain {
+     // SA_UNSUPPORTED has been reserved as an unsupported flag. If the kernel
+     // did not clear it then we know that we have an old kernel that would not
+     // support SA_EXPOSE_TAGBITS anyway.
++#if !defined(__APPLE__)
+     if (!(handler_action.sa_flags & SA_UNSUPPORTED) &&
+         (handler_action.sa_flags & SA_EXPOSE_TAGBITS)) {
+       kernel_supported_flags_ |= SA_EXPOSE_TAGBITS;
+     }
++#endif
+   }
+ 
+   template <typename SigactionType>
+diff --git a/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp b/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
+index 1a13029446e09158eb969ed5d8607cc5b51d09a7..7bbb382e1e0cb3b79f06a2aeb64aac16b8b0afac 100644
+--- a/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
++++ b/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
+@@ -64,7 +64,10 @@ static AsynchronousCloseMonitorImpl* blockedThreadList = NULL;
+  * The specific signal chosen here is arbitrary, but bionic needs to know so that SIGRTMIN
+  * starts at a higher value.
+  */
+-#if defined(__Fuchsia__)
++#if defined(__APPLE__)
++// Match OpenJDK NativeThread BSD interruption; SIGUSR1 is reserved by ART.
++static const int BLOCKED_THREAD_SIGNAL = SIGIO;
++#elif defined(__Fuchsia__)
+ static const int BLOCKED_THREAD_SIGNAL = SIGRTMIN + 2;
+ #elif !defined (__BIONIC__)
+ static const int BLOCKED_THREAD_SIGNAL = SIGRTMAX - 2;
+diff --git a/libcore/luni/src/main/native/Portability.h b/libcore/luni/src/main/native/Portability.h
+index cf2aaea23421e0faabc3223f7eb7d039382cab18..a4825ba8828156e6e2afdfbed636320e6ff71214 100644
+--- a/libcore/luni/src/main/native/Portability.h
++++ b/libcore/luni/src/main/native/Portability.h
+@@ -18,7 +18,9 @@
+ #define PORTABILITY_H_included
+ 
+ #include <byteswap.h>
++#if !defined(__APPLE__)
+ #include <sys/sendfile.h>
++#endif
+ #include <sys/statvfs.h>
+ 
+ #include <netdb.h>
+diff --git a/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp b/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp
+index 36d9ec6f2e425f0fb1b40d220f82fa9c6446f5ae..8664bafd1489f8a329f3cbd90d4cd8aee82fff2b 100644
+--- a/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp
++++ b/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp
+@@ -25,16 +25,22 @@
+ #include <netinet/ip_icmp.h>
+ #include <netinet/tcp.h>
+ #include <netinet/udp.h>
++#if !defined(__APPLE__)
+ #include <netpacket/packet.h>
++#endif
+ #include <net/if.h>
+ #include <net/if_arp.h>
+ #include <poll.h>
+ #include <signal.h>
+ #include <stdlib.h>
++#if !defined(__APPLE__)
+ #include <sys/capability.h>
++#endif
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#if !defined(__APPLE__)
+ #include <sys/prctl.h>
++#endif
+ #include <sys/resource.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -43,8 +49,10 @@
+ #include <sys/xattr.h>
+ #include <unistd.h>
+ 
++#if !defined(__APPLE__)
+ #include <linux/if_addr.h>
+ #include <linux/rtnetlink.h>
++#endif
+ 
+ #include <nativehelper/JNIHelp.h>
+ #include <nativehelper/jni_macros.h>
+@@ -55,6 +63,9 @@
+ #endif
+ 
+ #include "Portability.h"
++#if defined(__APPLE__)
++#include "art_apple/os_constants_darwin.h"
++#endif
+ 
+ static void initConstant(JNIEnv* env, jclass c, const char* fieldName, int value) {
+     jfieldID field = env->GetStaticFieldID(c, fieldName, "I");
+diff --git a/libcore/luni/src/main/native/libcore_io_Linux.cpp b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d117892317634b874 100644
+--- a/libcore/luni/src/main/native/libcore_io_Linux.cpp
++++ b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+@@ -21,20 +21,32 @@
+ #include <dlfcn.h>
+ #include <fcntl.h>
+ #include <ifaddrs.h>
++#if defined(__APPLE__)
++#include <net/if_dl.h>
++#include <pthread.h>
++#endif
++#if !defined(__APPLE__)
+ #include <linux/rtnetlink.h>
++#endif
+ #include <net/if.h>
+ #include <netdb.h>
+ #include <netinet/in.h>
++#if !defined(__APPLE__)
+ #include <netpacket/packet.h>
++#endif
+ #include <poll.h>
+ #include <pwd.h>
+ #include <signal.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if !defined(__APPLE__)
+ #include <sys/capability.h>
++#endif
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#if !defined(__APPLE__)
+ #include <sys/prctl.h>
++#endif
+ #include <sys/resource.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -79,6 +91,25 @@
+ #include "ScopedMsghdr.h"
+ 
+ 
++#if defined(__APPLE__)
++static ssize_t DarwinGetxattr(const char* path, const char* name, void* value, size_t size) {
++    return getxattr(path, name, value, size, 0, 0);
++}
++static ssize_t DarwinListxattr(const char* path, char* list, size_t size) {
++    return listxattr(path, list, size, 0);
++}
++static int DarwinRemovexattr(const char* path, const char* name) {
++    return removexattr(path, name, 0);
++}
++static int DarwinSetxattr(const char* path, const char* name, const void* value, size_t size, int flags) {
++    return setxattr(path, name, value, size, 0, flags);
++}
++#define getxattr DarwinGetxattr
++#define listxattr DarwinListxattr
++#define removexattr DarwinRemovexattr
++#define setxattr DarwinSetxattr
++#endif
++
+ #ifndef __unused
+ #define __unused __attribute__((__unused__))
+ #endif
+@@ -427,6 +458,8 @@ static jobject makeSocketAddress(JNIEnv* env, const sockaddr_storage& ss, const
+             return NULL;
+         }
+         return env->NewObject(JniConstants::GetUnixSocketAddressClass(env), ctor, javaSunPath);
++
++#if !defined(__APPLE__)
+     } else if (ss.ss_family == AF_NETLINK) {
+         const struct sockaddr_nl* nl_addr = reinterpret_cast<const struct sockaddr_nl*>(&ss);
+         static jmethodID ctor = env->GetMethodID(JniConstants::GetNetlinkSocketAddressClass(env),
+@@ -457,6 +490,7 @@ static jobject makeSocketAddress(JNIEnv* env, const sockaddr_storage& ss, const
+                 static_cast<jint>(sll->sll_pkttype),
+                 byteArray.get());
+         return packetSocketAddress;
++#endif
+     }
+     jniThrowExceptionFmt(env, "java/lang/IllegalArgumentException", "unsupported ss_family: %d",
+             ss.ss_family);
+@@ -493,15 +527,33 @@ static jobject makeStructStat(JNIEnv* env, const struct stat64& sb) {
+         return NULL;
+     }
+ 
+-    jobject atim_timespec = makeStructTimespec(env, sb.st_atim);
++    jobject atim_timespec = makeStructTimespec(env,
++#if defined(__APPLE__)
++            sb.st_atimespec
++#else
++            sb.st_atim
++#endif
++    );
+     if (atim_timespec == NULL) {
+         return NULL;
+     }
+-    jobject mtim_timespec = makeStructTimespec(env, sb.st_mtim);
++    jobject mtim_timespec = makeStructTimespec(env,
++#if defined(__APPLE__)
++            sb.st_mtimespec
++#else
++            sb.st_mtim
++#endif
++    );
+     if (mtim_timespec == NULL) {
+         return NULL;
+     }
+-    jobject ctim_timespec = makeStructTimespec(env, sb.st_ctim);
++    jobject ctim_timespec = makeStructTimespec(env,
++#if defined(__APPLE__)
++            sb.st_ctimespec
++#else
++            sb.st_ctim
++#endif
++    );
+     if (ctim_timespec == NULL) {
+         return NULL;
+     }
+@@ -553,6 +605,7 @@ static jobject makeStructTimeval(JNIEnv* env, const struct timeval& tv) {
+             static_cast<jlong>(tv.tv_sec), static_cast<jlong>(tv.tv_usec));
+ }
+ 
++#if !defined(__APPLE__)
+ static jobject makeStructUcred(JNIEnv* env, const struct ucred& u __unused) {
+     static jmethodID ctor = env->GetMethodID(JniConstants::GetStructUcredClass(env), "<init>", "(III)V");
+     if (ctor == NULL) {
+@@ -561,6 +614,8 @@ static jobject makeStructUcred(JNIEnv* env, const struct ucred& u __unused) {
+     return env->NewObject(JniConstants::GetStructUcredClass(env), ctor, u.pid, u.uid, u.gid);
+ }
+ 
++#endif
++
+ static jobject makeStructUtsname(JNIEnv* env, const struct utsname& buf) {
+     TO_JAVA_STRING(sysname, buf.sysname);
+     TO_JAVA_STRING(nodename, buf.nodename);
+@@ -695,6 +750,11 @@ static bool javaInetSocketAddressToSockaddr(
+ 
+ static bool javaNetlinkSocketAddressToSockaddr(
+         JNIEnv* env, jobject javaSocketAddress, sockaddr_storage& ss, socklen_t& sa_len) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: javaNetlinkSocketAddressToSockaddr is not implemented");
++    return false;
++#else
+     static jfieldID nlPidFid = env->GetFieldID(
+             JniConstants::GetNetlinkSocketAddressClass(env), "nlPortId", "I");
+     static jfieldID nlGroupsFid = env->GetFieldID(
+@@ -706,6 +766,7 @@ static bool javaNetlinkSocketAddressToSockaddr(
+     nlAddr->nl_groups = env->GetIntField(javaSocketAddress, nlGroupsFid);
+     sa_len = sizeof(sockaddr_nl);
+     return true;
++#endif
+ }
+ 
+ static bool javaUnixSocketAddressToSockaddr(
+@@ -735,6 +796,11 @@ static bool javaUnixSocketAddressToSockaddr(
+ 
+ static bool javaPacketSocketAddressToSockaddr(
+         JNIEnv* env, jobject javaSocketAddress, sockaddr_storage& ss, socklen_t& sa_len) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: javaPacketSocketAddressToSockaddr is not implemented");
++    return false;
++#else
+     static jfieldID protocolFid = env->GetFieldID(
+             JniConstants::GetPacketSocketAddressClass(env), "sll_protocol", "I");
+     static jfieldID ifindexFid = env->GetFieldID(
+@@ -767,6 +833,7 @@ static bool javaPacketSocketAddressToSockaddr(
+     }
+     sa_len = sizeof(sockaddr_ll);
+     return true;
++#endif
+ }
+ 
+ #if __has_include(<linux/vm_sockets.h>)
+@@ -893,6 +960,7 @@ static void AssertException(JNIEnv* env) {
+ // We assume the calls are rare enough that it does not make sense to cache class objects. The
+ // advantage is lower maintenance burden.
+ 
++#if !defined(__APPLE__)
+ static bool ReadStructCapUserHeader(
+         JNIEnv* env, jobject java_header, __user_cap_header_struct* c_header) {
+     if (java_header == nullptr) {
+@@ -1031,6 +1099,8 @@ static size_t GetCapUserDataLength(uint32_t version) {
+     return 0;
+ }
+ 
++#endif
++
+ static jobject Linux_accept(JNIEnv* env, jobject, jobject javaFd, jobject javaSocketAddress) {
+     sockaddr_storage ss = {};
+     socklen_t sl = sizeof(ss);
+@@ -1084,6 +1154,11 @@ static void Linux_bindSocketAddress(
+ }
+ 
+ static jobjectArray Linux_capget(JNIEnv* env, jobject, jobject header) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_capget is not implemented");
++    return nullptr;
++#else
+     // Convert Java header struct to kernel datastructure.
+     __user_cap_header_struct cap_header;
+     if (!ReadStructCapUserHeader(env, header, &cap_header)) {
+@@ -1126,10 +1201,16 @@ static jobjectArray Linux_capget(JNIEnv* env, jobject, jobject header) {
+         env->SetObjectArrayElement(result.get(), i, value.get());
+     }
+     return result.release();
++#endif
+ }
+ 
+ static void Linux_capset(
+         JNIEnv* env, jobject, jobject header, jobjectArray data) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_capset is not implemented");
++    return;
++#else
+     // Convert Java header struct to kernel datastructure.
+     __user_cap_header_struct cap_header;
+     if (!ReadStructCapUserHeader(env, header, &cap_header)) {
+@@ -1158,6 +1239,7 @@ static void Linux_capset(
+     }
+ 
+     throwIfMinusOne(env, "capset", capset(&cap_header, &cap_data[0]));
++#endif
+ }
+ 
+ static void Linux_chmod(JNIEnv* env, jobject, jstring javaPath, jint mode) {
+@@ -1313,6 +1395,9 @@ static jobjectArray Linux_environ(JNIEnv* env, jobject) {
+ }
+ 
+ static void Linux_execve(JNIEnv* env, jobject, jstring javaFilename, jobjectArray javaArgv, jobjectArray javaEnvp) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: Linux_execve is outside the single-VM contract");
++#else
+     ScopedUtfChars path(env, javaFilename);
+     if (path.c_str() == NULL) {
+         return;
+@@ -1323,9 +1408,13 @@ static void Linux_execve(JNIEnv* env, jobject, jstring javaFilename, jobjectArra
+     TEMP_FAILURE_RETRY(execve(path.c_str(), argv.get(), envp.get()));
+ 
+     throwErrnoException(env, "execve");
++#endif
+ }
+ 
+ static void Linux_execv(JNIEnv* env, jobject, jstring javaFilename, jobjectArray javaArgv) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: Linux_execv is outside the single-VM contract");
++#else
+     ScopedUtfChars path(env, javaFilename);
+     if (path.c_str() == NULL) {
+         return;
+@@ -1335,6 +1424,7 @@ static void Linux_execv(JNIEnv* env, jobject, jstring javaFilename, jobjectArray
+     TEMP_FAILURE_RETRY(execv(path.c_str(), argv.get()));
+ 
+     throwErrnoException(env, "execv");
++#endif
+ }
+ 
+ static void Linux_fchmod(JNIEnv* env, jobject, jobject javaFd, jint mode) {
+@@ -1359,7 +1449,12 @@ static jint Linux_fcntlVoid(JNIEnv* env, jobject, jobject javaFd, jint cmd) {
+ 
+ static void Linux_fdatasync(JNIEnv* env, jobject, jobject javaFd) {
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
++#if defined(__APPLE__)
++    // Darwin has no fdatasync; fsync provides at least the requested durability.
++    throwIfMinusOne(env, "fdatasync/fsync", TEMP_FAILURE_RETRY(fsync(fd)));
++#else
+     throwIfMinusOne(env, "fdatasync", TEMP_FAILURE_RETRY(fdatasync(fd)));
++#endif
+ }
+ 
+ static jobject Linux_fstat(JNIEnv* env, jobject, jobject javaFd) {
+@@ -1610,6 +1705,11 @@ static jobject Linux_getsockoptTimeval(JNIEnv* env, jobject, jobject javaFd, jin
+ }
+ 
+ static jobject Linux_getsockoptUcred(JNIEnv* env, jobject, jobject javaFd, jint level, jint option) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_getsockoptUcred is not implemented");
++    return nullptr;
++#else
+   int fd = jniGetFDFromFileDescriptor(env, javaFd);
+   struct ucred u = {};
+   socklen_t size = sizeof(u);
+@@ -1619,10 +1719,16 @@ static jobject Linux_getsockoptUcred(JNIEnv* env, jobject, jobject javaFd, jint
+     return NULL;
+   }
+   return makeStructUcred(env, u);
++#endif
+ }
+ 
+ static jint Linux_nativeGettid(CRITICAL_JNI_PARAMS) {
+-#if defined(__BIONIC__)
++#if defined(__APPLE__)
++  // A critical native cannot throw; Darwin thread ids fit in practice.
++  uint64_t tid = 0;
++  pthread_threadid_np(nullptr, &tid);
++  return static_cast<jint>(tid);
++#elif defined(__BIONIC__)
+   return TEMP_FAILURE_RETRY(gettid());
+ #else
+   return syscall(__NR_gettid);
+@@ -1706,7 +1812,7 @@ static jobjectArray Linux_getifaddrs(JNIEnv* env, jobject) {
+         DCHECK(ifa_name != NULL);
+         TO_JAVA_STRING(name, ifa_name);
+         jint flags = ifa->ifa_flags;
+-        jobject addr, netmask, broad;
++        jobject addr = nullptr, netmask = nullptr, broad = nullptr;
+         jbyteArray hwaddr = NULL;
+         if (ifa->ifa_addr != NULL) {
+             switch (ifa->ifa_addr->sa_family) {
+@@ -1732,6 +1838,18 @@ static jobjectArray Linux_getifaddrs(JNIEnv* env, jobject) {
+                     broad = NULL;
+                 }
+                 break;
++#if defined(__APPLE__)
++            case AF_LINK: {
++                const sockaddr_dl* link = reinterpret_cast<const sockaddr_dl*>(ifa->ifa_addr);
++                if (link->sdl_alen != 0) {
++                    hwaddr = env->NewByteArray(link->sdl_alen);
++                    if (hwaddr == nullptr) return nullptr;
++                    env->SetByteArrayRegion(hwaddr, 0, link->sdl_alen,
++                        reinterpret_cast<const jbyte*>(LLADDR(link)));
++                }
++                break;
++            }
++#else
+             case AF_PACKET:
+                 // Raw Interface.
+                 sockaddr_ll* sll = reinterpret_cast<sockaddr_ll*>(ifa->ifa_addr);
+@@ -1755,6 +1873,7 @@ static jobjectArray Linux_getifaddrs(JNIEnv* env, jobject) {
+                 }
+                 addr = netmask = broad = NULL;
+                 break;
++#endif
+             }
+         } else {
+             // Preserve the entry even if the interface has no interface address.
+@@ -1956,7 +2075,11 @@ static void Linux_mincore(JNIEnv* env, jobject, jlong address, jlong byteCount,
+         return;
+     }
+     void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
++#if defined(__APPLE__)
++    char* vec = reinterpret_cast<char*>(vector.get());
++#else
+     unsigned char* vec = reinterpret_cast<unsigned char*>(vector.get());
++#endif
+     throwIfMinusOne(env, "mincore", TEMP_FAILURE_RETRY(mincore(ptr, byteCount, vec)));
+ }
+ 
+@@ -2120,22 +2243,34 @@ static jint Linux_poll(JNIEnv* env, jobject, jobjectArray javaStructs, jint time
+ 
+ static void Linux_posix_fallocate(JNIEnv* env, jobject, jobject javaFd __unused,
+                                   jlong offset __unused, jlong length __unused) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_posix_fallocate is not implemented");
++    return;
++#else
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     while ((errno = posix_fallocate64(fd, offset, length)) == EINTR) {
+     }
+     if (errno != 0) {
+         throwErrnoException(env, "posix_fallocate");
+     }
++#endif
+ }
+ 
+ static jint Linux_prctl(JNIEnv* env, jobject, jint option __unused, jlong arg2 __unused,
+                         jlong arg3 __unused, jlong arg4 __unused, jlong arg5 __unused) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_prctl is not implemented");
++    return -1;
++#else
+     int result = TEMP_FAILURE_RETRY(prctl(static_cast<int>(option),
+                                           static_cast<unsigned long>(arg2),
+                                           static_cast<unsigned long>(arg3),
+                                           static_cast<unsigned long>(arg4),
+                                           static_cast<unsigned long>(arg5)));
+     return throwIfMinusOne(env, "prctl", result);
++#endif
+ }
+ 
+ static jint Linux_preadBytes(JNIEnv* env, jobject, jobject javaFd, jobject javaBytes, jint byteOffset, jint byteCount, jlong offset) {
+@@ -2405,6 +2540,11 @@ static void Linux_rename(JNIEnv* env, jobject, jstring javaOldPath, jstring java
+ }
+ 
+ static jlong Linux_sendfile(JNIEnv* env, jobject, jobject javaOutFd, jobject javaInFd, jobject javaOffset, jlong byteCount) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_sendfile is not implemented");
++    return -1;
++#else
+     int outFd = jniGetFDFromFileDescriptor(env, javaOutFd);
+     int inFd = jniGetFDFromFileDescriptor(env, javaInFd);
+     off64_t offset = 0;
+@@ -2421,6 +2561,7 @@ static jlong Linux_sendfile(JNIEnv* env, jobject, jobject javaOutFd, jobject jav
+         env->SetLongField(javaOffset, int64RefValueFid, offset);
+     }
+     return result;
++#endif
+ }
+ 
+ static jint Linux_sendmsg(JNIEnv* env, jobject, jobject javaFd, jobject structMsghdr, jint flags) {
+@@ -2594,9 +2735,14 @@ static void Linux_setsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level
+ }
+ 
+ static void Linux_setsockoptIpMreqn(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jint value) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_setsockoptIpMreqn is not implemented");
++#else
+     ip_mreqn req = { .imr_ifindex = value };
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &req, sizeof(req))));
++#endif
+ }
+ 
+ static void Linux_setsockoptGroupReq(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jobject javaGroupReq) {
+@@ -2686,9 +2832,11 @@ static void Linux_shutdown(JNIEnv* env, jobject, jobject javaFd, jint how) {
+ }
+ 
+ static jobject Linux_socket(JNIEnv* env, jobject, jint domain, jint type, jint protocol) {
++#if !defined(__APPLE__)
+     if (domain == AF_PACKET) {
+         protocol = htons(protocol);  // Packet sockets specify the protocol in host byte order.
+     }
++#endif
+     int fd = throwIfMinusOne(env, "socket", TEMP_FAILURE_RETRY(socket(domain, type, protocol)));
+     return createFileDescriptorIfOpen(env, fd);
+ }
+@@ -2711,6 +2859,11 @@ static void Linux_socketpair(JNIEnv* env, jobject, jint domain, jint type, jint
+ }
+ 
+ static jlong Linux_splice(JNIEnv* env, jobject, jobject javaFdIn, jobject javaOffIn, jobject javaFdOut, jobject javaOffOut, jlong len, jint flags) {
++#if defined(__APPLE__)
++    jniThrowException(env, "java/lang/UnsupportedOperationException",
++                      "Darwin ART: Linux_splice is not implemented");
++    return -1;
++#else
+     int fdIn = jniGetFDFromFileDescriptor(env, javaFdIn);
+     int fdOut = jniGetFDFromFileDescriptor(env, javaFdOut);
+     int spliceErrno;
+@@ -2751,6 +2904,7 @@ static jlong Linux_splice(JNIEnv* env, jobject, jobject javaFdIn, jobject javaOf
+         }
+     }
+     return ret;
++#endif
+ }
+ 
+ 
+@@ -2774,7 +2928,7 @@ static jobject Linux_statvfs(JNIEnv* env, jobject, jstring javaPath) {
+ 
+ static jstring Linux_strerror(JNIEnv* env, jobject, jint errnum) {
+     char buffer[BUFSIZ];
+-#ifdef ANDROID_HOST_MUSL
++#if defined(ANDROID_HOST_MUSL) || defined(__APPLE__)
+     /* musl only provides the posix version of strerror_r that returns int */
+     int ret = strerror_r(errnum, buffer, sizeof(buffer));
+     if (ret != 0) {
+diff --git a/libcore/ojluni/src/main/native/FileDescriptor_md.c b/libcore/ojluni/src/main/native/FileDescriptor_md.c
+index a838507e1451300baac437f323571c482196526c..18c6cca3127211c603ea10ff95be895d81623bd9 100644
+--- a/libcore/ojluni/src/main/native/FileDescriptor_md.c
++++ b/libcore/ojluni/src/main/native/FileDescriptor_md.c
+@@ -62,9 +62,17 @@ FileDescriptor_sync(JNIEnv *env, jobject this) {
+ 
+ JNIEXPORT jboolean JNICALL FileDescriptor_isSocket(jint fd) {
+     // BEGIN Android-changed: isSocket - do not clear socket error code
++#if defined(__APPLE__)
++    // SO_TYPE detects sockets without consuming a pending SO_ERROR, unlike the
++    // old SO_ERROR approach. Darwin has no SO_DOMAIN.
++    int type;
++    socklen_t size = sizeof(type);
++    return TEMP_FAILURE_RETRY(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) == 0;
++#else
+     int domain;
+     socklen_t domain_length = sizeof(domain);
+     return TEMP_FAILURE_RETRY(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_length)) == 0;
++#endif
+     // END Android-changed: isSocket - do not clear socket error code
+ }
+ 
+diff --git a/libcore/ojluni/src/main/native/UNIXProcess_md.c b/libcore/ojluni/src/main/native/UNIXProcess_md.c
+index 9ffc0eda79432668e9a8c02ea57834186c17e9e2..003aefb70684b6ecde4213a72273333efffde79a 100644
+--- a/libcore/ojluni/src/main/native/UNIXProcess_md.c
++++ b/libcore/ojluni/src/main/native/UNIXProcess_md.c
+@@ -36,6 +36,31 @@
+ #define NATIVE_METHOD(className, functionName, signature) \
+ { #functionName, signature, (void*)(className ## _ ## functionName) }
+ 
++#if defined(__APPLE__)
++JNIEXPORT void JNICALL UNIXProcess_initIDs(JNIEnv *env, jclass clazz) {
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: process creation/control is outside the single-VM contract");
++}
++JNIEXPORT jint JNICALL UNIXProcess_waitForProcessExit(JNIEnv* env,
++                                              jobject junk,
++                                              jint pid) {
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: process creation/control is outside the single-VM contract");
++    return -1;
++}
++JNIEXPORT jint JNICALL UNIXProcess_forkAndExec(JNIEnv *env,
++                                       jobject process,
++                                       jbyteArray prog,
++                                       jbyteArray argBlock, jint argc,
++                                       jbyteArray envBlock, jint envc,
++                                       jbyteArray dir,
++                                       jintArray std_fds,
++                                       jboolean redirectErrorStream) {
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: process creation/control is outside the single-VM contract");
++    return -1;
++}
++JNIEXPORT void JNICALL UNIXProcess_destroyProcess(JNIEnv *env, jobject junk, jint pid) {
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: process creation/control is outside the single-VM contract");
++}
++#else
+ /*
+  * Platform-specific support for java.lang.Process
+  */
+@@ -46,7 +71,7 @@
+ #include <ctype.h>
+ // Android-changed: Fuchsia: Point to correct location of header. http://b/119426171
+ // #ifdef _ALLBSD_SOURCE
+-#if defined(_ALLBSD_SOURCE) && !defined(__Fuchsia__)
++#if defined(_ALLBSD_SOURCE) && !defined(__Fuchsia__) && !defined(__APPLE__)
+ #include <wait.h>
+ #else
+ #include <sys/wait.h>
+@@ -1054,6 +1079,8 @@ UNIXProcess_destroyProcess(JNIEnv *env, jobject junk, jint pid)
+     kill(pid, SIGTERM);
+ }
+ 
++#endif
++
+ static JNINativeMethod gMethods[] = {
+   NATIVE_METHOD(UNIXProcess, destroyProcess, "(I)V"),
+   NATIVE_METHOD(UNIXProcess, forkAndExec, "([B[BI[BI[B[IZ)I"),
+diff --git a/libcore/ojluni/src/main/native/linux_close.cpp b/libcore/ojluni/src/main/native/linux_close.cpp
+index f588d630ae1640ed593009575b2b4c434e241b1a..f8bbf4748d21b2f2bc22a6721a1603ca69ae2857 100644
+--- a/libcore/ojluni/src/main/native/linux_close.cpp
++++ b/libcore/ojluni/src/main/native/linux_close.cpp
+@@ -49,7 +49,10 @@ extern "C" {
+ // Android-changed: Bionic (and AsynchronousCloseMonitor) expects libcore to use
+ // __SIGRTMIN + 2, not __SIGRTMAX - 2
+ // Also use SIGRTMAX instead of __SIGRTMAX, which is not defined by musl.
+-#if !defined (__BIONIC__)
++#if defined(__APPLE__)
++// Darwin has no real-time signals; SIGIO matches OpenJDK's BSD port.
++static int sigWakeup = SIGIO;
++#elif !defined (__BIONIC__)
+ static int sigWakeup = (SIGRTMAX - 2);
+ #else
+ static int sigWakeup = (__SIGRTMIN + 2);
+diff --git a/system/core/libutils/include/utils/RWLock.h b/system/core/libutils/include/utils/RWLock.h
+index 64e370e3e28469497991cf189f2335c63c057d5e..d56a583eb89f7dbbe00ab5b667e802e7c57ebcee 100644
+--- a/system/core/libutils/include/utils/RWLock.h
++++ b/system/core/libutils/include/utils/RWLock.h
+@@ -25,7 +25,7 @@
+ #endif
+ 
+ #include <utils/Errors.h>
+-#include <utils/ThreadDefs.h>
++// RWLock uses pthread types directly; no Android graphics/thread-priority declarations.
+ 
+ // ---------------------------------------------------------------------------
+ namespace android {
+diff --git a/system/libbase/cmsg.cpp b/system/libbase/cmsg.cpp
+index 5a137c3f41cb2897abb5d663c7a0dd2e0f0aac04..b5fff5e631b6f171eea2b71f8faff4df9ec8e366 100644
+--- a/system/libbase/cmsg.cpp
++++ b/system/libbase/cmsg.cpp
+@@ -20,7 +20,9 @@
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <sys/socket.h>
++#if !defined(__APPLE__)
+ #include <sys/user.h>
++#endif
+ 
+ #include <memory>
+ 

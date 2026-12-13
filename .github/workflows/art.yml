@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fetches the pinned Android sources for ART and applies art/patches, so a
+# series that no longer applies fails here.
+name: art
+
+on:
+  push:
+    branches: [main]
+    paths: ['art/**', 'tools/fetch-art-sources.py', '.github/workflows/art.yml']
+  pull_request:
+    paths: ['art/**', 'tools/fetch-art-sources.py', '.github/workflows/art.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sources:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch sources and apply patches
+        run: python3 tools/fetch-art-sources.py fetch --out work/art-src
+      - name: Check the series round-trips
+        run: |
+          python3 tools/fetch-art-sources.py export
+          git diff --exit-code -- art/patches

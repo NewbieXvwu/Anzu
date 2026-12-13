@@ -1,0 +1,113 @@
+{
+  "comment": "Projects ART is built from. Revisions come from the build's manifest: tools/fetch-art-sources.py pin rewrites them. paths limits a project to those directories and files; without it the whole project is fetched.",
+  "branch": "aosp-android-latest-release",
+  "target": "aosp_cf_arm64_only_phone-userdebug",
+  "build": "17174557",
+  "projects": {
+    "art": {
+      "name": "platform/art",
+      "revision": "17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2"
+    },
+    "libcore": {
+      "paths": [
+        "luni/src/main/native",
+        "ojluni/src/main/native"
+      ],
+      "name": "platform/libcore",
+      "revision": "ede156937d5b3214b33b6089dcf908d3003262ad"
+    },
+    "libnativehelper": {
+      "name": "platform/libnativehelper",
+      "revision": "d4b8e830714808ebeb0fe57bb104fc3ce0da4842"
+    },
+    "system/libbase": {
+      "name": "platform/system/libbase",
+      "revision": "fb6ac5c11eca32643491c8132575f33418d7f545"
+    },
+    "system/logging": {
+      "name": "platform/system/logging",
+      "revision": "c9c510f8657ae7a57295409d3c24301122c4105b"
+    },
+    "system/libziparchive": {
+      "name": "platform/system/libziparchive",
+      "revision": "34d05374ccef9b94740886ba56a9c777dc757dc6"
+    },
+    "system/libprocinfo": {
+      "name": "platform/system/libprocinfo",
+      "revision": "54cf7af5bbd9ac8613fe5101e955a02855943f7e"
+    },
+    "system/core": {
+      "paths": [
+        "include",
+        "libcutils",
+        "libutils"
+      ],
+      "name": "platform/system/core",
+      "revision": "f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a"
+    },
+    "system/unwinding": {
+      "paths": [
+        "libunwindstack/include"
+      ],
+      "name": "platform/system/unwinding",
+      "revision": "fe6374ed3fc8b7f137f04063c1b3292ee77d29f7"
+    },
+    "external/cpu_features": {
+      "name": "platform/external/cpu_features",
+      "revision": "59d0938b02d34d5b18ceefcbaa1e2b883573cf30"
+    },
+    "external/dlmalloc": {
+      "name": "platform/external/dlmalloc",
+      "revision": "01a95ac67e502c00c9d546c3ccee2a00313f90ee"
+    },
+    "external/fmtlib": {
+      "name": "platform/external/fmtlib",
+      "revision": "5dee8ff258e6e40937ac6d2d09be79c55472fe66"
+    },
+    "external/lz4": {
+      "name": "platform/external/lz4",
+      "revision": "5dff566f16daaf3aac03d59aa8522087d9c1f991"
+    },
+    "external/lzma": {
+      "name": "platform/external/lzma",
+      "revision": "836ea7101b947aeaabc67bf5fd86dcafcc062c33"
+    },
+    "external/zlib": {
+      "name": "platform/external/zlib",
+      "revision": "e0436b83e21fce225a50a4c1327be6f7261d1076"
+    },
+    "external/expat": {
+      "name": "platform/external/expat",
+      "revision": "b08df6e614d20c06388692845ea0fc9769205413"
+    },
+    "external/fdlibm": {
+      "name": "platform/external/fdlibm",
+      "revision": "34840811850a2924f1fcc7eee23dde1193e39eb6"
+    },
+    "external/boringssl": {
+      "name": "platform/external/boringssl",
+      "revision": "6f172f68409721f9e895a6c48d19f021690abbb7"
+    },
+    "external/googletest": {
+      "paths": [
+        "googletest/include"
+      ],
+      "name": "platform/external/googletest",
+      "revision": "d4f8dfa84e60fc2e430fb5ab94e0f005f7732f44"
+    },
+    "external/icu": {
+      "paths": [
+        "android_icu4c",
+        "icu4c/source/Android.bp",
+        "icu4c/source/common",
+        "icu4c/source/i18n",
+        "icu4c/source/stubdata",
+        "libandroidicuinit",
+        "libicu",
+        "android_icu4j/libcore_bridge/src/native"
+      ],
+      "name": "platform/external/icu",
+      "revision": "1e7e33d3e9d275174ee05ff172ad48c88b710106"
+    }
+  }
+}

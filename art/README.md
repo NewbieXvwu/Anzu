@@ -1,0 +1,29 @@
+# ART on Darwin
+
+Anzu runs Android's runtime (ART) as a native Apple arm64 program. This
+directory holds what turns Android's own sources into that program.
+
+- `sources.json` pins the Android projects to one ci.android.com build.
+  `tools/fetch-art-sources.py pin` rewrites the revisions from that build's
+  manifest.
+- `patches/` is a `git format-patch` series applied on top of the pristine
+  sources. `tools/fetch-art-sources.py fetch` downloads the sources into
+  `work/art-src` and applies it; after editing commits there,
+  `tools/fetch-art-sources.py export` regenerates the series. Never edit a
+  patch by hand.
+- `darwin/` holds Darwin implementations that have no Android counterpart:
+  futexes, the fault handler, the palette, and libcore's Darwin adapters.
+
+The runtime keeps its managed heap in a 4 GiB window above the low 4 GiB
+that Darwin leaves unmapped, runs the switch interpreter only, and builds
+without a boot image.
+
+## Licence
+
+Android's sources and the patches to them are Apache-2.0, except libcore's
+`ojluni` natives, which are GPL-2.0 with the Classpath exception as in
+upstream Android. Each file in `darwin/` carries its own SPDX line.
+
+The patches and `darwin/` are ported from
+[art-darwin](https://github.com/tiann/art-darwin) (Apache-2.0,
+Copyright 2026 ART on Apple contributors) to Android 17; see `NOTICE`.

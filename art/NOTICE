@@ -1,0 +1,12 @@
+This directory contains work derived from art-darwin
+(https://github.com/tiann/art-darwin):
+
+  ART on Apple laboratory
+  Copyright 2026 ART on Apple contributors
+  Licensed under the Apache License, Version 2.0
+
+The patches in patches/ and the files in darwin/ were ported to Android 17
+and modified for Anzu. They patch, or build alongside, sources from the
+Android Open Source Project, Copyright The Android Open Source Project,
+licensed under the Apache License, Version 2.0, unless a file states
+otherwise.
