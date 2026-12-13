@@ -19,7 +19,8 @@ system image running in the Android Emulator on the Mac.
 
 1. Done: XNU does not keep a value user code writes to `tpidr_el0`
    ([thread pointer](thread-pointer.md)), so every access is rewritten.
-   Still open: whether `tpidr2_el0` works on a Mac with SME.
+   XNU does keep `tpidr2_el0` per thread on an SME Mac, measured on macOS 27
+   ([thread pointer](thread-pointer.md)).
 2. A static arm64 test program built against bionic (NDK, `-static`), so the
    first target is small and known. The image's own static programs
    (`overlay_remounter`, `snapuserd`) and `linker64` follow.
