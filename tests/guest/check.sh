@@ -14,6 +14,6 @@ for name in hello bionic; do
 done
 runner=$(mktemp)
 trap 'rm -f "$runner"' EXIT
-printf '#!/bin/sh\np=$1; shift; exec "%s" run "$p.anzu" "$@"\n' "$anzu" > "$runner"
+printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run "$p.anzu" "$@"\n' "$anzu" > "$runner"
 chmod +x "$runner"
 "$here/run.sh" "$dir" "$runner"
