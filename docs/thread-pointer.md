@@ -27,7 +27,7 @@ writes to `TPIDR_EL0` is lost:
 
 A new thread and a fork child start with the CPU data, not their creator's
 value. Darwin's libraries (malloc, pthread mutexes, `os_unfair_lock`,
-`dispatch_sync`, Accelerate) do not write the register, but they read it:
+`dispatch_sync`, Accelerate) do not write the register, but malloc reads it:
 on an M5 Pro, macOS 27's malloc crashes when the CPU field holds a CPU
 number that does not exist (4095), though not on a three-CPU macOS 27
 virtual machine. A guest value must never be left in `TPIDR_EL0`.
