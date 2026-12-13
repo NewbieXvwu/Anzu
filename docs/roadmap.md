@@ -30,4 +30,4 @@ Done. The [loader](loader.md) rewrites every `svc` and `tpidr_el0` access
 the `guest` workflow translates, signs and runs three test programs on
 macOS 15 and 26: a freestanding one, the same as a static PIE, and a bionic
 `-static` one using stdio, TLS and malloc. The `tpidr2_el0` path (`--tp sme`)
-is checked on a Mac with SME; CI runners have none.
+still needs a run on a Mac with SME; CI runners have none.
