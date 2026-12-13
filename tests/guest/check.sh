@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 dir=$2
 shift 2
-for name in hello hello-pie bionic files; do
+for name in hello hello-pie bionic files signals; do
     "$anzu" translate "$@" "$dir/$name" -o "$dir/$name.anzu"
     codesign -s - -f "$dir/$name.anzu"
 done

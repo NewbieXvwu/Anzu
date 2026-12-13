@@ -36,7 +36,7 @@ trap 'rm -f "$runner"; cleanup' EXIT
 if [ -n "${GUEST_COMMANDS:-}" ]; then
     cat > "$runner" <<EOS
 #!/bin/sh
-exec $sudo chroot "$root" "/qemu$qemu" -p 16384 "\$@"
+exec $sudo env QEMU_PAGESIZE=16384 chroot "$root" "/qemu$qemu" -p 16384 "\$@"
 EOS
     chmod +x "$runner"
     exec "$here/commands.sh" "$dir" "$runner"

@@ -12,6 +12,13 @@
 //! [thread pointer]: https://github.com/NewbieXvwu/anzu/blob/main/docs/thread-pointer.md
 
 use std::arch::global_asm;
+use std::sync::atomic::AtomicU32;
+
+/// Set while runtime code runs on the guest thread: from system-call entry
+/// until the guest's thread pointer is back, and before the program starts.
+/// The signal handler reads it to tell guest code from host code.
+#[unsafe(no_mangle)]
+pub static ANZU_IN_HOST: AtomicU32 = AtomicU32::new(1);
 
 /// The registers of a guest at a system call, as the entry saves them.
 #[repr(C)]
@@ -22,7 +29,7 @@ pub struct Frame {
     pub fpsr: u64,
     pub fpcr: u64,
     pub tpidr2: u64,
-    _pad: u64,
+    pub pad: u64,
     pub q: [u128; 32],
 }
 
@@ -75,6 +82,10 @@ global_asm!(
 \name:
     sub sp, sp, #800
     ANZU_SAVE_RESTORE stp
+    adrp x9, {in_host}@PAGE
+    add x9, x9, {in_host}@PAGEOFF
+    mov w10, #1
+    str w10, [x9]
     str x29, [sp, #232]
     mrs x9, nzcv
     stp x30, x9, [sp, #240]
@@ -96,6 +107,9 @@ global_asm!(
     .if \sme
     msr S3_3_C13_C0_5, x9
     .endif
+    adrp x9, {in_host}@PAGE
+    add x9, x9, {in_host}@PAGEOFF
+    str wzr, [x9]
     ldp x9, x10, [sp, #256]
     msr fpsr, x9
     msr fpcr, x10
@@ -116,6 +130,9 @@ global_asm!(
     .globl _anzu_enter
     .p2align 2
 _anzu_enter:
+    adrp x4, {in_host}@PAGE
+    add x4, x4, {in_host}@PAGEOFF
+    str wzr, [x4]
     cbz x3, 1f
     msr S3_3_C13_C0_5, x2
 1:
@@ -152,20 +169,46 @@ _anzu_enter:
     mov x30, xzr
     msr nzcv, xzr
     br x16
+
+    // The runtime's SIGTRAP handler recognises this instruction and
+    // resumes the context the runtime left for it (see signal.rs).
+    .globl _anzu_switch_trap
+    .p2align 2
+_anzu_switch_trap:
+    brk #0xa27
+
+    // Signal restorers for actions without SA_RESTORER: rt_sigreturn
+    // through the system-call entry, entered as a stub would.
+    .globl _anzu_restore_rt
+    .p2align 2
+_anzu_restore_rt:
+    stp x16, x30, [sp, #-16]!
+    mov x8, #139
+    bl _anzu_syscall_entry
+    brk #0xa28
+
+    .globl _anzu_restore_rt_sme
+    .p2align 2
+_anzu_restore_rt_sme:
+    stp x16, x30, [sp, #-16]!
+    mov x8, #139
+    bl _anzu_syscall_entry_sme
+    brk #0xa28
 "#,
     dispatch = sym anzu_syscall_dispatch,
+    in_host = sym ANZU_IN_HOST,
 );
 
 unsafe extern "C" {
     pub fn anzu_syscall_entry();
     pub fn anzu_syscall_entry_sme();
     pub fn anzu_enter(entry: u64, sp: u64, tp: u64, sme: u64) -> !;
+    pub fn anzu_switch_trap() -> !;
+    pub fn anzu_restore_rt();
+    pub fn anzu_restore_rt_sme();
 }
 
 /// Called by the system-call entry with the guest's registers.
 extern "C" fn anzu_syscall_dispatch(frame: &mut Frame) {
-    let args = [
-        frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
-    ];
-    frame.x[0] = super::syscall::dispatch(frame.x[8] as u32, args) as u64;
+    super::signal::syscall(frame);
 }

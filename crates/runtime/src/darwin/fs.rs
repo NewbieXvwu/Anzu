@@ -36,11 +36,12 @@ struct Fs {
 
 static FS: Mutex<Option<Fs>> = Mutex::new(None);
 
-/// Makes `root` the guest's file system; `exe` is the program's guest path.
-pub fn init(root: Root, exe: String) {
+/// Makes `root` the guest's file system; `exe` is the program's guest path
+/// and `cwd` its working directory.
+pub fn init(root: Root, exe: String, cwd: String) {
     *FS.lock().unwrap() = Some(Fs {
         root,
-        cwd: "/".to_owned(),
+        cwd,
         exe,
         paths: HashMap::new(),
         dirs: HashMap::new(),
@@ -55,6 +56,20 @@ pub fn guest_path(fd: i32) -> Option<String> {
 /// Resolves an absolute guest path, following every link.
 pub fn resolve(path: &str) -> Result<crate::vfs::Resolved, i64> {
     with(|fs| fs.root.resolve("/", path, true))
+}
+
+/// Resolves a guest path relative to the working directory, following
+/// every link.
+pub fn resolve_cwd(path: &str) -> Result<crate::vfs::Resolved, i64> {
+    with(|fs| match fs.target(AT_FDCWD, path, true)? {
+        Target::File(r) => Ok(r),
+        _ => Err(EACCES),
+    })
+}
+
+/// The guest's working directory.
+pub fn cwd() -> String {
+    with(|fs| fs.cwd.clone())
 }
 
 fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {

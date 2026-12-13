@@ -10,8 +10,13 @@
 //! - `anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]`
 //!   translates every arm64 program and library under ROOT (or under the
 //!   given paths inside it) into `OUT/elf/PATH` and `OUT/image/PATH.anzu`.
-//! - `anzu run [--root DIR [--translated OUT]] IMAGE [ARGS...]` runs a signed
-//!   image (Apple hosts only).
+//! - `anzu run [--root DIR [--translated OUT]] [--strace] IMAGE [ARGS...]`
+//!   runs a signed image (Apple hosts only). With `--translated`, IMAGE is
+//!   the program's guest path. The guest's environment comes from
+//!   `ANZU_GUEST_ENV` (entries separated by `:`), or is anzu's own with
+//!   `--inherit-env`. `execve` in the guest runs anzu again with
+//!   `--cwd DIR`, `--sigmask HEX`, `--sigign HEX`, `--inherit-env` and
+//!   `--argv0 NAME` to carry the process's state over.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,7 +27,7 @@ use anzu_elf::{ElfReport, Linkage};
 const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...
        anzu translate [--tp stub|sme] ELF -o IMAGE [--elf GUEST]
        anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]
-       anzu run [--root DIR [--translated OUT]] IMAGE [ARGS...]";
+       anzu run [--root DIR [--translated OUT]] [--strace] IMAGE [ARGS...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -173,43 +178,99 @@ fn translate_tree(
 fn run(mut args: &[String]) -> String {
     let mut root = None;
     let mut translated = None;
+    let mut cwd = None;
+    let mut sigmask = 0;
+    let mut sigign = None;
+    let mut inherit_env = false;
+    let mut strace = std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1");
+    let mut argv0 = None;
     loop {
-        let slot = match args.first().map(String::as_str) {
-            Some("--root") => &mut root,
-            Some("--translated") => &mut translated,
+        let flag = match args.first().map(String::as_str) {
+            Some(f @ ("--inherit-env" | "--strace")) => f,
+            Some(f) if f.starts_with("--") => f,
             _ => break,
         };
-        let Some(dir) = args.get(1) else {
+        if flag == "--inherit-env" || flag == "--strace" {
+            if flag == "--strace" {
+                strace = true;
+            } else {
+                inherit_env = true;
+            }
+            args = &args[1..];
+            continue;
+        }
+        let Some(value) = args.get(1) else {
             return USAGE.into();
         };
-        *slot = match std::fs::canonicalize(dir) {
-            Ok(p) => Some(p),
-            Err(e) => return format!("{dir}: {e}"),
-        };
+        let hex = |v: &str| u64::from_str_radix(v, 16).map_err(|e| format!("{flag} {v}: {e}"));
+        match flag {
+            "--root" | "--translated" => {
+                let p = match std::fs::canonicalize(value) {
+                    Ok(p) => p,
+                    Err(e) => return format!("{value}: {e}"),
+                };
+                if flag == "--root" {
+                    root = Some(p);
+                } else {
+                    translated = Some(p);
+                }
+            }
+            "--cwd" => cwd = Some(value.clone()),
+            "--argv0" => argv0 = Some(value.clone()),
+            "--sigmask" => match hex(value) {
+                Ok(v) => sigmask = v,
+                Err(e) => return e,
+            },
+            "--sigign" => match hex(value) {
+                Ok(v) => sigign = Some(v),
+                Err(e) => return e,
+            },
+            _ => return USAGE.into(),
+        }
         args = &args[2..];
     }
     let Some(program) = args.first() else {
         return USAGE.into();
     };
-    anzu_runtime::darwin::set_strace(std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1"));
-    // The guest's argv[0] is the guest path with --translated, else the
-    // image name without the .anzu suffix.
+    anzu_runtime::darwin::set_strace(strace);
+    // The guest's argv[0] is --argv0, else the guest path with
+    // --translated, else the image name without the .anzu suffix.
     let mut argv: Vec<String> = args.to_vec();
-    if translated.is_none() {
+    if let Some(a) = argv0 {
+        argv[0] = a;
+    } else if translated.is_none() {
         argv[0] = Path::new(program)
             .file_name()
             .map(|n| n.to_string_lossy().trim_end_matches(".anzu").to_string())
             .unwrap_or_default();
     }
-    let env: Vec<String> = std::env::var("ANZU_GUEST_ENV")
-        .map(|e| {
-            e.split(':')
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    match anzu_runtime::darwin::run(program, &argv, &env, root.as_deref(), translated.as_deref()) {
+    let env: Vec<String> = if inherit_env {
+        std::env::vars_os()
+            .map(|(k, v)| {
+                let mut e = k;
+                e.push("=");
+                e.push(v);
+                e.to_string_lossy().into_owned()
+            })
+            .collect()
+    } else {
+        std::env::var("ANZU_GUEST_ENV")
+            .map(|e| {
+                e.split(':')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let opts = anzu_runtime::darwin::Options {
+        root: root.as_deref(),
+        translated: translated.as_deref(),
+        cwd,
+        sigmask,
+        sigign,
+    };
+    match anzu_runtime::darwin::run(program, &argv, &env, &opts) {
         Ok(never) => match never {},
         Err(e) => e,
     }

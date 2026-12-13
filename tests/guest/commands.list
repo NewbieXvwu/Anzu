@@ -13,3 +13,13 @@
 /system/bin/toybox stat -c %s /data/local/tmp/lines.txt
 /system/bin/toybox ls /data/local/tmp/missing
 /system/bin/sh -c 'echo shell; x=4; echo $((x * 2))'
+/system/bin/sh -c 'PATH=/system/bin; echo piped | cat'
+/system/bin/sh -c 'PATH=/system/bin; seq 5 | sort -r | head -n 2'
+/system/bin/sh -c 'PATH=/system/bin; x=$(echo sub); echo "got $x"'
+/system/bin/sh -c 'PATH=/system/bin; ls /data/local/tmp/missing 2>/dev/null; echo "status $?"'
+/system/bin/sh -c '(exit 3); echo "subshell $?"'
+/system/bin/sh -c 'trap "echo trapped" USR1; kill -USR1 $$; echo after'
+/system/bin/sh -c 'PATH=/system/bin; sleep 0.1 & wait $!; echo "waited $?"'
+/system/bin/sh -c 'PATH=/system/bin; sh -c "kill -TERM \$\$"; echo "killed $?"'
+/system/bin/sh -c '/data/local/tmp/script.sh arg'
+/system/bin/sh -c 'cd /data/local/tmp && /system/bin/cat lines.txt | /system/bin/wc -l'

@@ -4,6 +4,8 @@
 
 mod entry;
 mod fs;
+mod process;
+mod signal;
 mod syscall;
 mod translated;
 mod vm;
@@ -276,28 +278,47 @@ fn host_regions() -> String {
     out
 }
 
+/// How to run a program.
+#[derive(Default)]
+pub struct Options<'a> {
+    /// The guest's `/`; the host's own `/` when `None`.
+    pub root: Option<&'a Path>,
+    /// The output of `anzu translate --tree` for that root. With it, the
+    /// program path is a guest path and the files it loads come from there.
+    pub translated: Option<&'a Path>,
+    /// The guest's working directory (`/` when `None`).
+    pub cwd: Option<String>,
+    /// The signal mask the program starts with.
+    pub sigmask: u64,
+    /// The signals it starts ignoring; when `None`, those the host ignores.
+    pub sigign: Option<u64>,
+}
+
 /// Loads the image at `path` and runs it with `args` (the first is the
-/// program's own name) and `env`, with `root` as the guest's `/` (the
-/// host's own `/` when `None`). With `translated`, the output of
-/// `anzu translate --tree` for that root, `path` is the program's guest
-/// path, and the files it loads come from there. Returns only on failure.
+/// program's own name) and `env`. Returns only on failure.
 pub fn run(
     path: &str,
     args: &[String],
     env: &[String],
-    root: Option<&Path>,
-    translated: Option<&Path>,
+    opts: &Options,
 ) -> Result<std::convert::Infallible, String> {
-    let root = Root::new(
-        root.unwrap_or(Path::new("/")),
-        translated.map(|t| t.join("elf")),
-    );
-    let exe = match args.first() {
-        Some(a) if a.starts_with('/') => a.clone(),
-        Some(a) => format!("/{a}"),
-        None => String::from("/"),
+    let translated = opts.translated;
+    let root_dir = opts.root.unwrap_or(Path::new("/"));
+    let root = Root::new(root_dir, translated.map(|t| t.join("elf")));
+    let exe = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
     };
-    fs::init(root, exe.clone());
+    fs::init(root, exe, opts.cwd.clone().unwrap_or_else(|| "/".into()));
+    process::set_exec(process::Exec {
+        exe: std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| format!("finding the anzu executable: {e}"))?,
+        root: root_dir.to_owned(),
+        translated: translated.map(Path::to_owned),
+        strace: syscall::strace(),
+    });
     if let Some(t) = translated {
         translated::set_dir(t);
     }
@@ -339,6 +360,7 @@ pub fn run(
         entry::anzu_syscall_entry as *const () as u64
     };
     translated::set_slots([entry_fn, 8 * key as u64]);
+    signal::init(opts.sigmask, opts.sigign, sme)?;
 
     let loaded = map_image(&program)?;
     let info = loaded.image.info.clone();

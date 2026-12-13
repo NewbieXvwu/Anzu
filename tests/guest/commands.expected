@@ -46,3 +46,25 @@ $ /system/bin/toybox ls /data/local/tmp/missing
 $ /system/bin/sh -c 'echo shell; x=4; echo $((x * 2))'
 shell
 8
+$ /system/bin/sh -c 'PATH=/system/bin; echo piped | cat'
+piped
+$ /system/bin/sh -c 'PATH=/system/bin; seq 5 | sort -r | head -n 2'
+5
+4
+$ /system/bin/sh -c 'PATH=/system/bin; x=$(echo sub); echo "got $x"'
+got sub
+$ /system/bin/sh -c 'PATH=/system/bin; ls /data/local/tmp/missing 2>/dev/null; echo "status $?"'
+status 1
+$ /system/bin/sh -c '(exit 3); echo "subshell $?"'
+subshell 3
+$ /system/bin/sh -c 'trap "echo trapped" USR1; kill -USR1 $$; echo after'
+trapped
+after
+$ /system/bin/sh -c 'PATH=/system/bin; sleep 0.1 & wait $!; echo "waited $?"'
+waited 0
+$ /system/bin/sh -c 'PATH=/system/bin; sh -c "kill -TERM \$\$"; echo "killed $?"'
+killed 143
+$ /system/bin/sh -c '/data/local/tmp/script.sh arg'
+script /data/local/tmp/script.sh got arg
+$ /system/bin/sh -c 'cd /data/local/tmp && /system/bin/cat lines.txt | /system/bin/wc -l'
+3
