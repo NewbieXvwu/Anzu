@@ -25,6 +25,10 @@ target_link_libraries(art_disassembler PUBLIC art_config art_codegen_arm64 vixl)
 
 bp_sources(compiler_sources art/compiler libart-compiler-defaults codegen.arm64)
 list(FILTER compiler_sources EXCLUDE REGEX "^:")
+# arm64 shares these with the 32-bit backend, which Android.bp lists them under.
+list(APPEND compiler_sources
+  ${AOSP_ROOT}/art/compiler/optimizing/instruction_simplifier_shared.cc
+  ${AOSP_ROOT}/art/compiler/optimizing/nodes_shared.cc)
 art_enum_source(compiler_enums art/compiler art_compiler_operator_srcs)
 add_library(art_compiler STATIC ${compiler_sources} ${compiler_enums})
 add_dependencies(art_compiler art_asm_header)
@@ -33,6 +37,7 @@ target_link_libraries(art_compiler PUBLIC art_config art_codegen_arm64 art_disas
 
 bp_sources(dex2oat_lib_sources art/dex2oat libart-dex2oat-defaults codegen.arm64)
 list(FILTER dex2oat_lib_sources EXCLUDE REGEX "^:")
+list(APPEND dex2oat_lib_sources ${AOSP_ROOT}/art/dex2oat/linker/arm/relative_patcher_arm_base.cc)
 art_enum_source(dex2oat_enums art/dex2oat art_dex2oat_operator_srcs)
 add_library(art_dex2oat STATIC ${dex2oat_lib_sources} ${dex2oat_enums})
 add_dependencies(art_dex2oat art_asm_header)
