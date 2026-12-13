@@ -155,6 +155,19 @@ fn futex(addr: u64, op: u64, val: u64) -> i64 {
     }
 }
 
+fn prctl(option: u64) -> i64 {
+    // linux/prctl.h
+    const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
+    const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
+    match option {
+        // Darwin's system calls reject tagged pointers with EFAULT, so the
+        // guest gets no tagged-address ABI and bionic leaves pointers plain.
+        PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => -EINVAL,
+        // Naming mappings and the like: accepted and ignored for now.
+        _ => 0,
+    }
+}
+
 fn sched_getaffinity(len: u64, mask: u64) -> i64 {
     // Linux returns the kernel's cpumask size; one u64 covers any Apple chip.
     if len < 8 {
@@ -315,7 +328,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::FUTEX => futex(a[0], a[1], a[2]),
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
-            nr::PRCTL => 0,
+            nr::PRCTL => prctl(a[0]),
             nr::IOCTL => -ENOTTY,
             nr::OPENAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::NEWFSTATAT => {
                 -ENOENT
