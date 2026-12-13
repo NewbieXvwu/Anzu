@@ -16,17 +16,21 @@ signed Mach-O, and ART runs natively. Read before changing anything:
 
 Two kinds of agent work here, and they hand off through this repository.
 
+- **Cloud agents** (a Linux machine, plus GitHub Actions' arm64 macOS
+  runners): research, design documents, host-neutral Rust, image unpacking,
+  and Darwin work that runs unattended. A macOS job in CI can build and run
+  Mach-O output, macOS tests and Xcode command-line builds, so a cloud agent
+  checks Darwin behaviour by adding or extending a CI job and reading its
+  result.
 - **Local agent on the owner's Mac** (Claude Code with Xcode, the Android
-  Emulator and Apple hardware): everything that needs Darwin. Building and
-  running art-darwin and the runtime on macOS, Mach-O signing and loading,
-  the iOS app, and differential tests against the emulator.
-- **Cloud agents** (Linux, no Apple tools): research, design documents,
-  host-neutral Rust (ELF analysis, the ELF → Mach-O writer and its unit tests,
-  runtime logic that does not touch the host), image unpacking and CI.
+  Emulator and Apple hardware): what CI cannot do. Physical iPhones and iPads,
+  interactive Xcode and debugging, fast edit-run loops, the Android Emulator
+  as a differential-testing reference, and anything that needs a signing
+  identity.
 
-A cloud agent never claims Darwin behaviour it could not run. When a change
-needs checking on the Mac, it says so in the pull request, with the exact
-command to run. A local agent records what it measured on the Mac in the
+A cloud agent never claims Darwin behaviour it did not see run, in CI or
+reported from the Mac. When a change needs checking on the Mac, it says so in
+the pull request, with the exact command to run. A local agent records what it measured on the Mac in the
 document that owns the topic, not in a log.
 
 ## Build and test
@@ -37,7 +41,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same on Linux. Code must stay warning-free under those flags.
+CI runs the same on Linux and on arm64 macOS. Code must stay warning-free
+under those flags.
 
 `tools/fetch-system-image.py` unpacks the development image into `work/`
 (ignored). `cargo run -p anzu-cli -- elf --syscalls work/images/*/rootfs`
