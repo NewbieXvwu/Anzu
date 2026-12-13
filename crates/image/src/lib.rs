@@ -262,8 +262,10 @@ pub fn write(info: &Info, segments: &[Segment]) -> Result<Vec<u8>, Error> {
     // LC_SYMTAB, LC_DYSYMTAB, LC_BUILD_VERSION, LC_UUID.
     let ncmds = segments.len() as u32 + 6;
     let sizeofcmds = (72 + 80) + 72 * (segments.len() as u32 + 1) + 24 + 80 + 24 + 24;
-    let info_off = (32 + sizeofcmds as u64).next_multiple_of(16);
-    if info_off + INFO_SIZE as u64 > GUEST_OFFSET {
+    // The record sits at the end of the header page: codesign inserts
+    // LC_CODE_SIGNATURE into the free space right after the load commands.
+    let info_off = GUEST_OFFSET - INFO_SIZE as u64;
+    if 32 + sizeofcmds as u64 + 256 > info_off {
         return Err(Error::Format("too many segments"));
     }
 
@@ -504,6 +506,12 @@ mod tests {
         let image = read(&file).unwrap();
         assert_eq!(image.info, info);
         assert_eq!(image.code_signature, None);
+
+        // codesign writes LC_CODE_SIGNATURE right after the load commands.
+        let mut signed = file.clone();
+        let end = 32 + u32::from_le_bytes(signed[20..24].try_into().unwrap()) as usize;
+        signed[end..end + 16].fill(0x5a);
+        assert_eq!(read(&signed).unwrap().info, info);
         let names: Vec<_> = image.segments.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["__ELF0", "__ELF1", "__ANZU_DATA"]);
         let s1 = &image.segments[1];
