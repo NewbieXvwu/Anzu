@@ -91,6 +91,7 @@ executable pages from signed images.
   `PT_INTERP` the way Linux does and enters the interpreter with `AT_BASE`
   set; a static program is entered directly. Every image of one run uses
   the program's thread-pointer mode.
-- **Test.** `tests/guest/mini-root.sh` copies `linker64` and bionic out of an
-  unpacked system image; `tests/guest/check-dynamic.sh` runs
-  `tests/guest/dynamic.c` from there.
+- **Test.** `tests/guest/mini-root.sh` copies `linker64`, bionic, `toybox`
+  and `sh` with their libraries out of an unpacked system image;
+  `tests/guest/check-root.sh` runs `tests/guest/dynamic.c` and
+  `tests/guest/commands.list` from there.

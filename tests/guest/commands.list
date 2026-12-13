@@ -1,0 +1,15 @@
+/system/bin/toybox echo hello from toybox
+/system/bin/echo through a symbolic link
+/system/bin/cat /data/local/tmp/lines.txt
+/system/bin/toybox wc -l /data/local/tmp/lines.txt
+/system/bin/toybox sort -r /data/local/tmp/lines.txt
+/system/bin/toybox sha256sum /data/local/tmp/lines.txt
+/system/bin/ls /system/lib64
+/system/bin/toybox seq 3
+/system/bin/toybox basename /a/b/c.txt .txt
+/system/bin/toybox printf '%s-%d\n' x 42
+/system/bin/toybox readlink /system/lib64/libc.so
+/system/bin/toybox readlink -f /system/lib64/libc.so
+/system/bin/toybox stat -c %s /data/local/tmp/lines.txt
+/system/bin/toybox ls /data/local/tmp/missing
+/system/bin/sh -c 'echo shell; x=4; echo $((x * 2))'

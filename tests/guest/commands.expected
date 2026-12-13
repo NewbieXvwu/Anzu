@@ -1,0 +1,48 @@
+$ /system/bin/toybox echo hello from toybox
+hello from toybox
+$ /system/bin/echo through a symbolic link
+through a symbolic link
+$ /system/bin/cat /data/local/tmp/lines.txt
+one
+two
+three
+$ /system/bin/toybox wc -l /data/local/tmp/lines.txt
+3 /data/local/tmp/lines.txt
+$ /system/bin/toybox sort -r /data/local/tmp/lines.txt
+two
+three
+one
+$ /system/bin/toybox sha256sum /data/local/tmp/lines.txt
+b6285c57e8797db5d4c51c80d6f11938afda9b11c6a003549709189e9b4b92a2  /data/local/tmp/lines.txt
+$ /system/bin/ls /system/lib64
+ld-android.so
+libc++.so
+libc.so
+libcrypto.so
+libdl.so
+libdl_android.so
+liblog.so
+libm.so
+libpackagelistparser.so
+libpcre2.so
+libselinux.so
+libz.so
+$ /system/bin/toybox seq 3
+1
+2
+3
+$ /system/bin/toybox basename /a/b/c.txt .txt
+c
+$ /system/bin/toybox printf '%s-%d\n' x 42
+x-42
+$ /system/bin/toybox readlink /system/lib64/libc.so
+/apex/com.android.runtime/lib64/bionic/libc.so
+$ /system/bin/toybox readlink -f /system/lib64/libc.so
+/apex/com.android.runtime/lib64/bionic/libc.so
+$ /system/bin/toybox stat -c %s /data/local/tmp/lines.txt
+14
+$ /system/bin/toybox ls /data/local/tmp/missing
+[exit 1]
+$ /system/bin/sh -c 'echo shell; x=4; echo $((x * 2))'
+shell
+8

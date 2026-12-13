@@ -1,16 +1,62 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copies what a dynamically linked bionic program needs out of an unpacked
-# system image (tools/fetch-system-image.py) into a small guest root.
+# Copies what the guest tests need out of an unpacked system image
+# (tools/fetch-system-image.py) into a small guest root: linker64, the
+# runtime APEX, the programs below and every library they need.
 #   tests/guest/mini-root.sh ROOTFS OUT
-# Nothing under OUT may be committed: the image is not redistributable.
+# READELF names a readelf (default: readelf). Nothing under OUT may be
+# committed: the image is not redistributable.
 set -eu
 src=$1
 out=$2
-mkdir -p "$out/apex" "$out/system/bin" "$out/system/lib64" "$out/data/local/tmp"
+readelf=${READELF:-readelf}
+programs="system/bin/toybox system/bin/sh"
+mkdir -p "$out/apex" "$out/system/bin" "$out/system/lib64" "$out/data/local/tmp" \
+    "$out/etc"
 cp -a "$src/apex/com.android.runtime" "$out/apex/"
 cp -a "$src/system/bin/linker64" "$out/system/bin/"
+printf 'one\ntwo\nthree\n' > "$out/data/local/tmp/lines.txt"
+# Copies one path, and the file a symbolic link names inside the image;
+# sets $file to the path of that file.
+copy() {
+    p=$1
+    while :; do
+        file=$p
+        if [ ! -e "$out/$p" ] && [ ! -L "$out/$p" ]; then
+            mkdir -p "$out/$(dirname "$p")"
+            cp -a "$src/$p" "$out/$p"
+        fi
+        [ -L "$src/$p" ] || return 0
+        t=$(readlink "$src/$p")
+        case "$t" in
+            /*) p=${t#/} ;;
+            *) p=$(dirname "$p")/$t ;;
+        esac
+    done
+}
+todo="$programs"
 for lib in ld-android libc libdl libdl_android libm; do
-    cp -a "$src/system/lib64/$lib.so" "$out/system/lib64/"
+    todo="$todo system/lib64/$lib.so"
+done
+seen=" "
+while [ -n "$todo" ]; do
+    set -- $todo
+    p=$1
+    shift
+    todo="$*"
+    case "$seen" in *" $p "*) continue ;; esac
+    seen="$seen$p "
+    copy "$p"
+    for n in $("$readelf" -dW "$src/$file" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+        if [ -e "$src/system/lib64/$n" ] || [ -L "$src/system/lib64/$n" ]; then
+            todo="$todo system/lib64/$n"
+        else
+            echo "$p needs $n, which is not in system/lib64" >&2
+            exit 1
+        fi
+    done
+done
+for applet in ls cat echo; do
+    ln -sf toybox "$out/system/bin/$applet"
 done
 echo "$out: $(du -sh "$out" | cut -f1)"
