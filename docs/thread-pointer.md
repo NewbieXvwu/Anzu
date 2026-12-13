@@ -35,10 +35,23 @@ On CPUs with SME (Apple M4 and later), XNU saves and restores `TPIDR2_EL0`
 per thread on every context switch
 ([pcb.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/arm64/pcb.c#L292),
 `machine_switch_matrix_context`). If user code can write it, the translator
-could replace each `TPIDR_EL0` access one for one on such CPUs. Under the SME
-ABI a non-zero `TPIDR2_EL0` means a pending lazy save of ZA, so the guest
-value would have to be cleared whenever host code that may use SME runs. Not
-yet measured: it needs SME hardware.
+could replace each `TPIDR_EL0` access one for one on such CPUs.
+
+The SME ABI already owns the register, though
+([AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst),
+"ZA lazy saving"): a non-zero `TPIDR2_EL0` points at a lazy-save block, and
+whenever ZA is off it must be zero. Code that turns ZA on first commits the
+pending save: compiler-rt's
+[`__arm_tpidr2_save`](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/aarch64/sme-abi.S)
+reads 16 bytes at that address and aborts if its reserved bytes are not
+zero, and `__arm_za_disable` then writes zero. So host code that may use ZA,
+Accelerate's BLAS on SME CPUs among it, must never run with a guest value in
+`TPIDR2_EL0`: the runtime would clear it on every guest-to-host transition
+and restore it on the way back, and guest code built for SME could not run.
+XNU's signal delivery neither saves nor clears it
+([unix_signal.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/dev/arm/unix_signal.c)),
+so a signal handler that reaches such host code needs the same care. None of
+this is measured yet: it needs SME hardware.
 
 ## Evidence and limits
 
