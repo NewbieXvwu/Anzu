@@ -3,11 +3,11 @@ From: anzu <anzu@localhost>
 Subject: [PATCH] art: keep the managed heap in a window above 4 GiB
 
 Darwin keeps the low 4 GiB of an arm64 process unmapped, so ART's 32-bit
-heap references cannot be raw addresses there. Reserve one 4 GiB window
-at startup and store references, and the 32-bit ArtMethod and ArtField
-array pointers in mirror::Class, as offsets from its base. Every request
-for low-4 GiB memory is served from the window, which is kept reserved
-PROT_NONE so no other mapping lands in a hole.
+heap references cannot be raw addresses there. Reserve one 4 GiB window,
+aligned to its size, at startup and store references, and the 32-bit
+ArtMethod and ArtField array pointers in mirror::Class, as offsets from its
+base. Every request for low-4 GiB memory is served from the window, which
+is kept reserved PROT_NONE so no other mapping lands in a hole.
 
 Ported to Android 17 from art-darwin's high-heap patches
 (https://github.com/tiann/art-darwin, Apache-2.0), adding the sites
@@ -16,7 +16,7 @@ value-class comparison, local reference sentinels and the Class
 methods_/fields_ words.
 ---
  art/libartbase/base/heap_reference.h          |  73 +++++++
- art/libartbase/base/mem_map.cc                | 178 +++++++++++++++++-
+ art/libartbase/base/mem_map.cc                | 191 +++++++++++++++++-
  art/libartbase/base/mem_map.h                 |   9 +
  art/runtime/class_table-inl.h                 |   4 +-
  .../quick/quick_trampoline_entrypoints.cc     |   4 +-
@@ -45,7 +45,7 @@ methods_/fields_ words.
  art/runtime/quick_exception_handler.cc        |   2 +-
  art/runtime/runtime.cc                        |   2 +-
  art/runtime/stack.cc                          |  14 +-
- 30 files changed, 336 insertions(+), 81 deletions(-)
+ 30 files changed, 349 insertions(+), 81 deletions(-)
  create mode 100644 art/libartbase/base/heap_reference.h
 
 diff --git a/art/libartbase/base/heap_reference.h b/art/libartbase/base/heap_reference.h
@@ -128,7 +128,7 @@ index 0000000000000000000000000000000000000000..0b2cceef9cd8860dda565d23fbf11e9e
 +
 +#endif  // ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
 diff --git a/art/libartbase/base/mem_map.cc b/art/libartbase/base/mem_map.cc
-index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e337e999d57 100644
+index d4f0049c149253101175d354ad299b1ce2a3ceed..edce9871f751307ef14c6ae4a3a8f9a9daf8f078 100644
 --- a/art/libartbase/base/mem_map.cc
 +++ b/art/libartbase/base/mem_map.cc
 @@ -18,6 +18,7 @@
@@ -147,7 +147,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
  #include "logging.h"  // For VLOG_IS_ON.
  #include "memory_tool.h"
  #include "mman.h"  // For the PROT_* and MAP_* constants.
-@@ -94,6 +96,160 @@ std::mutex* MemMap::mem_maps_lock_ = nullptr;
+@@ -94,6 +96,173 @@ std::mutex* MemMap::mem_maps_lock_ = nullptr;
  size_t MemMap::page_size_ = 0;
  #endif
  
@@ -173,10 +173,23 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
 +  CHECK_GT(page_size, 0);
 +  CHECK(IsPowerOfTwo(static_cast<size_t>(page_size)));
 +  CHECK_GE(static_cast<size_t>(page_size), kMinPageSize);
-+  void* reservation = TargetMMap(nullptr, kHeapReferenceWindowSize, PROT_NONE,
-+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-+  CHECK(reservation != MAP_FAILED) << "Reserve E0 reference window: " << strerror(errno);
-+  uintptr_t base = reinterpret_cast<uintptr_t>(reservation);
++  // The window is aligned to its own size, so a reference is the low 32 bits
++  // of the address it encodes and nterp decodes it with one addition. Reserve
++  // twice the size and return the unaligned ends.
++  void* over = TargetMMap(nullptr, 2 * kHeapReferenceWindowSize, PROT_NONE,
++                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  CHECK(over != MAP_FAILED) << "Reserve E0 reference window: " << strerror(errno);
++  uintptr_t over_begin = reinterpret_cast<uintptr_t>(over);
++  uintptr_t base = RoundUp(over_begin, kHeapReferenceWindowSize);
++  uintptr_t over_end = over_begin + 2 * kHeapReferenceWindowSize;
++  if (base != over_begin) {
++    CHECK_EQ(TargetMUnmap(over, base - over_begin), 0) << strerror(errno);
++  }
++  if (base + kHeapReferenceWindowSize != over_end) {
++    CHECK_EQ(TargetMUnmap(reinterpret_cast<void*>(base + kHeapReferenceWindowSize),
++                          over_end - base - kHeapReferenceWindowSize), 0) << strerror(errno);
++  }
++  void* reservation = reinterpret_cast<void*>(base);
 +  CHECK_GT(base, UINT32_MAX) << "E0 requires a real high-address heap";
 +  CHECK_LE(base, UINTPTR_MAX - kHeapReferenceWindowSize);
 +  CHECK(IsAlignedParam(base, static_cast<size_t>(page_size)));
@@ -308,7 +321,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
  #if USE_ART_LOW_4G_ALLOCATOR
  // Handling mem_map in 32b address range for 64b architectures that do not support MAP_32BIT.
  
-@@ -203,7 +359,7 @@ bool MemMap::CheckMapRequest(uint8_t* expected_ptr, void* actual_ptr, size_t byt
+@@ -203,7 +372,7 @@ bool MemMap::CheckMapRequest(uint8_t* expected_ptr, void* actual_ptr, size_t byt
    }
  
    // We asked for an address but didn't get what we wanted, all paths below here should fail.
@@ -317,7 +330,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
    if (result == -1) {
      PLOG(WARNING) << StringPrintf("munmap(%p, %zd) failed", actual_ptr, byte_count);
    }
-@@ -270,7 +426,7 @@ void* MemMap::TryMemMapLow4GB(void* ptr,
+@@ -270,7 +439,7 @@ void* MemMap::TryMemMapLow4GB(void* ptr,
      // Since we didn't use MAP_FIXED the kernel may have mapped it somewhere not in the low
      // 4GB. If this is the case, unmap and retry.
      if (reinterpret_cast<uintptr_t>(actual) + page_aligned_byte_count >= 4 * GB) {
@@ -326,7 +339,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
        actual = MAP_FAILED;
      }
    }
-@@ -749,7 +905,7 @@ void MemMap::DoReset() {
+@@ -749,7 +918,7 @@ void MemMap::DoReset() {
    if (!reuse_) {
      MEMORY_TOOL_MAKE_UNDEFINED(base_begin_, base_size_);
      if (!already_unmapped_) {
@@ -335,7 +348,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
        if (result == -1) {
          PLOG(FATAL) << "munmap failed";
        }
-@@ -1137,6 +1293,9 @@ void MemMap::Init() {
+@@ -1137,6 +1306,9 @@ void MemMap::Init() {
    gMaps = new Maps;
  
    TargetMMapInit();
@@ -345,7 +358,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
  }
  
  bool MemMap::IsInitialized() { return mem_maps_lock_ != nullptr; }
-@@ -1173,7 +1332,7 @@ void MemMap::SetSize(size_t new_size) {
+@@ -1173,7 +1345,7 @@ void MemMap::SetSize(size_t new_size) {
        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(BaseBegin()) +
                                new_base_size),
        base_size_ - new_base_size);
@@ -354,7 +367,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
                          reinterpret_cast<uintptr_t>(BaseBegin()) + new_base_size),
                          base_size_ - new_base_size), 0)
                          << new_base_size << " " << base_size_;
-@@ -1280,6 +1439,11 @@ void* MemMap::MapInternal(void* addr,
+@@ -1280,6 +1452,11 @@ void* MemMap::MapInternal(void* addr,
                            int fd,
                            off_t offset,
                            bool low_4gb) {
@@ -366,7 +379,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
  #ifdef __LP64__
    // When requesting low_4g memory and having an expectation, the requested range should fit into
    // 4GB.
-@@ -1321,7 +1485,7 @@ void* MemMap::MapInternal(void* addr,
+@@ -1321,7 +1498,7 @@ void* MemMap::MapInternal(void* addr,
      if (orig_prot != prot_non_exec) {
        if (mprotect(actual, length, orig_prot) != 0) {
          PLOG(ERROR) << "Could not protect to requested prot: " << orig_prot;
@@ -375,7 +388,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
          errno = ENOMEM;
          return MAP_FAILED;
        }
-@@ -1467,7 +1631,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
+@@ -1467,7 +1644,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
    CHECK_LE(base_begin, aligned_base_begin);
    if (base_begin < aligned_base_begin) {
      MEMORY_TOOL_MAKE_UNDEFINED(base_begin, aligned_base_begin - base_begin);
@@ -384,7 +397,7 @@ index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e33
          << "base_begin=" << reinterpret_cast<void*>(base_begin)
          << " aligned_base_begin=" << reinterpret_cast<void*>(aligned_base_begin);
    }
-@@ -1483,7 +1647,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
+@@ -1483,7 +1660,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
      CHECK_GE(aligned_base_size, alignment);
      if (aligned_base_end < base_end) {
        MEMORY_TOOL_MAKE_UNDEFINED(aligned_base_end, base_end - aligned_base_end);

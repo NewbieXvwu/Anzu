@@ -45,7 +45,7 @@ int main() {
   sm.AdvanceInt(7654321);
   sm.AdvanceLong(static_cast<uint64_t>(-0x123456789abLL));
   sm.AdvancePointer(reinterpret_cast<void*>(0x777700007777ULL));
-  for (int i=0;i<9;++i) sm.AdvanceFloat(i+0.5f);
+  for (int i=0;i<9;++i) { float v=i+0.5f; uint32_t bits; std::memcpy(&bits,&v,4); sm.AdvanceFloat(bits); }
   double d=-19.25; uint64_t bits; std::memcpy(&bits,&d,8); sm.AdvanceDouble(bits);
   REQUIRE(f.offsets == std::vector<size_t>({0,2,4,8,12,16,24,32,40}));
   REQUIRE(sm.StackBytes()==48 && sm.GetStackEntries()==6);

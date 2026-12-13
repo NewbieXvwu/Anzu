@@ -18,9 +18,8 @@ template<class Delegate> class NativeCallFrame {
   void AdvancePointer(const void* value) { Integer(reinterpret_cast<uintptr_t>(value), 8); }
   void AdvanceInt(uint32_t value, size_t width = 4) { Integer(value, width); }
   void AdvanceLong(uint64_t value) { Integer(value, 8); }
-  void AdvanceFloat(float value) {
-    uint32_t bits; std::memcpy(&bits, &value, sizeof(bits)); Floating(bits, 4);
-  }
+  // Takes the float's bits, as the upstream state machine does.
+  void AdvanceFloat(uint32_t bits) { Floating(bits, 4); }
   void AdvanceDouble(uint64_t bits) { Floating(bits, 8); }
   // Upstream frame allocator measures capacity in uintptr_t units and rounds
   // SP to 16B. Returning ceil(bytes/8) reserves enough space without introducing
