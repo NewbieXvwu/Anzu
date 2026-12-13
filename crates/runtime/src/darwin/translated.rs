@@ -61,12 +61,13 @@ pub fn open(path: &Path) -> Result<Opened, String> {
     Ok(Opened { file, data, image })
 }
 
-/// Turns translated libraries on: images live in `dir/image`, and every
-/// slot segment gets `slots`.
-pub fn init(dir: Option<&Path>, slots: [u64; 2]) {
-    if let Some(d) = dir {
-        let _ = DIR.set(d.to_owned());
-    }
+/// Turns translated libraries on: their images live in `dir/image`.
+pub fn set_dir(dir: &Path) {
+    let _ = DIR.set(dir.to_owned());
+}
+
+/// Sets what every slot segment gets.
+pub fn set_slots(slots: [u64; 2]) {
     let _ = SLOTS.set(slots);
 }
 

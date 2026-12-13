@@ -298,6 +298,9 @@ pub fn run(
         None => String::from("/"),
     };
     fs::init(root, exe.clone());
+    if let Some(t) = translated {
+        translated::set_dir(t);
+    }
 
     // The TSD slot that holds the guest thread pointer on the stub path.
     let mut key: libc::pthread_key_t = 0;
@@ -335,7 +338,7 @@ pub fn run(
     } else {
         entry::anzu_syscall_entry as *const () as u64
     };
-    translated::init(translated, [entry_fn, 8 * key as u64]);
+    translated::set_slots([entry_fn, 8 * key as u64]);
 
     let loaded = map_image(&program)?;
     let info = loaded.image.info.clone();
