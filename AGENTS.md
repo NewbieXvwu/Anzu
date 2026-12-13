@@ -1,0 +1,81 @@
+# Agent guide
+
+Applies to the whole repository. Direct instructions from the owner take
+precedence.
+
+Anzu runs unmodified Android on stock iOS: a Rust runtime provides the Linux
+system-call interface, Android's native code is translated ahead of time into
+signed Mach-O, and ART runs natively. Read before changing anything:
+
+- [README.md](README.md) for the goal and status;
+- [docs/architecture.md](docs/architecture.md) for layers and contracts;
+- [docs/roadmap.md](docs/roadmap.md) for the current milestone;
+- [CONTRIBUTING.md](CONTRIBUTING.md) for licensing and source-reading rules.
+
+## Who does what
+
+Two kinds of agent work here, and they hand off through this repository.
+
+- **Local agent on the owner's Mac** (Claude Code with Xcode, the Android
+  Emulator and Apple hardware): everything that needs Darwin. Building and
+  running art-darwin and the runtime on macOS, Mach-O signing and loading,
+  the iOS app, and differential tests against the emulator.
+- **Cloud agents** (Linux, no Apple tools): research, design documents,
+  host-neutral Rust (ELF analysis, the ELF → Mach-O writer and its unit tests,
+  runtime logic that does not touch the host), image unpacking and CI.
+
+A cloud agent never claims Darwin behaviour it could not run. When a change
+needs checking on the Mac, it says so in the pull request, with the exact
+command to run. A local agent records what it measured on the Mac in the
+document that owns the topic, not in a log.
+
+## Build and test
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CI runs the same on Linux. Code must stay warning-free under those flags.
+
+`tools/fetch-system-image.py` unpacks the development image into `work/`
+(ignored). `cargo run -p anzu-cli -- elf --syscalls work/images/*/rootfs`
+surveys it. Tests must not depend on an unpacked image; when one is optional,
+skip cleanly without it.
+
+## Code rules
+
+- Rust, edition 2024. Every source file starts with an SPDX line
+  (`GPL-3.0-or-later` for Anzu's own code).
+- Host-neutral crates (`abi`, `elf`, and runtime logic) use no host APIs, so
+  they build and test on Linux. Darwin code lives in its own crate or module
+  behind `cfg(target_vendor = "apple")`.
+- Prefer a maintained crate to hand-written parsers for standard formats
+  (ELF, Mach-O, zip); hand-write only what has no good crate.
+- No placeholder crates or modules: add one with the milestone that needs it.
+
+## Licensing and sources
+
+The hard rules, detailed in CONTRIBUTING.md:
+
+- The project is GPL-3.0-or-later. Never copy, link or vendor GPL-2.0-only
+  code (the Linux kernel, QEMU). Check a file's SPDX line before taking it.
+- Reading the kernel is fine; reimplement behaviour in Anzu's own structure,
+  never function by function. Take UAPI definitions from bionic's cleaned
+  headers.
+- Nothing from Twoyi's closed binaries.
+- Never commit anything unpacked from an Android image.
+
+## Repository
+
+- The repository is public, history included. Keep personal values out of
+  tracked files and commit messages: home paths, machine names, device and
+  signing identifiers, private addresses. A value a machine needs comes from
+  a flag, an environment variable or an ignored local file.
+- Changes go through pull requests to `main`. Keep pure moves, behaviour
+  changes and generated updates in separate commits when practical.
+- Generated files say how to regenerate them (`tools/gen-syscalls.py` for
+  `crates/abi/src/syscalls.rs`); never edit them by hand.
+- Documentation states current contracts briefly. Git history is the worklog:
+  no progress logs, investigation diaries or handoff files.

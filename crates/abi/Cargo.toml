@@ -1,0 +1,12 @@
+[package]
+name = "anzu-abi"
+description = "The arm64 Linux user ABI that Anzu's runtime implements: syscall numbers and, later, its structures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

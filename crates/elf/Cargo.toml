@@ -1,0 +1,15 @@
+[package]
+name = "anzu-elf"
+description = "Reads Android arm64 ELF files and finds what the loader has to rewrite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+object.workspace = true
+
+[lints]
+workspace = true

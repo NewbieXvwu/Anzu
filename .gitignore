@@ -1,0 +1,8 @@
+/target/
+# Android images and anything unpacked from them are never committed.
+/images/
+/work/
+*.img
+*.apex
+*.zip
+.DS_Store

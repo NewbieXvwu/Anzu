@@ -1,0 +1,20 @@
+[package]
+name = "anzu-cli"
+description = "Developer commands for Anzu: inspecting system images and, later, translating them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "anzu"
+path = "src/main.rs"
+
+[dependencies]
+anzu-abi.workspace = true
+anzu-elf.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,68 @@
+# Architecture
+
+Anzu runs an unmodified Android system image as ordinary processes of one iOS
+app, on a stock device without JIT. No Linux kernel boots and no CPU is
+emulated in the common path: Android's native code is translated ahead of time
+into signed Mach-O images, and a runtime in the app answers the system calls
+that code makes. Guest addresses are host addresses.
+
+## Layers
+
+From the top:
+
+1. **Shell app.** The iOS (and, for development, macOS) app: the window,
+   touch and keyboard input, file sharing, settings.
+2. **Android system.** framework, `system_server`, services and apps, taken
+   unchanged from an AOSP or LineageOS image of one Android major version
+   (now Android 17, 16 KB pages).
+3. **Vendor layer.** Anzu plays the Treble vendor: the HALs Android expects
+   from a device. Graphics hands SurfaceFlinger's output to a `CAMetalLayer`;
+   GLES goes through ANGLE's Metal backend and Vulkan through KosmicKrisp or
+   MoltenVK. Audio, input and sensors are glue.
+4. **ART.** ART built as a native Apple program, starting from
+   [art-darwin](https://github.com/tiann/art-darwin)'s patches (high-address
+   heap, Darwin platform layer, interpreter only), moved to Android 17's ART
+   and extended to call guest native libraries and to host several VMs in one
+   host process, which replaces zygote's `fork`.
+5. **Linux ABI runtime.** The "kernel" Android sees, inside one host process:
+   processes and threads, file descriptors, a VFS (the image's root plus
+   `/proc`, `/sys` and `/dev`), `mmap`, signals, futex, epoll, Unix sockets,
+   binder, ashmem and memfd. The largest part of the project, written from
+   scratch.
+6. **Loader and translator.** Rewrites Android ELF shared objects and
+   executables into signed Mach-O images: `svc #0` becomes a call into the
+   runtime, and thread-pointer and `x18` uses are rewritten where the host
+   needs it. A dynamic loader maps the result at the ELF's own addresses.
+   Code that was not translated runs in an interpreter, slowly.
+
+A build pipeline unpacks a system image, translates it, signs the result and
+packages one app per ROM. An image it has not translated still runs, in the
+interpreter.
+
+## Contracts
+
+- **Pages.** Guest and host pages are both 16 KB. The loader maps segments at
+  their link-time offsets. A 4 KB-aligned app library relies on the 16 KB
+  compatibility mode of Android's own linker, never on a software MMU.
+- **Address space.** One host address space holds every guest process.
+  Guest pointers are host pointers; isolation between guest processes is
+  logical (per-process fd tables, credentials, address ranges), not enforced
+  by hardware.
+- **System calls.** The runtime implements the arm64 Linux syscall ABI with
+  Linux's numbers and errno values, as bionic's UAPI headers define them
+  (`crates/abi`). A translated `svc` arrives as a call with the guest's
+  registers.
+- **Host neutrality.** Runtime logic (fd tables, VFS, futex and binder
+  semantics) is plain Rust that builds and tests on Linux; only a thin
+  backend touches Darwin. That keeps most of the runtime testable in cloud CI.
+
+## Workspace
+
+| Crate | What it is |
+| --- | --- |
+| `crates/abi` (`anzu-abi`) | The arm64 Linux user ABI: syscall numbers now, structures as the runtime needs them. Host-neutral. |
+| `crates/elf` (`anzu-elf`) | Reads Android ELF files and finds what the translator must rewrite. Host-neutral. |
+| `crates/cli` (`anzu`) | Developer commands, starting with `anzu elf`. |
+
+Crates for the runtime, the Mach-O writer and the loader arrive with the
+milestones that need them ([roadmap](roadmap.md)).
