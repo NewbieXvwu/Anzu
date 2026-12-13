@@ -1,4 +1,5 @@
 /target/
+/build/
 # Android images and anything unpacked from them are never committed.
 /images/
 /work/
