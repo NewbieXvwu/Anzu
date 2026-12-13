@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: anzu <anzu@localhost>
+Subject: [PATCH] art: build dex2oat on Darwin
+
+Darwin has no mallinfo(); the compiler driver's memory report reads the
+default malloc zone's statistics instead.
+---
+ art/dex2oat/driver/compiler_driver.cc | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/art/dex2oat/driver/compiler_driver.cc b/art/dex2oat/driver/compiler_driver.cc
+index b5220c2764237e410c0c9374a34444c1d6421a79..6387598413752a8b4b9ec7c56c39a339167d3cfd 100644
+--- a/art/dex2oat/driver/compiler_driver.cc
++++ b/art/dex2oat/driver/compiler_driver.cc
+@@ -18,7 +18,11 @@
+ 
+ #include <android-base/logging.h>
+ #include <android-base/strings.h>
++#if defined(__APPLE__)
++#include <malloc/malloc.h>  // For malloc_zone_statistics
++#else
+ #include <malloc.h>  // For mallinfo
++#endif
+ #include <unistd.h>
+ 
+ #include <string_view>
+@@ -3129,9 +3133,16 @@ std::string CompilerDriver::GetMemoryUsageString(bool extended) const {
+   const size_t java_alloc = heap->GetBytesAllocated();
+   oss << "arena alloc=" << PrettySize(max_arena_alloc_) << " (" << max_arena_alloc_ << "B)";
+   oss << " java alloc=" << PrettySize(java_alloc) << " (" << java_alloc << "B)";
++#if defined(__APPLE__)
++  malloc_statistics_t stats;
++  malloc_zone_statistics(nullptr, &stats);
++  const size_t allocated_space = stats.size_in_use;
++  const size_t free_space = stats.size_allocated - stats.size_in_use;
++#else
+   const struct mallinfo info = mallinfo();
+   const size_t allocated_space = static_cast<size_t>(info.uordblks);
+   const size_t free_space = static_cast<size_t>(info.fordblks);
++#endif
+   oss << " native alloc=" << PrettySize(allocated_space) << " (" << allocated_space << "B)"
+       << " free=" << PrettySize(free_space) << " (" << free_space << "B)";
+   compiled_method_storage_.DumpMemoryUsage(oss, extended);

@@ -207,6 +207,7 @@ target_link_options(art_runtime PRIVATE "LINKER:-U,___hwasan_tag_pointer"
   "LINKER:-U,___hwasan_handle_longjmp" "LINKER:-U,_android_handle_signal")
 
 include(cmake/CoreNative.cmake)
+include(cmake/Dex2oat.cmake)
 
 # Upstream dalvikvm: loads libart through JniInvocation (-XXlib:) and runs a
 # class's main method.
