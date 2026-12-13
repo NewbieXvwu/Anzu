@@ -46,7 +46,7 @@ OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
  28 files changed, 402 insertions(+), 45 deletions(-)
 
 diff --git a/art/libartbase/base/endian_utils.h b/art/libartbase/base/endian_utils.h
-index 414668c0..521db46b 100644
+index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123be557f13 100644
 --- a/art/libartbase/base/endian_utils.h
 +++ b/art/libartbase/base/endian_utils.h
 @@ -18,7 +18,17 @@
@@ -68,7 +68,7 @@ index 414668c0..521db46b 100644
  
  namespace art {
 diff --git a/art/libartbase/base/time_utils.cc b/art/libartbase/base/time_utils.cc
-index 4e420afc..5639533d 100644
+index 4e420afcd2e7e2ac987bbe0be5b264a38e1e7d3d..5639533d798873f919ce562994f46ec582990147 100644
 --- a/art/libartbase/base/time_utils.cc
 +++ b/art/libartbase/base/time_utils.cc
 @@ -153,7 +153,7 @@ std::string GetIsoDate() {
@@ -128,7 +128,7 @@ index 4e420afc..5639533d 100644
      UNUSED(clock);
      timeval tv;
 diff --git a/art/libnativeloader/native_loader.cpp b/art/libnativeloader/native_loader.cpp
-index 82989d7f..35d58cbb 100644
+index 82989d7fd8d136638b59fae693f509ee65796c4d..35d58cbb5b01fc7e36b4cd5fb4b649c73c7595a0 100644
 --- a/art/libnativeloader/native_loader.cpp
 +++ b/art/libnativeloader/native_loader.cpp
 @@ -479,6 +479,13 @@ void* OpenNativeLibrary(JNIEnv* env,
@@ -146,7 +146,7 @@ index 82989d7f..35d58cbb 100644
  
    for (const std::string& lib_path : library_paths) {
 diff --git a/art/libprofile/profile/profile_compilation_info.cc b/art/libprofile/profile/profile_compilation_info.cc
-index d65e3336..664319ee 100644
+index d65e3336b44c492021ed9886a2932d82dab2a874..664319ee64143a08f6f3d033c4f6c7ecf2cf0f72 100644
 --- a/art/libprofile/profile/profile_compilation_info.cc
 +++ b/art/libprofile/profile/profile_compilation_info.cc
 @@ -1307,7 +1307,7 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
@@ -168,7 +168,7 @@ index d65e3336..664319ee 100644
      }
      return true;
 diff --git a/art/runtime/arch/arm64/context_arm64.cc b/art/runtime/arch/arm64/context_arm64.cc
-index 9b5afb55..78271787 100644
+index 9b5afb55d29b6052137a24fcc4ce0f8ab20121f1..78271787066f6325638863279a8725787855cf1c 100644
 --- a/art/runtime/arch/arm64/context_arm64.cc
 +++ b/art/runtime/arch/arm64/context_arm64.cc
 @@ -33,7 +33,7 @@ extern "C" __attribute__((weak)) void __hwasan_handle_longjmp(const void* sp_dst
@@ -190,7 +190,7 @@ index 9b5afb55..78271787 100644
    gprs_[X2] = nullptr;
    gprs_[X3] = nullptr;
 diff --git a/art/runtime/arch/arm64/context_arm64.h b/art/runtime/arch/arm64/context_arm64.h
-index c537365c..0ec7ec75 100644
+index c537365cd6fda3000b436b4722526e2267a01294..0ec7ec75ad84d270a1df4271a00871120553996f 100644
 --- a/art/runtime/arch/arm64/context_arm64.h
 +++ b/art/runtime/arch/arm64/context_arm64.h
 @@ -95,7 +95,8 @@ class Arm64Context final : public Context {
@@ -204,7 +204,7 @@ index c537365c..0ec7ec75 100644
    uintptr_t sp_, pc_, arg0_;
  };
 diff --git a/art/runtime/arch/arm64/instruction_set_features_arm64.cc b/art/runtime/arch/arm64/instruction_set_features_arm64.cc
-index a987f7e0..4808b9d2 100644
+index a987f7e0044bb657df7f881bcfe619cf0c2b43f5..4808b9d2d9e61a9555c5b6c6d0a074e671daff5b 100644
 --- a/art/runtime/arch/arm64/instruction_set_features_arm64.cc
 +++ b/art/runtime/arch/arm64/instruction_set_features_arm64.cc
 @@ -32,6 +32,9 @@
@@ -241,7 +241,7 @@ index a987f7e0..4808b9d2 100644
    return Arm64FeaturesUniquePtr(new Arm64InstructionSetFeatures(false,
                                                                  false,
 diff --git a/art/runtime/base/mutex-inl.h b/art/runtime/base/mutex-inl.h
-index 9b8c8036..1aa304b1 100644
+index 9b8c80360cb42275472ec71d29e36074cd74bcf2..1aa304b1338749fc66743f27400f2073e214131f 100644
 --- a/art/runtime/base/mutex-inl.h
 +++ b/art/runtime/base/mutex-inl.h
 @@ -26,7 +26,9 @@
@@ -268,7 +268,7 @@ index 9b8c8036..1aa304b1 100644
  
  // ReaderWriterMutex treats it state as signed, which is fine.
 diff --git a/art/runtime/base/mutex.h b/art/runtime/base/mutex.h
-index 00f6fee2..f699e515 100644
+index 00f6fee2e92b571e0065790f1406cee21b427486..f699e515bc6b0aa36f37b354d7b3c2297e9769fd 100644
 --- a/art/runtime/base/mutex.h
 +++ b/art/runtime/base/mutex.h
 @@ -34,7 +34,7 @@
@@ -281,7 +281,7 @@ index 00f6fee2..f699e515 100644
  #else
  #define ART_USE_FUTEXES 0
 diff --git a/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc b/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
-index 5b5527c0..94c9ffb2 100644
+index 5b5527c05476f9090bb81559f3c21da49129cff9..94c9ffb24fbb394c94c888ea55326eab008b98f2 100644
 --- a/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
 +++ b/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
 @@ -194,7 +194,7 @@ void SetQuickAllocEntryPoints##suffix(QuickEntryPoints* qpoints, bool instrument
@@ -303,7 +303,7 @@ index 5b5527c0..94c9ffb2 100644
      case gc::kAllocatorTypeDlMalloc: {
        SetQuickAllocEntryPoints_dlmalloc(qpoints, entry_points_instrumented);
 diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
-index 3aca9e30..2e4bc344 100644
+index 3aca9e307fb8ef1b785b88af0e68d29189aae7eb..2e4bc344f565b13c02549adbe23ff7193df4f3ba 100644
 --- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
 +++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
 @@ -15,6 +15,9 @@
@@ -384,7 +384,7 @@ index 3aca9e30..2e4bc344 100644
        break;
      case Primitive::kPrimVoid:
 diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
-index 378bdb7a..34e3e510 100644
+index 378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989..34e3e51097fdd63926f70eab5b6db74721bb2559 100644
 --- a/art/runtime/interpreter/mterp/nterp.cc
 +++ b/art/runtime/interpreter/mterp/nterp.cc
 @@ -112,6 +112,13 @@ ArrayRef<const uint8_t> NterpImpl() {
@@ -420,7 +420,7 @@ index 378bdb7a..34e3e510 100644
  
  inline void UpdateHotness(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
 diff --git a/art/runtime/jit/jit.cc b/art/runtime/jit/jit.cc
-index cb20c975..091008b7 100644
+index cb20c97569c3aa98e91b55ce04219b22fad1b0b1..091008b7fd9427b76f364f0dd557c2682beb2adf 100644
 --- a/art/runtime/jit/jit.cc
 +++ b/art/runtime/jit/jit.cc
 @@ -101,6 +101,10 @@ Jit::Jit(JitCodeCache* code_cache, JitOptions* options)
@@ -479,7 +479,7 @@ index cb20c975..091008b7 100644
  
  bool Jit::InZygoteUsingJit() {
 diff --git a/art/runtime/native_stack_dump.cc b/art/runtime/native_stack_dump.cc
-index f633bef5..e0f734f7 100644
+index f633bef51d8474722984573fae932dcdba781bf6..e0f734f7216895d0e59ba409b7b46529ddbe36db 100644
 --- a/art/runtime/native_stack_dump.cc
 +++ b/art/runtime/native_stack_dump.cc
 @@ -21,6 +21,11 @@
@@ -545,7 +545,7 @@ index f633bef5..e0f734f7 100644
  #else
  #error "Unsupported architecture for native stack dumps."
 diff --git a/art/runtime/nterp_helpers.cc b/art/runtime/nterp_helpers.cc
-index 90edb54b..23ab0180 100644
+index 90edb54b3f408431af7497255d3d8ae69c21909e..23ab0180007319ac9f2f059c7a19a35c22e2d5ad 100644
 --- a/art/runtime/nterp_helpers.cc
 +++ b/art/runtime/nterp_helpers.cc
 @@ -223,7 +223,12 @@ uint32_t NterpGetVRegReference(ArtMethod** frame, uint16_t vreg) {
@@ -562,7 +562,7 @@ index 90edb54b..23ab0180 100644
  
  bool CanMethodUseNterp(ArtMethod* method, InstructionSet isa) {
 diff --git a/art/runtime/signal_set.h b/art/runtime/signal_set.h
-index ceda92d4..fb27e5ab 100644
+index ceda92d4584a13569ddeedcd05448ed90eaf97e4..fb27e5ab775383ade22e00009f6a3e0915075184 100644
 --- a/art/runtime/signal_set.h
 +++ b/art/runtime/signal_set.h
 @@ -23,7 +23,7 @@
@@ -575,7 +575,7 @@ index ceda92d4..fb27e5ab 100644
  #define sigemptyset64 sigemptyset
  #define sigaddset64 sigaddset
 diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
-index 0812abeb..1dc66575 100644
+index 0812abeb04e3bd28e28a3134843368ab1c250dc8..1dc66575c1bf1a98a59c24a3921807d95e359f80 100644
 --- a/art/runtime/thread.cc
 +++ b/art/runtime/thread.cc
 @@ -22,6 +22,9 @@
@@ -626,7 +626,7 @@ index 0812abeb..1dc66575 100644
  }
  
 diff --git a/art/runtime/thread_list.cc b/art/runtime/thread_list.cc
-index 569de499..2194d510 100644
+index 569de49996c448affe6e97631f7f5cbce7c1adaf..2194d5100602fd0549fe12750f1f516b67b0d293 100644
 --- a/art/runtime/thread_list.cc
 +++ b/art/runtime/thread_list.cc
 @@ -60,7 +60,9 @@
@@ -641,7 +641,7 @@ index 569de499..2194d510 100644
  #include <sys/syscall.h>
  #endif  // ART_USE_FUTEXES
 diff --git a/art/sigchainlib/sigchain.cc b/art/sigchainlib/sigchain.cc
-index aaaa49f3..568d414b 100644
+index aaaa49f369760d0e338809f6fe9c6ccef1a51443..568d414b254c700f05b660f7639e24b9eea40e17 100644
 --- a/art/sigchainlib/sigchain.cc
 +++ b/art/sigchainlib/sigchain.cc
 @@ -139,6 +139,8 @@ static void lookup_libc_symbol(T* output, T wrapper, const char* name) {
@@ -689,7 +689,7 @@ index aaaa49f3..568d414b 100644
  
    template <typename SigactionType>
 diff --git a/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp b/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
-index 1a130294..7bbb382e 100644
+index 1a13029446e09158eb969ed5d8607cc5b51d09a7..7bbb382e1e0cb3b79f06a2aeb64aac16b8b0afac 100644
 --- a/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
 +++ b/libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
 @@ -64,7 +64,10 @@ static AsynchronousCloseMonitorImpl* blockedThreadList = NULL;
@@ -705,7 +705,7 @@ index 1a130294..7bbb382e 100644
  #elif !defined (__BIONIC__)
  static const int BLOCKED_THREAD_SIGNAL = SIGRTMAX - 2;
 diff --git a/libcore/luni/src/main/native/Portability.h b/libcore/luni/src/main/native/Portability.h
-index cf2aaea2..a4825ba8 100644
+index cf2aaea23421e0faabc3223f7eb7d039382cab18..a4825ba8828156e6e2afdfbed636320e6ff71214 100644
 --- a/libcore/luni/src/main/native/Portability.h
 +++ b/libcore/luni/src/main/native/Portability.h
 @@ -18,7 +18,9 @@
@@ -719,7 +719,7 @@ index cf2aaea2..a4825ba8 100644
  
  #include <netdb.h>
 diff --git a/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp b/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp
-index 36d9ec6f..8664bafd 100644
+index 36d9ec6f2e425f0fb1b40d220f82fa9c6446f5ae..8664bafd1489f8a329f3cbd90d4cd8aee82fff2b 100644
 --- a/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp
 +++ b/libcore/luni/src/main/native/android_system_OsConstantsHolder.cpp
 @@ -25,16 +25,22 @@
@@ -767,7 +767,7 @@ index 36d9ec6f..8664bafd 100644
  static void initConstant(JNIEnv* env, jclass c, const char* fieldName, int value) {
      jfieldID field = env->GetStaticFieldID(c, fieldName, "I");
 diff --git a/libcore/luni/src/main/native/libcore_io_Linux.cpp b/libcore/luni/src/main/native/libcore_io_Linux.cpp
-index 6251972e..465f139e 100644
+index 6251972e57935f4177308392e4acd8beed3f7017..465f139e68a93f0d244ec85d117892317634b874 100644
 --- a/libcore/luni/src/main/native/libcore_io_Linux.cpp
 +++ b/libcore/luni/src/main/native/libcore_io_Linux.cpp
 @@ -21,20 +21,32 @@
@@ -1229,7 +1229,7 @@ index 6251972e..465f139e 100644
      int ret = strerror_r(errnum, buffer, sizeof(buffer));
      if (ret != 0) {
 diff --git a/libcore/ojluni/src/main/native/FileDescriptor_md.c b/libcore/ojluni/src/main/native/FileDescriptor_md.c
-index a838507e..18c6cca3 100644
+index a838507e1451300baac437f323571c482196526c..18c6cca3127211c603ea10ff95be895d81623bd9 100644
 --- a/libcore/ojluni/src/main/native/FileDescriptor_md.c
 +++ b/libcore/ojluni/src/main/native/FileDescriptor_md.c
 @@ -62,9 +62,17 @@ FileDescriptor_sync(JNIEnv *env, jobject this) {
@@ -1251,7 +1251,7 @@ index a838507e..18c6cca3 100644
  }
  
 diff --git a/libcore/ojluni/src/main/native/UNIXProcess_md.c b/libcore/ojluni/src/main/native/UNIXProcess_md.c
-index 9ffc0eda..003aefb7 100644
+index 9ffc0eda79432668e9a8c02ea57834186c17e9e2..003aefb70684b6ecde4213a72273333efffde79a 100644
 --- a/libcore/ojluni/src/main/native/UNIXProcess_md.c
 +++ b/libcore/ojluni/src/main/native/UNIXProcess_md.c
 @@ -36,6 +36,31 @@
@@ -1305,7 +1305,7 @@ index 9ffc0eda..003aefb7 100644
    NATIVE_METHOD(UNIXProcess, destroyProcess, "(I)V"),
    NATIVE_METHOD(UNIXProcess, forkAndExec, "([B[BI[BI[B[IZ)I"),
 diff --git a/libcore/ojluni/src/main/native/linux_close.cpp b/libcore/ojluni/src/main/native/linux_close.cpp
-index f588d630..f8bbf474 100644
+index f588d630ae1640ed593009575b2b4c434e241b1a..f8bbf4748d21b2f2bc22a6721a1603ca69ae2857 100644
 --- a/libcore/ojluni/src/main/native/linux_close.cpp
 +++ b/libcore/ojluni/src/main/native/linux_close.cpp
 @@ -49,7 +49,10 @@ extern "C" {
@@ -1321,7 +1321,7 @@ index f588d630..f8bbf474 100644
  #else
  static int sigWakeup = (__SIGRTMIN + 2);
 diff --git a/system/core/libutils/include/utils/RWLock.h b/system/core/libutils/include/utils/RWLock.h
-index 64e370e3..d56a583e 100644
+index 64e370e3e28469497991cf189f2335c63c057d5e..d56a583eb89f7dbbe00ab5b667e802e7c57ebcee 100644
 --- a/system/core/libutils/include/utils/RWLock.h
 +++ b/system/core/libutils/include/utils/RWLock.h
 @@ -25,7 +25,7 @@
@@ -1334,7 +1334,7 @@ index 64e370e3..d56a583e 100644
  // ---------------------------------------------------------------------------
  namespace android {
 diff --git a/system/libbase/cmsg.cpp b/system/libbase/cmsg.cpp
-index 5a137c3f..b5fff5e6 100644
+index 5a137c3f41cb2897abb5d663c7a0dd2e0f0aac04..b5fff5e631b6f171eea2b71f8faff4df9ec8e366 100644
 --- a/system/libbase/cmsg.cpp
 +++ b/system/libbase/cmsg.cpp
 @@ -20,7 +20,9 @@

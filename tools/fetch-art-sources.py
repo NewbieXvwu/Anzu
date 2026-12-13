@@ -171,7 +171,7 @@ def export(args) -> None:
     for p in patches():
         p.unlink()
     git(out, "format-patch", "-q", "--no-signature", "--no-numbered",
-        "--zero-commit", "-o", str(PATCHES), f"{BASE_TAG}..HEAD")
+        "--zero-commit", "--full-index", "-o", str(PATCHES), f"{BASE_TAG}..HEAD")
     # The date only says when the tree was replayed, not when a topic changed.
     for p in patches():
         lines = p.read_text().splitlines(keepends=True)

@@ -49,7 +49,7 @@ methods_/fields_ words.
 
 diff --git a/art/libartbase/base/heap_reference.h b/art/libartbase/base/heap_reference.h
 new file mode 100644
-index 00000000..0b2cceef
+index 0000000000000000000000000000000000000000..0b2cceef9cd8860dda565d23fbf11e9e708f31de
 --- /dev/null
 +++ b/art/libartbase/base/heap_reference.h
 @@ -0,0 +1,73 @@
@@ -127,7 +127,7 @@ index 00000000..0b2cceef
 +
 +#endif  // ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
 diff --git a/art/libartbase/base/mem_map.cc b/art/libartbase/base/mem_map.cc
-index d4f0049c..8d011f46 100644
+index d4f0049c149253101175d354ad299b1ce2a3ceed..8d011f4644179078d322c50e79975e337e999d57 100644
 --- a/art/libartbase/base/mem_map.cc
 +++ b/art/libartbase/base/mem_map.cc
 @@ -18,6 +18,7 @@
@@ -393,7 +393,7 @@ index d4f0049c..8d011f46 100644
            << " aligned_base_end=" << reinterpret_cast<void*>(aligned_base_end);
      }
 diff --git a/art/libartbase/base/mem_map.h b/art/libartbase/base/mem_map.h
-index faeaa980..e60f9336 100644
+index faeaa9802b53a92b12a97ea255f3844658c9ed87..e60f9336216645c3ef3a12027397baac063aba80 100644
 --- a/art/libartbase/base/mem_map.h
 +++ b/art/libartbase/base/mem_map.h
 @@ -420,6 +420,15 @@ class MemMap {
@@ -413,7 +413,7 @@ index faeaa980..e60f9336 100644
    void ReleaseReservedMemory(size_t byte_count);
  
 diff --git a/art/runtime/class_table-inl.h b/art/runtime/class_table-inl.h
-index 276bbabb..8340a519 100644
+index 276bbabbefa34b5cd30cc7e8b4ee7d5c3459ab60..8340a519308b041cedfe8a23885a17161b33bfc8 100644
 --- a/art/runtime/class_table-inl.h
 +++ b/art/runtime/class_table-inl.h
 @@ -216,12 +216,12 @@ inline void ClassTable::TableSlot::VisitRoot(const Visitor& visitor) const {
@@ -432,7 +432,7 @@ index 276bbabb..8340a519 100644
  
  inline ClassTable::TableSlot::TableSlot(ObjPtr<mirror::Class> klass, uint32_t descriptor_hash)
 diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
-index 0bd1b31b..3aca9e30 100644
+index 0bd1b31b702ea6b629a6d98cc2e5b8fa7b95b429..3aca9e307fb8ef1b785b88af0e68d29189aae7eb 100644
 --- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
 +++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
 @@ -899,8 +899,10 @@ void BuildQuickArgumentVisitor::Visit() {
@@ -448,7 +448,7 @@ index 0bd1b31b..3aca9e30 100644
    DCHECK(receiver->GetClass()->IsProxyClass()) << proxy_method->PrettyMethod();
    // Ensure we don't get thread suspension until the object arguments are safely in jobjects.
 diff --git a/art/runtime/gc/heap.cc b/art/runtime/gc/heap.cc
-index addc3c8f..1bb16d64 100644
+index addc3c8f0f23266436cbeade106aba4baedea2e1..1bb16d6452ef50e7745ec7a9ad3c9d94209d5cd3 100644
 --- a/art/runtime/gc/heap.cc
 +++ b/art/runtime/gc/heap.cc
 @@ -14,6 +14,7 @@
@@ -489,7 +489,7 @@ index addc3c8f..1bb16d64 100644
    if (foreground_collector_type_ == kCollectorTypeCC && kUseTableLookupReadBarrier) {
      rb_table_.reset(new accounting::ReadBarrierTable());
 diff --git a/art/runtime/gc/space/space.cc b/art/runtime/gc/space/space.cc
-index 5fc09b83..95cbd4ae 100644
+index 5fc09b83df526af0cee72ac001a45e6b92a89f7a..95cbd4ae78381d481b64ff0cae173022f49718f9 100644
 --- a/art/runtime/gc/space/space.cc
 +++ b/art/runtime/gc/space/space.cc
 @@ -16,6 +16,8 @@
@@ -519,7 +519,7 @@ index 5fc09b83..95cbd4ae 100644
  }
  
 diff --git a/art/runtime/handle_scope-inl.h b/art/runtime/handle_scope-inl.h
-index 6d0bb595..adef5117 100644
+index 6d0bb595ed77533bbe227581854faf7bb6194b18..adef511797afd53e13288d93b06bc2b8ceb1b797 100644
 --- a/art/runtime/handle_scope-inl.h
 +++ b/art/runtime/handle_scope-inl.h
 @@ -44,7 +44,7 @@ inline FixedSizeHandleScope<kNumReferences>::FixedSizeHandleScope(BaseHandleScop
@@ -532,7 +532,7 @@ index 6d0bb595..adef5117 100644
    }
  }
 diff --git a/art/runtime/hprof/hprof.cc b/art/runtime/hprof/hprof.cc
-index 6bc28b44..93c2d046 100644
+index 6bc28b44339c2ea7c93375f07689e207e182e0d8..93c2d046560914dfa4f0a37d85dd6b96ec14d0ff 100644
 --- a/art/runtime/hprof/hprof.cc
 +++ b/art/runtime/hprof/hprof.cc
 @@ -210,7 +210,7 @@ class EndianOutput {
@@ -572,7 +572,7 @@ index 6bc28b44..93c2d046 100644
          __ AddU1(heap_tag);
          __ AddObjectId(obj);
 diff --git a/art/runtime/interpreter/interpreter.cc b/art/runtime/interpreter/interpreter.cc
-index 81fad99d..802bb75e 100644
+index 81fad99dcea159f29ceccd9bd94f12a0366151aa..802bb75e46e31e33949fd3b02f508541029292ff 100644
 --- a/art/runtime/interpreter/interpreter.cc
 +++ b/art/runtime/interpreter/interpreter.cc
 @@ -43,7 +43,7 @@ namespace interpreter {
@@ -585,7 +585,7 @@ index 81fad99d..802bb75e 100644
  
  static void InterpreterJni(Thread* self,
 diff --git a/art/runtime/interpreter/interpreter_common.cc b/art/runtime/interpreter/interpreter_common.cc
-index 8a2a1c08..df02ddc0 100644
+index 8a2a1c0865a13b02a5dfede801e3805e277ca618..df02ddc022d89585876ff3af8128504421e63ed4 100644
 --- a/art/runtime/interpreter/interpreter_common.cc
 +++ b/art/runtime/interpreter/interpreter_common.cc
 @@ -307,10 +307,10 @@ void SetStringInitValueToAllAliases(ShadowFrame* shadow_frame,
@@ -611,7 +611,7 @@ index 8a2a1c08..df02ddc0 100644
    } else {
      new_shadow_frame->SetVReg(dest_reg, src_value);
 diff --git a/art/runtime/interpreter/interpreter_common.h b/art/runtime/interpreter/interpreter_common.h
-index 30fcd22f..fbbe6537 100644
+index 30fcd22ff1f989b4e165bdd41d79b52c7c24c643..fbbe65374f158d42dd382387cc960f077ac848c8 100644
 --- a/art/runtime/interpreter/interpreter_common.h
 +++ b/art/runtime/interpreter/interpreter_common.h
 @@ -322,7 +322,7 @@ static inline void GetFieldInfo(Thread* self,
@@ -624,7 +624,7 @@ index 30fcd22f..fbbe6537 100644
    }
  }
 diff --git a/art/runtime/interpreter/interpreter_switch_impl-inl.h b/art/runtime/interpreter/interpreter_switch_impl-inl.h
-index 7c950bc6..e993bfa9 100644
+index 7c950bc6f0b83714638f2be56682dbcca65b0917..e993bfa9cedc4965017e3333034cb50b15664c6d 100644
 --- a/art/runtime/interpreter/interpreter_switch_impl-inl.h
 +++ b/art/runtime/interpreter/interpreter_switch_impl-inl.h
 @@ -498,7 +498,7 @@ class InstructionHandler {
@@ -637,7 +637,7 @@ index 7c950bc6..e993bfa9 100644
              lhs_ref->GetClass() == rhs_ref->GetClass() &&
              art::mirror::Object::CompareStatewise(lhs_ref, rhs_ref);
 diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
-index 1aa68c2d..378bdb7a 100644
+index 1aa68c2d11ca7ad5ad1e6b0f6ecb1f742bfba84d..378bdb7a428ad8fe06cd3c16c8a1012fc7dc1989 100644
 --- a/art/runtime/interpreter/mterp/nterp.cc
 +++ b/art/runtime/interpreter/mterp/nterp.cc
 @@ -412,7 +412,7 @@ static ArtMethod* FindMethodFast(ArtMethod* caller,
@@ -668,7 +668,7 @@ index 1aa68c2d..378bdb7a 100644
  }
  
 diff --git a/art/runtime/interpreter/unstarted_runtime.cc b/art/runtime/interpreter/unstarted_runtime.cc
-index 5668c4bb..27315fbe 100644
+index 5668c4bb0f49a524528e224fcd5bc5c9907baf16..27315fbea03dac69f29a4b3bbb458b9f349e5cb7 100644
 --- a/art/runtime/interpreter/unstarted_runtime.cc
 +++ b/art/runtime/interpreter/unstarted_runtime.cc
 @@ -654,7 +654,7 @@ static void GetResourceAsStream(Thread* self,
@@ -789,7 +789,7 @@ index 5668c4bb..27315fbe 100644
      AbortTransactionOrFail(self, "Unsafe.getArrayIndexScaleForComponentType with null component.");
      return;
 diff --git a/art/runtime/jni/local_reference_table.cc b/art/runtime/jni/local_reference_table.cc
-index 670db19a..363b3577 100644
+index 670db19a2259ab463b4ba3f62abe562b0826da5a..363b3577a983cc2f31807ef71663b43d511875ac 100644
 --- a/art/runtime/jni/local_reference_table.cc
 +++ b/art/runtime/jni/local_reference_table.cc
 @@ -509,7 +509,7 @@ bool LocalReferenceTable::Remove(IndirectRef iref) {
@@ -820,7 +820,7 @@ index 670db19a..363b3577 100644
        }
        DCHECK(free_index == kFreeListEnd || free_index < prune_start)
 diff --git a/art/runtime/lock_word-inl.h b/art/runtime/lock_word-inl.h
-index 4108b1a6..8da4e4af 100644
+index 4108b1a6e8672d9f3f8ee7461e01b52d8251fa25..8da4e4afb9c5ae0ec072946c59d9d30b6ed55a6b 100644
 --- a/art/runtime/lock_word-inl.h
 +++ b/art/runtime/lock_word-inl.h
 @@ -43,7 +43,8 @@ inline Monitor* LockWord::FatLockMonitor() const {
@@ -834,7 +834,7 @@ index 4108b1a6..8da4e4af 100644
  
  inline LockWord::LockWord() : value_(0) {
 diff --git a/art/runtime/lock_word.h b/art/runtime/lock_word.h
-index 8289be14..351b183c 100644
+index 8289be14bfe3ee5ce6d7b1ae1834590de1cc17eb..351b183cb7ddcc096089bb130479bd375df30736 100644
 --- a/art/runtime/lock_word.h
 +++ b/art/runtime/lock_word.h
 @@ -17,6 +17,7 @@
@@ -856,7 +856,7 @@ index 8289be14..351b183c 100644
  
    static LockWord FromHashCode(uint32_t hash_code, uint32_t gc_state) {
 diff --git a/art/runtime/method_handles.cc b/art/runtime/method_handles.cc
-index de6459d0..2ac2e19b 100644
+index de6459d005e4a833aabe9a5eaaaadbc5bf125c76..2ac2e19b6340b719d6338da1c77e310f57d46a35 100644
 --- a/art/runtime/method_handles.cc
 +++ b/art/runtime/method_handles.cc
 @@ -339,7 +339,7 @@ inline void CopyArgumentsFromCallerFrame(const ShadowFrame& caller_frame,
@@ -869,7 +869,7 @@ index de6459d0..2ac2e19b 100644
      } else {
        callee_frame->SetVReg(dst_reg, src_value);
 diff --git a/art/runtime/mirror/class-inl.h b/art/runtime/mirror/class-inl.h
-index 4938d25c..3835b58f 100644
+index 4938d25ce9d0e6a5cb4734b4ec647aa533a58458..3835b58fa83e9e410d76a0b9425b2088edd0deaf 100644
 --- a/art/runtime/mirror/class-inl.h
 +++ b/art/runtime/mirror/class-inl.h
 @@ -141,7 +141,7 @@ inline ArraySlice<ArtMethod> Class::GetCopiedMethodsSliceUnchecked(PointerSize p
@@ -915,7 +915,7 @@ index 4938d25c..3835b58f 100644
  
  inline ArtField* Class::GetField(uint32_t i) {
 diff --git a/art/runtime/mirror/object_reference.h b/art/runtime/mirror/object_reference.h
-index db8901c3..4af62f1f 100644
+index db8901c37f243bd05f49c81d6b17a0a5cb3e63d1..4af62f1f9e330fa309bebda6912850ff0ac31846 100644
 --- a/art/runtime/mirror/object_reference.h
 +++ b/art/runtime/mirror/object_reference.h
 @@ -17,6 +17,7 @@
@@ -944,7 +944,7 @@ index db8901c3..4af62f1f 100644
  
    // Convert an ObjPtr to a compressed reference.
 diff --git a/art/runtime/monitor.cc b/art/runtime/monitor.cc
-index bc710873..5c68d7fe 100644
+index bc7108732be25a864ae8f783176fbacc4b1c72cb..5c68d7fe66a4c6f0d3c7e26a52abbeb09da560b7 100644
 --- a/art/runtime/monitor.cc
 +++ b/art/runtime/monitor.cc
 @@ -1726,7 +1726,7 @@ void Monitor::VisitLocks(StackVisitor* stack_visitor,
@@ -957,7 +957,7 @@ index bc710873..5c68d7fe 100644
          const gc::Verification* v = Runtime::Current()->GetHeap()->GetVerification();
          if (v->IsValidObject(mp)) {
 diff --git a/art/runtime/native/java_lang_Class.cc b/art/runtime/native/java_lang_Class.cc
-index edc119f5..7836bc1f 100644
+index edc119f59e3f25165df939bd902bee61c17c9f2a..7836bc1fb04396664b4df3ef821153c8de7f0d57 100644
 --- a/art/runtime/native/java_lang_Class.cc
 +++ b/art/runtime/native/java_lang_Class.cc
 @@ -979,7 +979,7 @@ static jobject Class_newInstance(JNIEnv* env, jobject javaThis) {
@@ -970,7 +970,7 @@ index edc119f5..7836bc1f 100644
    if (UNLIKELY(soa.Self()->IsExceptionPending())) {
      return nullptr;
 diff --git a/art/runtime/oat/string_builder_append.cc b/art/runtime/oat/string_builder_append.cc
-index 7f3413b6..4f5a470a 100644
+index 7f3413b641aa27b3044344adf7ddd8ec3f9f5f99..4f5a470ab492e52649f2686a5287c1f4677ebed8 100644
 --- a/art/runtime/oat/string_builder_append.cc
 +++ b/art/runtime/oat/string_builder_append.cc
 @@ -315,7 +315,7 @@ inline int32_t StringBuilderAppend::Builder::CalculateLengthWithFlag() {
@@ -992,7 +992,7 @@ index 7f3413b6..4f5a470a 100644
            data = AppendString(new_string, data, str);
          } else {
 diff --git a/art/runtime/obj_ptr-inl.h b/art/runtime/obj_ptr-inl.h
-index 039c32ba..718ff8d4 100644
+index 039c32baa2a9d5d79250192860cf07182bf67618..718ff8d4aafeacece9e67506ac453f58bb80962a 100644
 --- a/art/runtime/obj_ptr-inl.h
 +++ b/art/runtime/obj_ptr-inl.h
 @@ -55,8 +55,7 @@ inline uintptr_t ObjPtr<MirrorType>::Encode(MirrorType* ptr) {
@@ -1006,7 +1006,7 @@ index 039c32ba..718ff8d4 100644
      ref |= GetCurrentTrimedCookie() << kCookieShift;
    }
 diff --git a/art/runtime/obj_ptr.h b/art/runtime/obj_ptr.h
-index 9c756a12..cb729397 100644
+index 9c756a12d97b1a66681c634f0a2d2f922c40522a..cb729397f9ecde96d9d3ff1e71528fbb0259c98b 100644
 --- a/art/runtime/obj_ptr.h
 +++ b/art/runtime/obj_ptr.h
 @@ -17,6 +17,7 @@
@@ -1029,7 +1029,7 @@ index 9c756a12..cb729397 100644
        return reinterpret_cast<MirrorType*>(reference_);
      }
 diff --git a/art/runtime/quick_exception_handler.cc b/art/runtime/quick_exception_handler.cc
-index df07b128..4a3bb328 100644
+index df07b128121ffafde05d23b87355715ba5178075..4a3bb328e320babaf92d513c9a67b9542de6357f 100644
 --- a/art/runtime/quick_exception_handler.cc
 +++ b/art/runtime/quick_exception_handler.cc
 @@ -679,7 +679,7 @@ class DeoptimizeStackVisitor final : public StackVisitor {
@@ -1042,7 +1042,7 @@ index df07b128..4a3bb328 100644
          new_frame->SetVReg(vreg, value);
        }
 diff --git a/art/runtime/runtime.cc b/art/runtime/runtime.cc
-index 0a422f1b..41dca279 100644
+index 0a422f1bdf96c6822a780acccad73f071f425dfe..41dca279884a8d63cef07508e75ce35841626eb3 100644
 --- a/art/runtime/runtime.cc
 +++ b/art/runtime/runtime.cc
 @@ -1683,7 +1683,7 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
@@ -1055,7 +1055,7 @@ index 0a422f1b..41dca279 100644
                                                   /*reservation=*/ nullptr,
                                                   /*error_msg=*/ nullptr);
 diff --git a/art/runtime/stack.cc b/art/runtime/stack.cc
-index 2ff3d7ff..db462f58 100644
+index 2ff3d7ffe939032952a33edfcd4ec292e500ed04..db462f58a56e185ec442889c50db5fba5cf6f03b 100644
 --- a/art/runtime/stack.cc
 +++ b/art/runtime/stack.cc
 @@ -213,7 +213,7 @@ ObjPtr<mirror::Object> StackVisitor::GetThisObject() const {
