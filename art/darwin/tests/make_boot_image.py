@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Generate a boot image without compiled code from the image's boot jars
-with the Darwin dex2oat, into --out (boot.art, boot.oat, boot.vdex).
+with the Darwin dex2oat, into --out/arm64 (boot.art, boot.oat, boot.vdex);
+the runtime finds it as -Ximage:--out/boot.art.
 
 Exits 77 (skipped) without an unpacked image in ANZU_IMAGE_ROOTFS.
 """
@@ -34,6 +35,8 @@ def main():
 
     shutil.rmtree(args.out, ignore_errors=True)
     root = os.path.join(args.out, "root")
+    isa_dir = os.path.join(args.out, "arm64")
+    os.makedirs(isa_dir)
     for name in ("system", "data"):
         os.makedirs(os.path.join(root, name))
     env = dict(os.environ,
@@ -49,8 +52,8 @@ def main():
                "--runtime-arg", "-Xbootclasspath-locations:" + classpath,
                *[f"--dex-file={jar}" for jar in jars],
                *[f"--dex-location={jar}" for jar in jars],
-               "--image=" + os.path.join(args.out, "boot.art"),
-               "--oat-file=" + os.path.join(args.out, "boot.oat"),
+               "--image=" + os.path.join(isa_dir, "boot.art"),
+               "--oat-file=" + os.path.join(isa_dir, "boot.oat"),
                "--single-image", "--image-format=uncompressed",
                "--instruction-set=arm64", "--compiler-filter=verify",
                "--base=0x70000000", "--android-root=" + os.path.join(root, "system"),
@@ -67,7 +70,7 @@ def main():
     if result.returncode != 0:
         return 1
     for name in ("boot.art", "boot.oat", "boot.vdex"):
-        path = os.path.join(args.out, name)
+        path = os.path.join(isa_dir, name)
         if not os.path.isfile(path):
             print(f"missing {path}")
             return 1

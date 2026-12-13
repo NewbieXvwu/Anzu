@@ -236,21 +236,35 @@ set_tests_properties(darwin-platform darwin-native-call-abi darwin-heap-window d
 
 # Java programs on the image's boot classpath, in the switch interpreter and in
 # nterp. Each skips without an unpacked image (ANZU_IMAGE_ROOTFS), a JDK or d8.
-foreach(program Hello Opcodes)
-  foreach(interpreter switch nterp)
-    string(TOLOWER "darwin-dalvikvm-${program}-${interpreter}" test)
-    add_test(NAME ${test}
-      COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/run_dalvikvm.py"
-        --dalvikvm $<TARGET_FILE:dalvikvm> --libart $<TARGET_FILE:art_runtime>
-        --lib-dir $<TARGET_FILE_DIR:art_runtime> --interpreter ${interpreter}
-        --source "${DARWIN}/tests/java/${program}.java"
-        --work "${CMAKE_CURRENT_BINARY_DIR}/${test}")
-    set_tests_properties(${test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
-  endforeach()
-endforeach()
-
-# A boot image without compiled code, from the image's boot jars.
+# The tests named -image start from a boot image without compiled code that
+# the Darwin dex2oat makes from those jars.
+set(boot_image "${CMAKE_CURRENT_BINARY_DIR}/boot-image")
 add_test(NAME darwin-dex2oat-boot-image
   COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/make_boot_image.py"
-    --dex2oat $<TARGET_FILE:dex2oat> --out "${CMAKE_CURRENT_BINARY_DIR}/boot-image")
-set_tests_properties(darwin-dex2oat-boot-image PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+    --dex2oat $<TARGET_FILE:dex2oat> --out "${boot_image}")
+set_tests_properties(darwin-dex2oat-boot-image PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77
+  FIXTURES_SETUP boot_image)
+
+foreach(program Hello Opcodes)
+  foreach(interpreter switch nterp)
+    foreach(start jars image)
+      set(test "darwin-dalvikvm-${program}-${interpreter}")
+      set(image_args)
+      if(start STREQUAL "image")
+        set(test "${test}-image")
+        set(image_args --image "${boot_image}/boot.art")
+      endif()
+      string(TOLOWER "${test}" test)
+      add_test(NAME ${test}
+        COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/run_dalvikvm.py"
+          --dalvikvm $<TARGET_FILE:dalvikvm> --libart $<TARGET_FILE:art_runtime>
+          --lib-dir $<TARGET_FILE_DIR:art_runtime> --interpreter ${interpreter}
+          --source "${DARWIN}/tests/java/${program}.java"
+          --work "${CMAKE_CURRENT_BINARY_DIR}/${test}" ${image_args})
+      set_tests_properties(${test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+      if(start STREQUAL "image")
+        set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED boot_image)
+      endif()
+    endforeach()
+  endforeach()
+endforeach()

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SKIP = 77
 EXPECTED = ": 2 3 5 7 11 13 17 19 23 29"
@@ -54,6 +55,7 @@ def main():
     for name in ("--dalvikvm", "--libart", "--lib-dir", "--source", "--work"):
         ap.add_argument(name, required=True)
     ap.add_argument("--interpreter", choices=("switch", "nterp"), default="switch")
+    ap.add_argument("--image", help="boot image location; none starts from the jars")
     args = ap.parse_args()
 
     rootfs = os.environ.get("ANZU_IMAGE_ROOTFS")
@@ -92,7 +94,8 @@ def main():
                DYLD_LIBRARY_PATH=args.lib_dir)
     command = [args.dalvikvm, "-XXlib:" + args.libart,
                "-Xbootclasspath:" + ":".join(jars),
-               "-Ximage:" + os.path.join(root, "none", "boot.art"), "-Xnoimage-dex2oat",
+               "-Ximage:" + (args.image or os.path.join(root, "none", "boot.art")),
+               "-Xnoimage-dex2oat",
                *(["-Xint"] if args.interpreter == "switch" else []),
                "-Xusejit:false", "-Xcheck:jni", "-Xms16m", "-Xmx128m",
                "-Djava.library.path=" + args.lib_dir,
@@ -100,14 +103,21 @@ def main():
     print(" ".join(command), flush=True)
     # A crash during startup must not leave a core file the size of the heap.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    start = time.monotonic()
     result = subprocess.run(command, env=env, cwd=root, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, timeout=90)
+    elapsed = time.monotonic() - start
     print(result.stdout)
     print(result.stderr)
+    print(f"dalvikvm ran for {elapsed:.2f} s")
     with open(os.path.join(args.work, "dalvikvm.log"), "w") as log:
         log.write(result.stdout + result.stderr)
     if result.returncode != 0:
         print(f"dalvikvm exited {result.returncode}")
+        return 1
+    # Without a usable image the runtime falls back to the jars and still runs.
+    if args.image and "Could not create image space" in result.stderr:
+        print(f"the boot image at {args.image} was not used")
         return 1
     if expected is None:
         if "Hello from ART on" not in result.stdout or EXPECTED not in result.stdout:
