@@ -152,3 +152,24 @@
 #ifndef ARPHRD_ETHER
 #define ARPHRD_ETHER (-1)
 #endif
+#ifndef SIGRTMIN
+#define SIGRTMIN (-1)
+#endif
+#ifndef _SC_2_C_VERSION
+#define _SC_2_C_VERSION (-1)
+#endif
+#ifndef _SC_AVPHYS_PAGES
+#define _SC_AVPHYS_PAGES (-1)
+#endif
+
+// Darwin's off_t is 64-bit, so its record locks are the 64-bit ones, as on
+// LP64 bionic.
+#ifndef F_GETLK64
+#define F_GETLK64 F_GETLK
+#endif
+#ifndef F_SETLK64
+#define F_SETLK64 F_SETLK
+#endif
+#ifndef F_SETLKW64
+#define F_SETLKW64 F_SETLKW
+#endif

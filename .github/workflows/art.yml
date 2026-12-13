@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch supersedes a run still waiting for macOS
+# runners.
+concurrency:
+  group: art-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   sources:
     runs-on: ubuntu-24.04
