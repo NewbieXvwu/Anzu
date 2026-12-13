@@ -87,12 +87,25 @@ jobs:
           java-version: '21'
       - name: Fetch sources and apply patches
         run: python3 tools/fetch-art-sources.py fetch --out work/art-src
-      - name: Install Ninja
-        run: command -v ninja || brew install ninja
+      - name: Install Ninja and ccache
+        run: |
+          command -v ninja || brew install ninja
+          command -v ccache || brew install ccache
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-art-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: ccache-art-${{ matrix.os }}-
       - name: Configure
-        run: cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: |
+          cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
-        run: cmake --build build/art -- -k 0
+        env:
+          CCACHE_MAXSIZE: 2G
+        run: |
+          cmake --build build/art -- -k 0
+          ccache --show-stats
       - name: Test
         env:
           ANZU_IMAGE_ROOTFS: ${{ github.workspace }}/work/boot-root
