@@ -68,7 +68,7 @@ def main():
     shutil.rmtree(args.work, ignore_errors=True)
     classes = os.path.join(args.work, "classes")
     os.makedirs(classes)
-    subprocess.run([javac, "--release", "8", "-d", classes, args.source], check=True, timeout=120)
+    subprocess.run([javac, "--release", "11", "-d", classes, args.source], check=True, timeout=120)
     subprocess.run([d8, "--min-api", "36", "--output", args.work,
                     os.path.join(classes, "Hello.class")], check=True, timeout=120)
 
@@ -94,6 +94,8 @@ def main():
     result = subprocess.run(command, env=env, cwd=root, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, timeout=90)
     print(result.stdout)
+    with open(os.path.join(args.work, "dalvikvm.log"), "w") as log:
+        log.write(result.stdout)
     if result.returncode != 0 or ("Hello from ART on" not in result.stdout
                                    or EXPECTED not in result.stdout):
         print(f"dalvikvm exited {result.returncode}; expected {EXPECTED!r}")

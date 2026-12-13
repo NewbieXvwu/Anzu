@@ -119,3 +119,6 @@ jobs:
         run: |
           ls -d "$ANDROID_HOME"/build-tools/* || true
           ctest --test-dir build/art --output-on-failure --timeout 120
+      - name: Show the hello world output
+        if: always()
+        run: cat build/art/hello/dalvikvm.log || true
