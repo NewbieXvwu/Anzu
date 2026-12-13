@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: anzu <anzu@localhost>
+Subject: [PATCH] art: lay out boot images in the heap window
+
+Addresses in an image are offsets in the heap reference window. dex2oat
+places the image at its own window base plus --base, the runtime reads
+header addresses relative to its window, and relocation compares and
+moves the low 32 bits and rebases native pointers on the runtime's
+window.
+---
+ art/dex2oat/linker/image_writer.cc  |  3 ++-
+ art/runtime/gc/heap.h               |  4 +++-
+ art/runtime/gc/space/image_space.cc | 25 ++++++++++++++++---------
+ art/runtime/oat/image-inl.h         |  2 +-
+ art/runtime/oat/image.cc            |  3 ++-
+ art/runtime/oat/image.h             | 17 ++++++++++++-----
+ 6 files changed, 36 insertions(+), 18 deletions(-)
+
+diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
+index cfd76803ac6e59a202ce73123c5126e33138bef7..12d35eca4cd8fb4df0480399ad8f041655eb6ece 100644
+--- a/art/dex2oat/linker/image_writer.cc
++++ b/art/dex2oat/linker/image_writer.cc
+@@ -3863,7 +3863,8 @@ ImageWriter::ImageWriter(const CompilerOptions& compiler_options,
+           (compiler_options_.IsBootImage() || compiler_options_.IsBootImageExtension())),
+       boot_image_begin_(Runtime::Current()->GetHeap()->GetBootImagesStartAddress()),
+       boot_image_size_(Runtime::Current()->GetHeap()->GetBootImagesSize()),
+-      global_image_begin_(reinterpret_cast<uint8_t*>(image_begin)),
++      // --base is an offset in the heap reference window.
++      global_image_begin_(reinterpret_cast<uint8_t*>(HeapReferenceBase() + image_begin)),
+       image_objects_offset_begin_(0),
+       image_infos_(oat_filenames.size()),
+       jni_stub_map_(JniStubKeyHash(compiler_options.GetInstructionSet()),
+diff --git a/art/runtime/gc/heap.h b/art/runtime/gc/heap.h
+index ca1246bcd830a8bdf8abd8b606380570869c9a12..192fb680b2eeef99821fe5f32e11024fca70fb05 100644
+--- a/art/runtime/gc/heap.h
++++ b/art/runtime/gc/heap.h
+@@ -27,6 +27,7 @@
+ #include "allocator_type.h"
+ #include "base/atomic.h"
+ #include "base/histogram.h"
++#include "base/heap_reference.h"
+ #include "base/macros.h"
+ #include "base/mutex.h"
+ #include "base/offsets.h"
+@@ -803,7 +804,8 @@ class Heap {
+ 
+   // Check if a pointer points to a boot image.
+   bool IsBootImageAddress(const void* p) const {
+-    return reinterpret_cast<uintptr_t>(p) - boot_images_start_address_ < boot_images_size_;
++    return reinterpret_cast<uintptr_t>(p) - (HeapReferenceBase() + boot_images_start_address_) <
++           boot_images_size_;
+   }
+ 
+   space::DlMallocSpace* GetDlMallocSpace() const {
+diff --git a/art/runtime/gc/space/image_space.cc b/art/runtime/gc/space/image_space.cc
+index 27e81b60c53bfd70247cb57c2e1cef52de488668..d0802d6c7eaa036d63840c98890171a5ee934393 100644
+--- a/art/runtime/gc/space/image_space.cc
++++ b/art/runtime/gc/space/image_space.cc
+@@ -387,23 +387,25 @@ class ImageSpace::Relocator {
+     SimpleRelocateVisitor(uintptr_t begin, uintptr_t size, uintptr_t diff)
+         : begin_(begin), size_(size), diff_(diff) {}
+ 
++    // Image addresses are offsets in the heap reference window: compare and
++    // move their low 32 bits, and rebase the result on this process's window.
+     template <typename T>
+     ALWAYS_INLINE T* operator()(T* src) const {
+       DCHECK(InSource(src));
+-      uintptr_t raw_src = reinterpret_cast<uintptr_t>(src);
+-      return reinterpret_cast<T*>(raw_src + diff_);
++      uint32_t raw_src = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src));
++      return reinterpret_cast<T*>(HeapReferenceBase() + static_cast<uint32_t>(raw_src + diff_));
+     }
+ 
+     template <typename T>
+     ALWAYS_INLINE bool InSource(T* ptr) const {
+-      uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(ptr);
++      uint32_t raw_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+       return raw_ptr - begin_ < size_;
+     }
+ 
+     template <typename T>
+     ALWAYS_INLINE bool InDest(T* ptr) const {
+-      uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(ptr);
+-      uintptr_t src_ptr = raw_ptr - diff_;
++      uint32_t raw_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
++      uint32_t src_ptr = static_cast<uint32_t>(raw_ptr - diff_);
+       return src_ptr - begin_ < size_;
+     }
+ 
+@@ -433,14 +435,14 @@ class ImageSpace::Relocator {
+     template <typename T>
+     ALWAYS_INLINE T* operator()(T* src) const {
+       DCHECK(InSource(src));
+-      uintptr_t raw_src = reinterpret_cast<uintptr_t>(src);
++      uint32_t raw_src = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src));
+       uintptr_t diff = (raw_src < bound_) ? base_diff_ : current_diff_;
+-      return reinterpret_cast<T*>(raw_src + diff);
++      return reinterpret_cast<T*>(HeapReferenceBase() + static_cast<uint32_t>(raw_src + diff));
+     }
+ 
+     template <typename T>
+     ALWAYS_INLINE bool InSource(T* ptr) const {
+-      uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(ptr);
++      uint32_t raw_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+       return raw_ptr - begin_ < size_;
+     }
+ 
+@@ -743,8 +745,13 @@ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSp
+   bool has_app_oat_files = (oat_files_end > image_begin + image_size);
+   bool is_app_image = has_app_oat_files || /* runtime image */ oat_files_end == 0u;
+ 
++  // Native pointers carry the heap window base of the dex2oat that wrote them.
++  const uintptr_t native_base =
++      reinterpret_cast<uintptr_t>(first_global_header.GetImageMethod(
++          GlobalImageHeader::kResolutionMethod)) & ~uintptr_t{UINT32_MAX};
+   // True if we need to fixup any pointers. We always fix up app oat file pointers.
+-  const bool fixup_image = base_diff  != 0u || image_diff != 0u || has_app_oat_files;
++  const bool fixup_image = base_diff  != 0u || image_diff != 0u || has_app_oat_files ||
++                           native_base != HeapReferenceBase();
+   if (!fixup_image) {
+     // Nothing to fix up.
+     return;
+diff --git a/art/runtime/oat/image-inl.h b/art/runtime/oat/image-inl.h
+index b87bcb23130a530b9814ee4f83fcbc3c4b2890b4..c44b934bd1564b098c4f449ddcd5669eb641bafc 100644
+--- a/art/runtime/oat/image-inl.h
++++ b/art/runtime/oat/image-inl.h
+@@ -41,7 +41,7 @@ inline ObjPtr<mirror::ObjectArray<mirror::Object>> ImageHeader::GetImageRoots()
+   // rather than image_roots_ because it won't move (asserted below)
+   // and it's a const member.
+   mirror::ObjectArray<mirror::Object>* image_roots =
+-      reinterpret_cast<mirror::ObjectArray<mirror::Object>*>(image_roots_);
++      DecodeHeapReference<mirror::ObjectArray<mirror::Object>>(image_roots_);
+   mirror::ObjectArray<mirror::Object>* result =
+       ReadBarrier::BarrierForRoot<mirror::ObjectArray<mirror::Object>, kReadBarrierOption>(
+           &image_roots);
+diff --git a/art/runtime/oat/image.cc b/art/runtime/oat/image.cc
+index 62f4f2d0e10117c94883c3a86c54ae8421efcb93..4ac324d5486d7450c56a7845fd053b8844a2ec08 100644
+--- a/art/runtime/oat/image.cc
++++ b/art/runtime/oat/image.cc
+@@ -134,8 +134,9 @@ void GlobalImageHeader::RelocateBootImageReferences(int64_t delta) {
+   if (boot_image_begin_ != 0u) {
+     boot_image_begin_ += delta;
+   }
++  // dex2oat wrote these with its own heap window base. Move them to this one.
+   for (size_t i = 0; i < kImageMethodsCount; ++i) {
+-    image_methods_[i] += delta;
++    image_methods_[i] = HeapReferenceBase() + static_cast<uint32_t>(image_methods_[i] + delta);
+   }
+ }
+ 
+diff --git a/art/runtime/oat/image.h b/art/runtime/oat/image.h
+index f70f0447e387a9aab4ba5371e5eb061c4851afd4..d98a70f97f6947484e59c5009f6c773bdd973f10 100644
+--- a/art/runtime/oat/image.h
++++ b/art/runtime/oat/image.h
+@@ -21,6 +21,7 @@
+ 
+ #include "base/array_ref.h"
+ #include "base/file_utils.h"
++#include "base/heap_reference.h"
+ #include "base/macros.h"
+ #include "base/os.h"
+ #include "base/pointer_size.h"
+@@ -148,17 +149,17 @@ class PACKED(8) GlobalImageHeader {
+ 
+   uint32_t GetImageReservationSize() const { return image_reservation_size_; }
+   uint32_t GetComponentCount() const { return component_count_; }
+-  uint8_t* GetImageBegin() const { return reinterpret_cast<uint8_t*>(image_begin_); }
++  uint8_t* GetImageBegin() const { return InHeapWindow(image_begin_); }
+   uint32_t GetImageChecksum() const { return image_checksum_; }
+   void SetImageChecksum(uint32_t image_checksum) { image_checksum_ = image_checksum; }
+   uint32_t GetOatChecksum() const { return oat_checksum_; }
+   void SetOatChecksum(uint32_t oat_checksum) { oat_checksum_ = oat_checksum; }
+   // Expected oat file location when the image was created. Actual location may differ for app
+   // images.
+-  uint8_t* GetOatFileBegin() const { return reinterpret_cast<uint8_t*>(oat_file_begin_); }
+-  uint8_t* GetOatDataBegin() const { return reinterpret_cast<uint8_t*>(oat_data_begin_); }
+-  uint8_t* GetOatDataEnd() const { return reinterpret_cast<uint8_t*>(oat_data_end_); }
+-  uint8_t* GetOatFileEnd() const { return reinterpret_cast<uint8_t*>(oat_file_end_); }
++  uint8_t* GetOatFileBegin() const { return InHeapWindow(oat_file_begin_); }
++  uint8_t* GetOatDataBegin() const { return InHeapWindow(oat_data_begin_); }
++  uint8_t* GetOatDataEnd() const { return InHeapWindow(oat_data_end_); }
++  uint8_t* GetOatFileEnd() const { return InHeapWindow(oat_file_end_); }
+   uint32_t GetBootImageBegin() const { return boot_image_begin_; }
+   uint32_t GetBootImageSize() const { return boot_image_size_; }
+   uint32_t GetBootImageComponentCount() const { return boot_image_component_count_; }
+@@ -195,6 +196,12 @@ class PACKED(8) GlobalImageHeader {
+   EXPORT void SetMagicAndVersion();
+ 
+  private:
++  // The 32-bit addresses in an image are offsets in the heap reference window,
++  // which may sit at a different base in dex2oat and in the runtime.
++  static uint8_t* InHeapWindow(uint32_t offset) {
++    return offset == 0u ? nullptr : reinterpret_cast<uint8_t*>(HeapReferenceBase() + offset);
++  }
++
+   static constexpr uint8_t kImageMagic[4] = {'a', 'r', 't', '\n'};
+   static constexpr uint8_t kImageVersion[4] = {'1', '2', '0', '\0'};
+ 
