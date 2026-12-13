@@ -94,31 +94,29 @@ impl Fs {
         // /proc/self is synthetic: its paths are matched lexically.
         let g = crate::vfs::normalize(&base, path);
         let pid = std::process::id().to_string();
-        {
-            let rest = g
-                .strip_prefix("/proc/self")
-                .or_else(|| g.strip_prefix(&format!("/proc/{pid}")));
-            match rest {
-                Some("") | Some("/fd") => return Ok(Target::Dir),
-                Some("/exe") => {
-                    return if follow {
-                        self.root.resolve("/", &self.exe, true).map(Target::File)
-                    } else {
-                        Ok(Target::Link(self.exe.clone()))
-                    };
-                }
-                Some(fd) if fd.starts_with("/fd/") => {
-                    let n: i32 = fd[4..].parse().map_err(|_| ENOENT)?;
-                    let p = self.paths.get(&n).cloned().ok_or(ENOENT)?;
-                    return if follow {
-                        self.root.resolve("/", &p, true).map(Target::File)
-                    } else {
-                        Ok(Target::Link(p))
-                    };
-                }
-                Some(_) => return Err(ENOENT),
-                None => {}
+        let rest = g
+            .strip_prefix("/proc/self")
+            .or_else(|| g.strip_prefix(&format!("/proc/{pid}")));
+        match rest {
+            Some("") | Some("/fd") => return Ok(Target::Dir),
+            Some("/exe") => {
+                return if follow {
+                    self.root.resolve("/", &self.exe, true).map(Target::File)
+                } else {
+                    Ok(Target::Link(self.exe.clone()))
+                };
             }
+            Some(fd) if fd.starts_with("/fd/") => {
+                let n: i32 = fd[4..].parse().map_err(|_| ENOENT)?;
+                let p = self.paths.get(&n).cloned().ok_or(ENOENT)?;
+                return if follow {
+                    self.root.resolve("/", &p, true).map(Target::File)
+                } else {
+                    Ok(Target::Link(p))
+                };
+            }
+            Some(_) => return Err(ENOENT),
+            None => {}
         }
         self.root.resolve(&base, path, follow).map(Target::File)
     }
