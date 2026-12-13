@@ -23,7 +23,7 @@ printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --transl
 chmod +x "$runner"
 status=0
 GUEST_TESTS=dynamic:5 "$here/run.sh" "$dir" "$runner" || status=1
-printf '#!/bin/sh\nexec "%s" run --root "%s" --translated "%s" "$@"\n' \
+printf '#!/bin/sh\nANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" "$@"\n' \
     "$anzu" "$root" "$out" > "$runner"
 "$here/commands.sh" "$dir" "$runner" || status=1
 exit $status

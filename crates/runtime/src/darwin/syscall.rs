@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux system calls answered with Darwin ones. Guest pointers are host
 //! pointers and, until the runtime has its own file table, guest file
-//! descriptors are host ones.
+//! descriptors are host ones. Signal calls and `clone`, which need the
+//! guest's registers, are answered in `signal.rs` before these.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,6 +17,10 @@ static STRACE: AtomicBool = AtomicBool::new(false);
 /// Logs every system call to stderr when set (`ANZU_STRACE=1`).
 pub fn set_strace(on: bool) {
     STRACE.store(on, Ordering::Relaxed);
+}
+
+pub(super) fn strace() -> bool {
+    STRACE.load(Ordering::Relaxed)
 }
 
 pub(super) fn errno() -> i64 {
@@ -264,7 +269,15 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
     unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
 }
 
-fn not_implemented(nr: u32) -> i64 {
+/// `clone` with flags the runtime cannot honour yet.
+pub(super) fn not_implemented_clone(flags: u64) -> i64 {
+    if STRACE.load(Ordering::Relaxed) {
+        eprintln!("anzu: clone flags {flags:#x} are not supported");
+    }
+    not_implemented(nr::CLONE)
+}
+
+pub(super) fn not_implemented(nr: u32) -> i64 {
     static WARNED: [AtomicBool; 512] = [const { AtomicBool::new(false) }; 512];
     if WARNED
         .get(nr as usize)
@@ -281,6 +294,12 @@ fn not_implemented(nr: u32) -> i64 {
 /// Answers system call `nr` with arguments `a`; returns the value for `x0`.
 pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
     let r = handle(nr, a);
+    trace(nr, a, r);
+    r
+}
+
+/// Prints one traced system call when tracing is on.
+pub(super) fn trace(nr: u32, a: [u64; 6], r: i64) {
     if STRACE.load(Ordering::Relaxed) {
         eprintln!(
             "anzu: {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}",
@@ -291,7 +310,6 @@ pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
             a[3]
         );
     }
-    r
 }
 
 fn handle(nr: u32, a: [u64; 6]) -> i64 {
@@ -325,18 +343,37 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 ret(libc::getrusage(a[0] as i32, a[1] as *mut _).into())
             }
             nr::GETRUSAGE => -EINVAL,
-            // Until signals are delivered, a signal sent to the process
-            // takes its host default action, which ends it for abort().
-            nr::KILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => {
-                // kill(pid, sig); tgkill and rt_tgsigqueueinfo(tgid, tid, sig, ..).
+            nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => {
+                // kill(pid, sig), tkill(tid, sig); tgkill and
+                // rt_tgsigqueueinfo(tgid, tid, sig, ..). A guest thread id
+                // is its process id.
                 let pid = a[0] as i32;
-                let sig = if nr == nr::KILL { a[1] } else { a[2] } as u32;
+                let sig = if nr == nr::KILL || nr == nr::TKILL {
+                    a[1]
+                } else {
+                    a[2]
+                } as u32;
                 match crate::signal::to_darwin(sig) {
                     Some(d) => ret(libc::kill(pid, d as i32).into()),
                     None if sig == 0 => ret(libc::kill(pid, 0).into()),
+                    // A signal Darwin lacks can still go to this process.
+                    None if (1..=crate::signal::NSIG).contains(&sig) && pid == libc::getpid() => {
+                        let code = if nr == nr::KILL {
+                            crate::signal::SI_USER
+                        } else {
+                            crate::signal::SI_TKILL
+                        };
+                        let info =
+                            crate::signal::siginfo_sent(sig, code, pid as u32, libc::getuid());
+                        super::signal::queue(sig, info);
+                        0
+                    }
                     None => -EINVAL,
                 }
             }
+            nr::EXECVE => super::process::execve(a[0], a[1], a[2]),
+            nr::EXECVEAT => super::process::execveat(a[0] as i32, a[1], a[2], a[3], a[4]),
+            nr::WAIT4 => super::process::wait4(a[0], a[1], a[2], a[3]),
             nr::GETUID => libc::getuid().into(),
             nr::GETEUID => libc::geteuid().into(),
             nr::GETGID => libc::getgid().into(),
@@ -382,22 +419,6 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             .into()),
             nr::MADVISE => 0,
             nr::BRK => 0,
-            // Signals and process naming come with the signal work; until
-            // then these succeed and change nothing.
-            nr::RT_SIGACTION | nr::RT_SIGPROCMASK | nr::SIGALTSTACK => {
-                if nr == nr::RT_SIGPROCMASK && a[2] != 0 {
-                    std::ptr::write_bytes(a[2] as *mut u8, 0, a[3] as usize);
-                }
-                if nr == nr::RT_SIGACTION && a[2] != 0 {
-                    std::ptr::write_bytes(a[2] as *mut u8, 0, 32);
-                }
-                if nr == nr::SIGALTSTACK && a[1] != 0 {
-                    // stack_t { ss_sp, ss_flags = SS_DISABLE, ss_size }
-                    std::ptr::write_bytes(a[1] as *mut u8, 0, 24);
-                    *((a[1] + 8) as *mut i32) = 2;
-                }
-                0
-            }
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
             nr::FUTEX => futex(a[0], a[1], a[2]),
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER

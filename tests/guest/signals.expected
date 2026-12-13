@@ -1,0 +1,15 @@
+handler runs with siginfo: ok
+sigaction reports the handler: ok
+blocked signal is pending: ok
+delivered when unblocked: ok
+handler on the alternate stack: ok
+registers survive a handler: ok
+real-time signal to self: ok
+ignored signal: ok
+fork and exit status: ok
+SIGCHLD: ok
+child killed by a signal: ok
+sigsuspend: ok
+read restarted after SIGCHLD: ok
+read interrupted without SA_RESTART: ok
+0 failures

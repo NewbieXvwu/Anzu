@@ -31,6 +31,7 @@ jobs:
             target/guest/hello-pie
             target/guest/bionic
             target/guest/files
+            target/guest/signals
             target/guest/dynamic
 
   # A small guest root out of Google's system image for the dynamic test.

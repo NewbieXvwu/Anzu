@@ -34,9 +34,18 @@ done
 runner=$(mktemp)
 trap 'rm -f "$runner"; cleanup' EXIT
 if [ -n "${GUEST_COMMANDS:-}" ]; then
+    # sh starts other programs, so the kernel has to run arm64 executables
+    # under qemu inside the chroot: binfmt_misc with the F flag.
+    reg=/proc/sys/fs/binfmt_misc
+    [ -e "$reg/register" ] || $sudo mount -t binfmt_misc binfmt_misc "$reg"
+    if ! grep -qs '^flags: .*F' "$reg/qemu-aarch64" && [ ! -e "$reg/anzu-aarch64" ]; then
+        printf '%s:%s:OCF\n' \
+            ':anzu-aarch64:M::\x7f\x45\x4c\x46\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff' \
+            "$qemu" | $sudo tee "$reg/register" > /dev/null
+    fi
     cat > "$runner" <<EOS
 #!/bin/sh
-exec $sudo chroot "$root" "/qemu$qemu" -p 16384 "\$@"
+exec $sudo env QEMU_PAGESIZE=16384 chroot "$root" "/qemu$qemu" -p 16384 "\$@"
 EOS
     chmod +x "$runner"
     exec "$here/commands.sh" "$dir" "$runner"

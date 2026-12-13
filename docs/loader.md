@@ -99,3 +99,31 @@ executable pages from signed images.
   and `sh` with their libraries out of an unpacked system image;
   `tests/guest/check-root.sh` runs `tests/guest/dynamic.c` and
   `tests/guest/commands.list` from there.
+
+## Signals and processes (M2)
+
+- **Signals.** The runtime keeps each process's guest actions, mask and
+  alternate stack, and installs a host handler for the Darwin signal behind
+  every Linux signal the guest catches (`SIGTRAP` always). A signal that
+  arrives in guest code is delivered at once: the host handler, on its own
+  stack, writes the Linux `rt_sigframe` below the guest's stack pointer and
+  points the interrupted context at the guest handler. One that arrives in
+  runtime code (`ANZU_IN_HOST`, set by the system-call entry) is pending and
+  is delivered when the system call returns; an interrupted host call with
+  `SA_RESTART` goes back to its `svc`, and one interrupted for a signal the
+  guest is not handling restarts unseen. Signals Darwin lacks (real-time
+  ones) reach only the process itself.
+- **Context switches.** Entering a handler from runtime code and
+  `rt_sigreturn` load a whole guest context through `brk #0xa27`
+  (`anzu_switch_trap`), whose `SIGTRAP` handler writes the frame and the
+  target registers into the context Darwin resumes. In `--tp sme` mode it
+  also sets `TPIDR2_EL0`.
+- **Processes.** `clone` without shared memory, and `vfork`'s
+  `CLONE_VM | CLONE_VFORK`, are Darwin's `fork` (macOS only). `execve`
+  resolves the program in the guest root, follows `#!` lines, and runs
+  `anzu run` again with the guest's environment, working directory, signal
+  mask and ignored signals. `wait4` converts statuses and signal numbers.
+- **Test.** `tests/guest/signals.c` covers handlers, masks, the alternate
+  stack, `sigsuspend`, restarts, `fork` and wait statuses;
+  `commands.list` runs `sh` pipelines, command substitution, `trap`,
+  background jobs and a `#!` script.

@@ -16,6 +16,8 @@ mkdir -p "$out/apex" "$out/system/bin" "$out/system/lib64" "$out/data/local/tmp"
 cp -a "$src/apex/com.android.runtime" "$out/apex/"
 cp -a "$src/system/bin/linker64" "$out/system/bin/"
 printf 'one\ntwo\nthree\n' > "$out/data/local/tmp/lines.txt"
+printf '#!/system/bin/sh\necho "script $0 got $1"\n' > "$out/data/local/tmp/script.sh"
+chmod +x "$out/data/local/tmp/script.sh"
 # Copies one path, and the file a symbolic link names inside the image;
 # sets $file to the path of that file.
 copy() {
@@ -56,7 +58,7 @@ while [ -n "$todo" ]; do
         fi
     done
 done
-for applet in ls cat echo; do
+for applet in ls cat echo head sort seq sleep wc; do
     ln -sf toybox "$out/system/bin/$applet"
 done
 echo "$out: $(du -sh "$out" | cut -f1)"
