@@ -234,6 +234,8 @@ enum Op {
     UnfairLock,
     #[cfg(target_os = "macos")]
     Dispatch,
+    #[cfg(target_os = "macos")]
+    Sgemm,
 }
 
 #[cfg(target_os = "macos")]
@@ -249,6 +251,7 @@ const OPS: &[Op] = &[
     Op::Mutex,
     Op::UnfairLock,
     Op::Dispatch,
+    Op::Sgemm,
 ];
 #[cfg(target_os = "linux")]
 const OPS: &[Op] = &[
@@ -260,7 +263,7 @@ const OPS: &[Op] = &[
     Op::PageFault,
 ];
 
-const MAX_OPS: usize = 11;
+const MAX_OPS: usize = 12;
 
 impl Op {
     fn name(self) -> &'static str {
@@ -281,6 +284,8 @@ impl Op {
             Op::UnfairLock => "os_unfair_lock",
             #[cfg(target_os = "macos")]
             Op::Dispatch => "dispatch_sync_f, serial queue",
+            #[cfg(target_os = "macos")]
+            Op::Sgemm => "cblas_sgemm 64x64 (Accelerate)",
         }
     }
 
@@ -293,7 +298,7 @@ impl Op {
             #[cfg(target_os = "macos")]
             Op::QosSwitch => "yes",
             #[cfg(target_os = "macos")]
-            Op::Malloc | Op::Mutex | Op::UnfairLock | Op::Dispatch => "normally no",
+            Op::Malloc | Op::Mutex | Op::UnfairLock | Op::Dispatch | Op::Sgemm => "normally no",
         }
     }
 }
@@ -303,6 +308,57 @@ unsafe extern "C" {
     fn dispatch_queue_create(label: *const std::ffi::c_char, attr: *mut c_void) -> *mut c_void;
     fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_release(object: *mut c_void);
+}
+
+// Accelerate's BLAS. On CPUs with SME it may use the matrix unit, and code
+// that does follows the SME ABI's lazy-save protocol on TPIDR2_EL0.
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn cblas_sgemm(
+        order: c_int,
+        trans_a: c_int,
+        trans_b: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        alpha: f32,
+        a: *const f32,
+        lda: c_int,
+        b: *const f32,
+        ldb: c_int,
+        beta: f32,
+        c: *mut f32,
+        ldc: c_int,
+    );
+}
+
+/// C = A * B for square row-major matrices.
+#[cfg(target_os = "macos")]
+fn sgemm(n: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+    const ROW_MAJOR: c_int = 101;
+    const NO_TRANS: c_int = 111;
+    let n = n as c_int;
+    // SAFETY: the slices hold n * n elements each.
+    unsafe {
+        cblas_sgemm(
+            ROW_MAJOR,
+            NO_TRANS,
+            NO_TRANS,
+            n,
+            n,
+            n,
+            1.0,
+            a.as_ptr(),
+            n,
+            b.as_ptr(),
+            n,
+            0.0,
+            c.as_mut_ptr(),
+            n,
+        )
+    };
 }
 
 #[cfg(target_os = "macos")]
@@ -334,6 +390,8 @@ struct Ctx {
     counter: u64,
     #[cfg(target_os = "macos")]
     background: bool,
+    #[cfg(target_os = "macos")]
+    matrices: [Vec<f32>; 3],
 }
 
 impl Ctx {
@@ -369,6 +427,8 @@ impl Ctx {
             counter: 0,
             #[cfg(target_os = "macos")]
             background: false,
+            #[cfg(target_os = "macos")]
+            matrices: [vec![1.0; 64 * 64], vec![2.0; 64 * 64], vec![0.0; 64 * 64]],
         }
     }
 
@@ -460,6 +520,11 @@ impl Ctx {
                     )
                 };
             }
+            #[cfg(target_os = "macos")]
+            Op::Sgemm => {
+                let [a, b, c] = &mut self.matrices;
+                sgemm(64, a, b, c);
+            }
         }
     }
 }
@@ -545,7 +610,7 @@ mod sys {
 
 static TALLIES: [Tally; MAX_OPS] = [const { Tally::new() }; MAX_OPS];
 
-fn run_matrix(reg: Reg, threads: usize, iters: usize) {
+fn run_matrix(reg: Reg, ops: &'static [Op], threads: usize, iters: usize) {
     let barrier = Arc::new(Barrier::new(threads));
     let handles: Vec<_> = (0..threads)
         .map(|t| {
@@ -554,14 +619,14 @@ fn run_matrix(reg: Reg, threads: usize, iters: usize) {
                 let mut ctx = Ctx::new(reg, iters + 1);
                 // Bind every lazy symbol and fault in the code once, outside
                 // any trial (glibc's lazy binder reads TLS).
-                for &op in OPS.iter().filter(|&&op| op != Op::Spin) {
+                for &op in ops.iter().filter(|&&op| op != Op::Spin) {
                     let current = reg.read();
                     ctx.run(op, current);
                 }
                 barrier.wait();
                 for i in 0..iters {
-                    for (k, &op) in OPS.iter().enumerate() {
-                        let v = pattern(t, i * OPS.len() + k);
+                    for (k, &op) in ops.iter().enumerate() {
+                        let v = pattern(t, i * ops.len() + k);
                         let r = trial(reg, v, || ctx.run(op, v));
                         TALLIES[k].record(v, r);
                     }
@@ -574,7 +639,7 @@ fn run_matrix(reg: Reg, threads: usize, iters: usize) {
     }
 }
 
-fn print_matrix(reg: Reg, threads: usize, iters: usize) -> bool {
+fn print_matrix(reg: Reg, ops: &[Op], threads: usize, iters: usize) -> bool {
     println!();
     println!(
         "### {} across operations ({threads} threads, {iters} trials each)",
@@ -586,7 +651,7 @@ fn print_matrix(reg: Reg, threads: usize, iters: usize) -> bool {
     );
     println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
     let mut all_kept = true;
-    for (k, &op) in OPS.iter().enumerate() {
+    for (k, &op) in ops.iter().enumerate() {
         let t = &TALLIES[k];
         let n = t.total();
         let kept = t.get(Class::Kept);
@@ -1025,6 +1090,54 @@ fn print_environment() -> bool {
     r == v
 }
 
+/// The matrix for TPIDR2_EL0 leaves out Accelerate: under the SME ABI a
+/// non-zero TPIDR2_EL0 names a lazy-save block, which `sme_abi_tests` looks
+/// at on its own.
+#[cfg(target_os = "macos")]
+const TPIDR2_OPS: &[Op] = &[
+    Op::Immediate,
+    Op::Spin,
+    Op::Getppid,
+    Op::Yield,
+    Op::Sleep,
+    Op::PageFault,
+    Op::QosSwitch,
+    Op::Malloc,
+    Op::Mutex,
+    Op::UnfairLock,
+    Op::Dispatch,
+];
+
+/// What Accelerate does when TPIDR2_EL0 holds zero, as the SME ABI expects
+/// outside code that uses ZA, and when it holds a guest value. Each case runs
+/// in its own child, since a guest value can make the ABI's save routine
+/// abort.
+#[cfg(target_os = "macos")]
+fn sme_abi_tests() {
+    println!();
+    println!("### TPIDR2_EL0 and Accelerate (cblas_sgemm 512x512, one child each)");
+    println!();
+    println!("| TPIDR2_EL0 before the call | after the call | child |");
+    println!("| --- | --- | --- |");
+    for value in [0, pattern(0xfffa, 1)] {
+        print!("| `{value:#x}` | ");
+        let end = isolated(|| {
+            let n = 512;
+            let (a, b) = (vec![1.0f32; n * n], vec![2.0f32; n * n]);
+            let mut c = vec![0.0f32; n * n];
+            Reg::Tpidr2.write(value);
+            sgemm(n, &a, &b, &mut c);
+            let r = Reg::Tpidr2.read();
+            Reg::Tpidr2.write(0);
+            print!("`{r:#x}` | ");
+        });
+        if !end.starts_with("exited with 0") {
+            print!("- | ");
+        }
+        println!("{end} |");
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn has_sme() -> bool {
     sysctl_int("hw.optional.arm.FEAT_SME") == Some(1)
@@ -1086,8 +1199,10 @@ pub fn main() -> i32 {
                     if r == v { "yes" } else { "NO" }
                 );
                 print_signals(Reg::Tpidr2, iters as u64);
-                run_matrix(Reg::Tpidr2, threads, iters);
-                print_matrix(Reg::Tpidr2, threads, iters);
+                creation_tests(Reg::Tpidr2, 32);
+                run_matrix(Reg::Tpidr2, TPIDR2_OPS, threads, iters);
+                print_matrix(Reg::Tpidr2, TPIDR2_OPS, threads, iters);
+                sme_abi_tests();
             });
             println!();
             println!("TPIDR2_EL0 probe: child {end}.");
@@ -1097,8 +1212,8 @@ pub fn main() -> i32 {
         }
     }
 
-    run_matrix(Reg::Tpidr, threads, iters);
-    let all_kept = print_matrix(Reg::Tpidr, threads, iters);
+    run_matrix(Reg::Tpidr, OPS, threads, iters);
+    let all_kept = print_matrix(Reg::Tpidr, OPS, threads, iters);
 
     println!();
     if all_kept {
