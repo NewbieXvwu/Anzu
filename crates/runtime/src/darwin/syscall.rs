@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anzu_abi::errno::*;
 use anzu_abi::nr;
 
+use super::fs;
 use crate::errno::from_darwin;
 
 static STRACE: AtomicBool = AtomicBool::new(false);
@@ -17,12 +18,12 @@ pub fn set_strace(on: bool) {
     STRACE.store(on, Ordering::Relaxed);
 }
 
-fn errno() -> i64 {
+pub(super) fn errno() -> i64 {
     -from_darwin(std::io::Error::last_os_error().raw_os_error().unwrap_or(5))
 }
 
 /// A Darwin call's result as a Linux one: `-1` becomes `-errno`.
-fn ret(r: i64) -> i64 {
+pub(super) fn ret(r: i64) -> i64 {
     if r == -1 { errno() } else { r }
 }
 
@@ -36,6 +37,10 @@ const LINUX_MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 // Accepted and ignored: GROWSDOWN, DENYWRITE, EXECUTABLE, LOCKED,
 // POPULATE, NONBLOCK, STACK.
 const LINUX_MAP_IGNORED: u64 = 0x100 | 0x800 | 0x1000 | 0x2000 | 0x8000 | 0x1_0000 | 0x2_0000;
+
+// PROT_BTI and PROT_MTE (asm-arm64/asm/mman.h): Darwin has neither, and
+// Apple CPUs do not enforce BTI for user code.
+const PROT_ARM64_ONLY: u64 = 0x10 | 0x20;
 
 fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     let known = LINUX_MAP_SHARED
@@ -74,7 +79,7 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         libc::mmap(
             addr as *mut libc::c_void,
             len as usize,
-            prot as i32,
+            (prot & !PROT_ARM64_ONLY) as i32,
             f,
             fd,
             off as libc::off_t,
@@ -101,8 +106,11 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
     // SAFETY: none of these commands take a pointer.
     unsafe {
         match cmd {
-            0 => ret(libc::fcntl(fd, libc::F_DUPFD, arg as i32).into()),
-            LINUX_F_DUPFD_CLOEXEC => ret(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as i32).into()),
+            0 => super::fs::duplicated(fd, ret(libc::fcntl(fd, libc::F_DUPFD, arg as i32).into())),
+            LINUX_F_DUPFD_CLOEXEC => super::fs::duplicated(
+                fd,
+                ret(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as i32).into()),
+            ),
             1 => ret(libc::fcntl(fd, libc::F_GETFD).into()),
             2 => ret(libc::fcntl(fd, libc::F_SETFD, arg as i32).into()),
             3 => {
@@ -155,6 +163,37 @@ fn futex(addr: u64, op: u64, val: u64) -> i64 {
     }
 }
 
+fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
+    const MAYMOVE: u64 = 1;
+    const FIXED: u64 = 2;
+    const DONTUNMAP: u64 = 4;
+    let page = 0x4000;
+    if !old.is_multiple_of(page) || flags & !(MAYMOVE | FIXED | DONTUNMAP) != 0 || new_len == 0 {
+        return -EINVAL;
+    }
+    if flags & FIXED != 0 && flags & MAYMOVE == 0 || flags & DONTUNMAP != 0 {
+        return -EINVAL;
+    }
+    let old_len = old_len.next_multiple_of(page);
+    let new_len = new_len.next_multiple_of(page);
+    if flags & FIXED == 0 && new_len <= old_len {
+        if new_len < old_len {
+            // SAFETY: the tail of the guest's own mapping.
+            unsafe { libc::munmap((old + new_len) as *mut _, (old_len - new_len) as usize) };
+        }
+        return old as i64;
+    }
+    if flags & MAYMOVE == 0 {
+        return -ENOMEM;
+    }
+    super::vm::move_pages(
+        old,
+        old_len,
+        new_len,
+        (flags & FIXED != 0).then_some(new_addr),
+    )
+}
+
 fn prctl(option: u64) -> i64 {
     // linux/prctl.h
     const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
@@ -195,7 +234,7 @@ fn clock(id: u64) -> Option<libc::clockid_t> {
 }
 
 /// Writes a Linux arm64 `struct stat` (128 bytes) for a Darwin one.
-fn linux_stat(s: &libc::stat, out: *mut u8) {
+pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
     let mut b = [0u8; 128];
     let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
     put(0, &(s.st_dev as u64).to_le_bytes());
@@ -257,7 +296,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::READ => ret(libc::read(a[0] as i32, a[1] as *mut _, a[2] as usize) as i64),
             nr::WRITEV => ret(libc::writev(a[0] as i32, a[1] as *const _, a[2] as i32) as i64),
             nr::READV => ret(libc::readv(a[0] as i32, a[1] as *const _, a[2] as i32) as i64),
-            nr::CLOSE => ret(libc::close(a[0] as i32).into()),
+            nr::CLOSE => fs::close(a[0] as i32),
             nr::FSTAT => {
                 let mut s: libc::stat = std::mem::zeroed();
                 let r = ret(libc::fstat(a[0] as i32, &mut s).into());
@@ -304,8 +343,14 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 a[1] as i64
             }
             nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
+            nr::MREMAP => mremap(a[0], a[1], a[2], a[3], a[4]),
             nr::MUNMAP => ret(libc::munmap(a[0] as *mut _, a[1] as usize).into()),
-            nr::MPROTECT => ret(libc::mprotect(a[0] as *mut _, a[1] as usize, a[2] as i32).into()),
+            nr::MPROTECT => ret(libc::mprotect(
+                a[0] as *mut _,
+                a[1] as usize,
+                (a[2] & !PROT_ARM64_ONLY) as i32,
+            )
+            .into()),
             nr::MADVISE => 0,
             nr::BRK => 0,
             // Signals and process naming come with the signal work; until
@@ -330,9 +375,40 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::PRCTL => prctl(a[0]),
             nr::IOCTL => -ENOTTY,
-            nr::OPENAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::NEWFSTATAT => {
-                -ENOENT
-            }
+            nr::OPENAT => fs::openat(a[0] as i32, a[1], a[2], a[3]),
+            nr::NEWFSTATAT => fs::newfstatat(a[0] as i32, a[1], a[2], a[3]),
+            nr::FACCESSAT => fs::faccessat(a[0] as i32, a[1], a[2], 0),
+            nr::FACCESSAT2 => fs::faccessat(a[0] as i32, a[1], a[2], a[3]),
+            nr::READLINKAT => fs::readlinkat(a[0] as i32, a[1], a[2], a[3]),
+            nr::GETDENTS64 => fs::getdents64(a[0] as i32, a[1], a[2]),
+            nr::LSEEK => fs::lseek(a[0] as i32, a[1], a[2]),
+            nr::PREAD64 => ret(libc::pread(
+                a[0] as i32,
+                a[1] as *mut _,
+                a[2] as usize,
+                a[3] as libc::off_t,
+            ) as i64),
+            nr::PWRITE64 => ret(libc::pwrite(
+                a[0] as i32,
+                a[1] as *const _,
+                a[2] as usize,
+                a[3] as libc::off_t,
+            ) as i64),
+            nr::FSTATFS => fs::fstatfs(a[0] as i32, a[1]),
+            nr::STATFS => fs::statfs(a[0], a[1]),
+            nr::GETCWD => fs::getcwd(a[0], a[1]),
+            nr::CHDIR => fs::chdir(a[0]),
+            nr::FCHDIR => fs::fchdir(a[0] as i32),
+            nr::MKDIRAT => fs::mkdirat(a[0] as i32, a[1], a[2]),
+            nr::UNLINKAT => fs::unlinkat(a[0] as i32, a[1], a[2]),
+            nr::RENAMEAT => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], 0),
+            nr::RENAMEAT2 => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], a[4]),
+            nr::SYMLINKAT => fs::symlinkat(a[0], a[1] as i32, a[2]),
+            nr::DUP => fs::duplicated(a[0] as i32, ret(libc::dup(a[0] as i32).into())),
+            nr::DUP3 => fs::dup3(a[0] as i32, a[1] as i32, a[2]),
+            nr::PIPE2 => fs::pipe2(a[0], a[1]),
+            // No network or property service yet.
+            nr::SOCKET => -EACCES,
             _ => not_implemented(nr),
         }
     }

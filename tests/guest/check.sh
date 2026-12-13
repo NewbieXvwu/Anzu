@@ -8,12 +8,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 dir=$2
 shift 2
-for name in hello hello-pie bionic; do
+for name in hello hello-pie bionic files; do
     "$anzu" translate "$@" "$dir/$name" -o "$dir/$name.anzu"
     codesign -s - -f "$dir/$name.anzu"
 done
 runner=$(mktemp)
 trap 'rm -f "$runner"' EXIT
-printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run "$p.anzu" "$@"\n' "$anzu" > "$runner"
+printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" "$p.anzu" "$@"\n' \
+    "$anzu" "$here/root" > "$runner"
 chmod +x "$runner"
 "$here/run.sh" "$dir" "$runner"

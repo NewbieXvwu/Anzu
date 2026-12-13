@@ -21,4 +21,6 @@ mkdir -p "$out"
     "$here/start.S" "$here/hello.c" -o "$out/hello-pie"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/bionic.c" -o "$out/bionic"
-echo "built $out/hello $out/hello-pie $out/bionic"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/files.c" -o "$out/files"
+echo "built $out/hello $out/hello-pie $out/bionic $out/files"

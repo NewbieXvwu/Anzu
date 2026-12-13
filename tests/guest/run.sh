@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=$1
 shift
 status=0
-for t in hello:7 hello-pie:7 bionic:3; do
+for t in hello:7 hello-pie:7 bionic:3 files:0; do
     name=${t%%:*}
     want=${t#*:}
     set +e

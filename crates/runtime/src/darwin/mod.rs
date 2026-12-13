@@ -3,13 +3,18 @@
 //! the program.
 
 mod entry;
+mod fs;
 mod syscall;
+mod vm;
 
 use std::ffi::CString;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 
 use anzu_abi::auxv::*;
 use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode, slot};
+
+use crate::vfs::Root;
 
 pub use syscall::set_strace;
 
@@ -242,8 +247,6 @@ fn hwcap() -> u64 {
     caps
 }
 
-/// Loads the image at `path` and runs it with `args` (the first is the
-/// program's own name) and `env`. Returns only on failure.
 /// The host's mappings, one line each, for diagnosing address clashes.
 fn host_regions() -> String {
     use mach2::vm_region::{
@@ -283,11 +286,21 @@ fn host_regions() -> String {
     out
 }
 
+/// Loads the image at `path` and runs it with `args` (the first is the
+/// program's own name) and `env`, with `root` as the guest's `/` (the
+/// host's own `/` when `None`). Returns only on failure.
 pub fn run(
     path: &str,
     args: &[String],
     env: &[String],
+    root: Option<&Path>,
 ) -> Result<std::convert::Infallible, String> {
+    let exe = match args.first() {
+        Some(a) if a.starts_with('/') => a.clone(),
+        Some(a) => format!("/{a}"),
+        None => String::from("/"),
+    };
+    fs::init(Root::new(root.unwrap_or(Path::new("/")), None), exe);
     let loaded = map_image(path)?;
     let info = loaded.image.info.clone();
     let sme = match info.tp_mode {

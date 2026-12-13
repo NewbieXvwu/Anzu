@@ -1,0 +1,26 @@
+absolute path: ok
+dot-dot stops at the root: ok
+absolute link: ok
+relative link: ok
+link to a directory: ok
+readlink: ok
+chdir: ok
+getcwd follows the link: ok
+relative path: ok
+/proc/self/fd names the file: ok
+openat relative to a directory: ok
+fstat size: ok
+/etc: greeting.txt link-abs link-rel loop
+missing file gives ENOENT: ok
+file as directory gives ENOTDIR: ok
+link loop gives ELOOP: ok
+lstat sees the link: ok
+stat follows it: ok
+mkdir: ok
+create and write: ok
+rename: ok
+read back: ok
+lseek end: ok
+unlink: ok
+rmdir: ok
+/dev/null: ok

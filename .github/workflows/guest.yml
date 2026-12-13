@@ -30,6 +30,7 @@ jobs:
             target/guest/hello
             target/guest/hello-pie
             target/guest/bionic
+            target/guest/files
 
   qemu:
     needs: build
@@ -41,13 +42,13 @@ jobs:
         with:
           name: guest
           path: target/guest
-      - name: Install qemu-user
+      - name: Install qemu-user-static
         timeout-minutes: 8
-        run: sudo apt-get update -q >/dev/null && sudo apt-get install -y -q qemu-user >/dev/null
+        run: sudo apt-get update -q >/dev/null && sudo apt-get install -y -q qemu-user-static >/dev/null
       - name: Check under qemu-user
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/hello target/guest/hello-pie target/guest/bionic
+          chmod +x target/guest/*
           tests/guest/qemu.sh target/guest
 
   macos:
