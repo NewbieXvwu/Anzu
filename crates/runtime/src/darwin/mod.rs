@@ -135,8 +135,10 @@ fn map_image(path: &str) -> Result<Loaded, String> {
         };
         if kr != 0 {
             return Err(format!(
-                "the program needs {want:#x}..{:#x}, which the host is using (kern_return {kr})",
-                want + span as u64
+                "the program needs {want:#x}..{:#x}, which the host is using \
+                 (kern_return {kr}); host mappings:\n{}",
+                want + span as u64,
+                host_regions()
             ));
         }
         let p = at as *mut libc::c_void;
@@ -242,6 +244,45 @@ fn hwcap() -> u64 {
 
 /// Loads the image at `path` and runs it with `args` (the first is the
 /// program's own name) and `env`. Returns only on failure.
+/// The host's mappings, one line each, for diagnosing address clashes.
+fn host_regions() -> String {
+    use mach2::vm_region::{
+        VM_REGION_BASIC_INFO_64, VM_REGION_BASIC_INFO_COUNT_64, vm_region_basic_info_64,
+    };
+    let mut out = String::new();
+    let mut addr: u64 = 0;
+    loop {
+        let mut size: u64 = 0;
+        // SAFETY: a plain-data struct the kernel fills in.
+        let mut info: vm_region_basic_info_64 = unsafe { std::mem::zeroed() };
+        let mut count = VM_REGION_BASIC_INFO_COUNT_64;
+        let mut object = 0;
+        // SAFETY: every out-pointer is valid for the call.
+        let kr = unsafe {
+            mach2::vm::mach_vm_region(
+                mach2::traps::mach_task_self(),
+                &mut addr,
+                &mut size,
+                VM_REGION_BASIC_INFO_64,
+                (&mut info as *mut vm_region_basic_info_64).cast(),
+                &mut count,
+                &mut object,
+            )
+        };
+        if kr != 0 {
+            break;
+        }
+        out.push_str(&format!(
+            "  {addr:#014x}-{:#014x} prot {}/{}\n",
+            addr + size,
+            info.protection,
+            info.max_protection
+        ));
+        addr += size;
+    }
+    out
+}
+
 pub fn run(
     path: &str,
     args: &[String],
