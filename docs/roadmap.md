@@ -45,9 +45,10 @@ qemu. Signals, `fork`, `execve` and `wait4` follow
 
 ## M3 in detail
 
-Steps 1 to 4 are done: the `art` workflow builds `libart`, libcore's native
-libraries and `dalvikvm` on macOS 15 and 26 and runs a Java hello world
-against the boot jars of the AOSP build. Step 5 is next.
+Steps 1 to 4 and nterp are done: the `art` workflow builds `libart`,
+libcore's native libraries and `dalvikvm` on macOS 15 and 26 and runs Java
+programs against the boot jars of the AOSP build, with the switch
+interpreter and with nterp. The boot image is next.
 
 ART runs as a native Apple program, built from Android 17's sources with
 art-darwin's patches: a managed heap above 4 GiB (Apple keeps the low 4 GiB
