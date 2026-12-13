@@ -159,16 +159,51 @@ fn program(path: &str, mut argv: Vec<CString>) -> Result<(String, Vec<CString>),
     Err(ELOOP)
 }
 
+/// `execveat(dirfd, path, argv, envp, flags)`: a path relative to `dirfd`,
+/// or with `AT_EMPTY_PATH` the file `dirfd` names.
+pub(super) fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
+    const AT_FDCWD: i32 = -100;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
+    let p = match guest_str(path) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => return -e,
+    };
+    let full = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        match fs::guest_path(dirfd) {
+            Some(g) => g,
+            None => return -EBADF,
+        }
+    } else if p.starts_with('/') || dirfd == AT_FDCWD {
+        p
+    } else {
+        match fs::guest_path(dirfd) {
+            Some(d) => format!("{}/{p}", d.trim_end_matches('/')),
+            None => return -EBADF,
+        }
+    };
+    exec_path(full, argv, envp)
+}
+
 /// `execve(path, argv, envp)`: on success, never returns.
 pub(super) fn execve(path: u64, argv: u64, envp: u64) -> i64 {
+    match guest_str(path) {
+        Ok(p) => exec_path(p.to_string_lossy().into_owned(), argv, envp),
+        Err(e) => -e,
+    }
+}
+
+fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
     let Some(exec) = EXEC.get() else {
         return -ENOSYS;
     };
-    let (path, argv, envp) = match (guest_str(path), guest_strings(argv), guest_strings(envp)) {
-        (Ok(p), Ok(a), Ok(e)) => (p, a, e),
+    let (argv, envp) = match (guest_strings(argv), guest_strings(envp)) {
+        (Ok(a), Ok(e)) => (a, e),
         _ => return -EFAULT,
     };
-    let path = path.to_string_lossy().into_owned();
     if exec.translated.is_none() {
         // Without a translated root there is nothing to run.
         return -ENOEXEC;

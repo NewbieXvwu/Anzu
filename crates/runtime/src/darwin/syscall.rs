@@ -367,6 +367,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 }
             }
             nr::EXECVE => super::process::execve(a[0], a[1], a[2]),
+            nr::EXECVEAT => super::process::execveat(a[0] as i32, a[1], a[2], a[3], a[4]),
             nr::WAIT4 => super::process::wait4(a[0], a[1], a[2], a[3]),
             nr::GETUID => libc::getuid().into(),
             nr::GETEUID => libc::geteuid().into(),
