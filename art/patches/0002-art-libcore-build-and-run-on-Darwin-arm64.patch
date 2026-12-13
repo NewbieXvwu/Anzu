@@ -9,7 +9,9 @@ signals, sigwait() in place of sigwaitinfo(), backtrace() for native
 stack dumps, Darwin's machine context in the arm64 fault handler, Apple's
 arm64 native call frame, and libkern byte order. JIT, nterp and zygote
 image remapping are disabled; the switch interpreter runs everything.
-Linux-only libcore calls throw UnsupportedOperationException.
+Linux-only libcore calls throw UnsupportedOperationException, and
+memfd_create() fails with ENOSYS. The page size comes from sysconf() on
+Darwin too: 16 KiB, not the 4 KiB fallback.
 
 Linux-only paths are compiled out: userfaultfd, mremap() and kernel
 version checks in the mark-compact collector (only its stop-the-world
@@ -22,6 +24,7 @@ handled: libunwindstack in place of libbacktrace for stack dumps,
 OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
 ---
  art/libartbase/base/endian_utils.h            |  10 +
+ art/libartbase/base/globals.h                 |   3 +-
  art/libartbase/base/time_utils.cc             |  14 +-
  art/libelffile/elf/elf_utils.h                |   3 +-
  art/libnativeloader/native_loader.cpp         |   7 +
@@ -56,7 +59,7 @@ OsConstantsHolder, the @CriticalNative gettid, and nterp's clinit entry.
  .../ojluni/src/main/native/linux_close.cpp    |   5 +-
  system/core/libutils/include/utils/RWLock.h   |   2 +-
  system/libbase/cmsg.cpp                       |   2 +
- 35 files changed, 539 insertions(+), 59 deletions(-)
+ 36 files changed, 541 insertions(+), 60 deletions(-)
 
 diff --git a/art/libartbase/base/endian_utils.h b/art/libartbase/base/endian_utils.h
 index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123be557f13 100644
@@ -80,6 +83,27 @@ index 414668c0de518dd0fa94074dbfb4874f7d13d1fc..521db46bb890b4e33b7df2659a3d0123
  #include <vector>
  
  namespace art {
+diff --git a/art/libartbase/base/globals.h b/art/libartbase/base/globals.h
+index 3ecde7d87db043b098e68da861fda17cdbcb0d47..24f0695fa40e389bc25990670a48332ed37d49bf 100644
+--- a/art/libartbase/base/globals.h
++++ b/art/libartbase/base/globals.h
+@@ -19,6 +19,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include <unistd.h>
+ 
+ #include "base/macros.h"
+ 
+@@ -126,7 +127,7 @@ static constexpr bool kHostStaticBuildEnabled = false;
+ #ifdef ART_PAGE_SIZE_AGNOSTIC
+ inline ALWAYS_INLINE size_t GetPageSizeSlow() {
+   static_assert(kPageSizeAgnostic, "The dynamic version is only for page size agnostic build");
+-#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
+   static const size_t page_size = sysconf(_SC_PAGE_SIZE);
+ #else
+   static const size_t page_size = 4096;
 diff --git a/art/libartbase/base/time_utils.cc b/art/libartbase/base/time_utils.cc
 index 4e420afcd2e7e2ac987bbe0be5b264a38e1e7d3d..5639533d798873f919ce562994f46ec582990147 100644
 --- a/art/libartbase/base/time_utils.cc
