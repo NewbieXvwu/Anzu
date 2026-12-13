@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "experiments/*"]
 
 [workspace.package]
 version = "0.0.0"
@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 anzu-abi = { path = "crates/abi" }
 anzu-elf = { path = "crates/elf" }
+libc = "0.2"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 
 [workspace.lints.rust]
