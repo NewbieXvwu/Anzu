@@ -1,26 +1,39 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Download an Android emulator system image from Google's SDK repository and
-unpack it into a device-like root file system for development.
+"""Download an Android 16 KB arm64 system image and unpack it into a
+device-like root file system for development.
 
+    tools/fetch-system-image.py --source aosp [--only PATH]... [--out DIR]
     tools/fetch-system-image.py --list
     tools/fetch-system-image.py [--package 'system-images;...'] [--out DIR]
 
-The result is DIR/rootfs: the system partition's root (system-as-root), with
-system_ext, vendor (and product with --product) under it and the APEXes named
-by --apex unpacked at rootfs/apex/<name>, as apexd would mount them. Nothing
-under DIR may be committed: Google's images are not redistributable.
+`--source aosp` reads a pure AOSP build from ci.android.com (the branch,
+target and build pinned below): only the files wanted are fetched, by HTTP
+range requests into the build's target-files zip. AOSP builds are
+redistributable. The default source is a Google emulator image from the SDK
+repository, which is not: nothing unpacked from it may be committed or
+published.
+
+The result is DIR/rootfs: the root of the system partition (system-as-root),
+with system_ext, vendor (and product with --product) under it and the APEXes
+named by --apex unpacked at rootfs/apex/<name>, as apexd would mount them.
+Nothing under DIR is committed.
 
 Needs Python 3.9+, debugfs (e2fsprogs) and, for an EROFS partition,
 fsck.erofs (erofs-utils). Runs on Linux and macOS (brew install e2fsprogs).
 """
 import argparse
+import collections
 import hashlib
+import io
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -32,6 +45,16 @@ INDEXES = ["sys-img/google_apis/sys-img2-3.xml",
            "sys-img/android/sys-img2-3.xml"]
 DEFAULT_PACKAGE = "system-images;android-37.2;google_apis_ps16k;arm64-v8a"
 DEFAULT_APEXES = ["com.android.runtime", "com.android.art", "com.android.i18n"]
+# ci.android.com: the one public branch that builds the platform, its arm64
+# phone target (16 KB-ready userspace) and a build of Android 17.
+CI = "https://ci.android.com/builds/submitted/{build}/{target}/latest/raw/{path}"
+AOSP_BRANCH = "aosp-android-latest-release"
+AOSP_TARGET = "aosp_cf_arm64_only_phone-userdebug"
+AOSP_BUILD = "17174557"
+# target-files directories and where they go in the root file system. The
+# META/*filesystem_config.txt paths are relative to the same root.
+AOSP_TREES = {"ROOT/": "", "SYSTEM/": "system/", "SYSTEM_EXT/": "system_ext/",
+              "VENDOR/": "vendor/"}
 SECTOR = 512
 # The zip's disk images, renamed so they cannot clash with the partitions
 # carved out of them.
@@ -240,12 +263,178 @@ def unpack_apexes(rootfs, wanted, scratch):
         log(f"warning: no APEX named {name}")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def ci_url(build, target, path):
+    """The short-lived signed storage URL ci.android.com redirects to."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        opener.open(CI.format(build=build, target=target, path=path), timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            return e.headers["Location"]
+        raise SystemExit(f"ci.android.com: {path}: HTTP {e.code}")
+    raise SystemExit(f"ci.android.com: {path}: no redirect to the artifact")
+
+
+class RemoteFile(io.RawIOBase):
+    """A ci.android.com artifact read with HTTP range requests, in cached
+    blocks; zipfile reads it like a local file."""
+
+    BLOCK = 1 << 20
+    URL_LIFETIME = 240  # the signed URLs expire after 300 s
+
+    def __init__(self, build, target, path):
+        self.where = (build, target, path)
+        self.url, self.url_time = None, 0.0
+        self.pos = 0
+        self.blocks = collections.OrderedDict()
+        self.fetched = 0
+        _, total = self._get(0, 0)
+        self.size = int(total)
+
+    def _get(self, first, last):
+        for _ in range(4):
+            if self.url is None or time.monotonic() - self.url_time > self.URL_LIFETIME:
+                self.url, self.url_time = ci_url(*self.where), time.monotonic()
+            req = urllib.request.Request(self.url, headers={"Range": f"bytes={first}-{last}"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    data = r.read()
+                    total = r.headers["Content-Range"].rsplit("/", 1)[1]
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 403):  # expired; sign again
+                    self.url = None
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                time.sleep(2)
+                continue
+            self.fetched += len(data)
+            return data, total
+        raise SystemExit(f"{self.where[2]}: range {first}-{last} failed")
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        self.pos = {os.SEEK_SET: 0, os.SEEK_CUR: self.pos, os.SEEK_END: self.size}[whence] + offset
+        return self.pos
+
+    def tell(self):
+        return self.pos
+
+    def readinto(self, buf):
+        n = min(len(buf), self.size - self.pos)
+        if n <= 0:
+            return 0
+        if n > 4 * self.BLOCK:  # a large member: read it straight through
+            data, _ = self._get(self.pos, self.pos + n - 1)
+            buf[:len(data)] = data
+            self.pos += len(data)
+            return len(data)
+        done = 0
+        while done < n:
+            index = self.pos // self.BLOCK
+            block = self.blocks.get(index)
+            if block is None:
+                first = index * self.BLOCK
+                block, _ = self._get(first, min(first + self.BLOCK, self.size) - 1)
+                self.blocks[index] = block
+                if len(self.blocks) > 64:
+                    self.blocks.popitem(last=False)
+            start = self.pos - index * self.BLOCK
+            take = min(n - done, len(block) - start)
+            buf[done:done + take] = block[start:start + take]
+            done += take
+            self.pos += take
+        return done
+
+
+def filesystem_config(z):
+    """{path relative to the root: mode} from META/*filesystem_config.txt."""
+    modes = {}
+    for name in z.namelist():
+        if not (name.startswith("META/") and name.endswith("filesystem_config.txt")):
+            continue
+        for line in z.read(name).decode().splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and not line.startswith(" "):
+                modes[fields[0]] = int(fields[3], 8)
+    return modes
+
+
+def fetch_aosp(args, rootfs):
+    """Unpack the wanted part of the AOSP build's target files into rootfs."""
+    trees = dict(AOSP_TREES)
+    if args.product:
+        trees["PRODUCT/"] = "product/"
+    artifact = f"{args.target.rsplit('-', 1)[0]}-target_files-{args.build}.zip"
+    log(f"reading {artifact} from ci.android.com ({AOSP_BRANCH}, build {args.build})")
+    remote = RemoteFile(args.build, args.target, artifact)
+    z = zipfile.ZipFile(io.BufferedReader(remote, 1 << 16))
+    modes = filesystem_config(z)
+    only = [p.strip("/") for p in args.only or []]
+
+    def wanted(path):
+        return not only or any(path == p or path.startswith(p + "/") or p.startswith(path + "/")
+                               for p in only)
+
+    count = 0
+    links = []
+    for info in z.infolist():
+        tree = next((t for t in trees if info.filename.startswith(t)), None)
+        if tree is None:
+            continue
+        rel = (trees[tree] + info.filename[len(tree):]).rstrip("/")
+        if not rel or not wanted(rel):
+            continue
+        dest = os.path.join(rootfs, rel)
+        kind = stat.S_IFMT(info.external_attr >> 16)
+        if os.path.islink(dest):  # a root-level link where a partition goes
+            os.remove(dest)
+        if info.is_dir():
+            os.makedirs(dest, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if kind == stat.S_IFLNK:
+            links.append((z.read(info).decode(), dest))
+            continue
+        with z.open(info) as src, open(dest, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1 << 22)
+        os.chmod(dest, modes.get(rel, 0o644) & 0o777)
+        count += 1
+    for target, dest in links:
+        if not os.path.lexists(dest):
+            os.symlink(target, dest)
+    for rel, mode in modes.items():  # directories, once their files are in
+        dest = os.path.join(rootfs, rel)
+        if rel and os.path.isdir(dest) and not os.path.islink(dest):
+            os.chmod(dest, mode & 0o777)
+    if not only or wanted("system/build.prop"):
+        shutil.copy(os.path.join(rootfs, "system", "build.prop"),
+                    os.path.join(os.path.dirname(rootfs), "build.prop"))
+    log(f"{count} files and {len(links)} links, {remote.fetched / 2**20:.0f} MiB fetched")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--list", action="store_true", help="list arm64 16 KB packages and exit")
-    ap.add_argument("--package", default=DEFAULT_PACKAGE)
-    ap.add_argument("--zip", help="use this already downloaded package zip")
-    ap.add_argument("--out", default="work/images/" + DEFAULT_PACKAGE.split(";")[1] + "-ps16k")
+    ap.add_argument("--source", choices=["sdk", "aosp"], default="sdk",
+                    help="Google's SDK repository (default) or an AOSP build on ci.android.com")
+    ap.add_argument("--list", action="store_true", help="list arm64 16 KB SDK packages and exit")
+    ap.add_argument("--package", default=DEFAULT_PACKAGE, help="SDK package")
+    ap.add_argument("--zip", help="use this already downloaded SDK package zip")
+    ap.add_argument("--build", default=AOSP_BUILD, help="ci.android.com build id")
+    ap.add_argument("--target", default=AOSP_TARGET, help="ci.android.com target")
+    ap.add_argument("--only", action="append", metavar="PATH",
+                    help="with --source aosp, fetch only this path in the root (repeatable)")
+    ap.add_argument("--out", help="default: work/images/<release>")
     ap.add_argument("--apex", action="append", help="APEX to unpack (repeatable); "
                     "default: " + ", ".join(DEFAULT_APEXES))
     ap.add_argument("--product", action="store_true", help="also unpack the product partition")
@@ -256,12 +445,24 @@ def main():
         list_packages()
         return
 
+    if args.out is None:
+        args.out = ("work/images/aosp-" + args.build if args.source == "aosp"
+                    else "work/images/" + args.package.split(";")[1] + "-ps16k")
     out = os.path.abspath(args.out)
     scratch = os.path.join(out, "scratch")
     rootfs = os.path.join(out, "rootfs")
     if os.path.exists(rootfs):
         raise SystemExit(f"{rootfs} exists; remove it first")
     os.makedirs(scratch, exist_ok=True)
+
+    if args.source == "aosp":
+        os.makedirs(rootfs)
+        fetch_aosp(args, rootfs)
+        if os.path.isdir(os.path.join(rootfs, "system", "apex")):
+            unpack_apexes(rootfs, args.apex or DEFAULT_APEXES, scratch)
+        shutil.rmtree(scratch)
+        log(f"done: {rootfs}")
+        return
 
     zip_path = args.zip
     if not zip_path:

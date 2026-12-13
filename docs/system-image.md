@@ -1,17 +1,33 @@
 # Development system image
 
-Until Anzu builds its own Android, it develops against Google's 16 KB-page
-arm64 emulator image. The same image runs in the Android Emulator on an Apple
-Silicon Mac, which makes it the reference for differential tests.
+Until Anzu builds its own Android, it develops against two builds of Android
+17 with 16 KB-ready arm64 userspace, both unpacked by
+`tools/fetch-system-image.py` into `work/` and never committed:
 
-`tools/fetch-system-image.py` downloads and unpacks it; `--list` shows the
-other 16 KB arm64 packages. The unpacked tree and the download are never
-committed and never shipped: the image is Google's, under the Android SDK
-License, and includes non-free Google components. Anzu only uses the AOSP
-components in it, which their own open-source licences govern. Releases will
-use an image built from AOSP or LineageOS instead.
+- **An AOSP build from ci.android.com** (`--source aosp`): redistributable,
+  so CI's guest root comes from it. The script fetches only the files asked
+  for (`--only`) by range requests into the build's target-files zip.
+- **Google's emulator image** (the default source; `--list` shows the other
+  16 KB arm64 packages): it runs in the Android Emulator on an Apple Silicon
+  Mac, which makes it the reference for differential tests. It is Google's,
+  under the Android SDK License, with non-free Google components, so it is
+  never shipped; Anzu only uses its AOSP components.
 
-## The current image
+Releases will use an image Anzu builds from AOSP or LineageOS.
+
+## The AOSP build
+
+Branch `aosp-android-latest-release`, target
+`aosp_cf_arm64_only_phone-userdebug` (Cuttlefish), build `17174557`: Android
+17, SDK 37.2, build `CP4A.261205.010`, `userdebug`, security patch
+2026-12-05. It is the only public branch that builds the platform, and it has
+no emulator target. Its userspace is built for 16 KB pages (every `PT_LOAD`
+is 16 KB aligned); only its kernel is 4 KB, and Anzu does not use the kernel.
+Its APEXes are AOSP's own, unsigned by Google. The target files keep each
+partition unpacked (`ROOT/`, `SYSTEM/`, `VENDOR/` …), with permissions in
+`META/*filesystem_config.txt`, which the script applies.
+
+## The emulator image
 
 `system-images;android-37.2;google_apis_ps16k;arm64-v8a`, revision 7: Android
 17 QPR2 (SDK 37.2), build `CP41.260831.015`, `userdebug`, security patch
