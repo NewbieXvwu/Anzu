@@ -1434,3 +1434,48 @@ fn looper_requests_a_worker_on_plain_reply_completion() {
         [Return::Noop, Return::TransactionComplete, Return::Reply(_)]
     ));
 }
+
+#[test]
+fn spawn_waits_for_the_last_idle_looper_and_respects_registration() {
+    let World {
+        mut client,
+        mut svc,
+        client_handle,
+        ..
+    } = world();
+    assert_eq!(
+        svc.ioctl(BINDER_SET_MAX_THREADS, &1u32.to_le_bytes()).0,
+        Ok(0)
+    );
+    let main = svc.thread;
+    assert_eq!(svc.dev.poll(main), Ok(false));
+    svc.thread.tid = 22;
+    svc.talk(&[Command::EnterLooper], false, true).unwrap();
+    assert_eq!(svc.dev.poll(svc.thread), Ok(false));
+
+    let mut send = |svc: &mut P, prefix| {
+        let call = client.call(client_handle, ECHO, TF_ONE_WAY, b"", &[]);
+        assert_eq!(client.drain(&[call]), [Return::TransactionComplete]);
+        let rs = svc.talk(&[], true, true).unwrap();
+        assert_eq!(rs[0], prefix);
+        let tr = deliveries(&rs)[0].1;
+        svc.talk(&[Command::FreeBuffer(tr.buffer)], false, true)
+            .unwrap();
+    };
+    let spare = svc.thread;
+    svc.thread = main;
+    send(&mut svc, Return::Noop);
+    svc.thread = spare;
+    svc.talk(&[Command::ExitLooper], false, true).unwrap();
+    svc.thread = main;
+    send(&mut svc, Return::SpawnLooper);
+    send(&mut svc, Return::Noop); // Request still pending.
+    svc.thread.tid = 23;
+    svc.talk(&[Command::RegisterLooper], false, true).unwrap();
+    send(&mut svc, Return::Noop); // Pool at its limit.
+    assert_eq!(
+        svc.ioctl(BINDER_SET_MAX_THREADS, &2u32.to_le_bytes()).0,
+        Ok(0)
+    );
+    send(&mut svc, Return::SpawnLooper);
+}
