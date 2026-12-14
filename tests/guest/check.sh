@@ -9,8 +9,8 @@ anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 dir=$2
 shift 2
 # binder needs the runtime's device, which qemu-user has no counterpart of.
-tests="hello:7 hello-pie:7 bionic:3 files:0 signals:0 binder:0"
-for name in hello hello-pie bionic files signals binder; do
+tests="hello:7 hello-pie:7 bionic:3 files:0 signals:0 binder:0 threads:0"
+for name in hello hello-pie bionic files signals binder threads; do
     "$anzu" translate "$@" "$dir/$name" -o "$dir/$name.anzu"
     codesign -s - -f "$dir/$name.anzu"
 done
