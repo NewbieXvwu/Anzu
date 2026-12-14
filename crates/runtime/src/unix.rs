@@ -33,8 +33,9 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::thread::ThreadId;
 
 use anzu_abi::errno::{
     EADDRINUSE, EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EINTR, EINVAL,
@@ -351,16 +352,26 @@ impl<F: UnixFile> Drop for InflightFile<F> {
     }
 }
 
+struct GcState {
+    owner: Option<ThreadId>,
+    pending: bool,
+}
+
 struct InflightBucket<F: UnixFile> {
     entries: Mutex<HashMap<PollableId, Weak<UnixSocket<F>>>>,
-    gc_running: AtomicBool,
+    gc_state: Mutex<GcState>,
+    gc_done: Condvar,
 }
 
 impl<F: UnixFile> InflightBucket<F> {
     fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            gc_running: AtomicBool::new(false),
+            gc_state: Mutex::new(GcState {
+                owner: None,
+                pending: false,
+            }),
+            gc_done: Condvar::new(),
         }
     }
 }
@@ -390,32 +401,65 @@ fn register_inflight<F: UnixFile>(sock: &Arc<UnixSocket<F>>) {
 /// receive queue drained outside locks, breaking self-send and multi-socket
 /// cycles.
 ///
+/// Passes on a given file type `F` are serialized so that temporary `Arc`
+/// upgrades from one pass never inflate another pass's reachability count, and
+/// no collection request arriving while a pass is in progress is ever dropped:
+/// cross-thread callers wait for the active pass to finish and then run a full
+/// pass of their own, while same-thread reentrant calls (from dropping drained
+/// sockets during a pass) mark the bucket pending so the active call loops
+/// until quiescent.
+///
 /// Returns the number of cyclic sockets whose receive queues were drained.
 pub fn collect_garbage<F: UnixFile>() -> usize {
     let bucket = gc_bucket::<F>();
-    if bucket
-        .gc_running
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
+    let me = std::thread::current().id();
     {
-        return 0;
+        let mut st = bucket.gc_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.owner == Some(me) {
+            // Reentrant call from dropping drained sockets/files on the thread
+            // currently running GC: request another pass before returning.
+            st.pending = true;
+            return 0;
+        }
+        while st.owner.is_some() {
+            st = bucket.gc_done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.owner = Some(me);
+        st.pending = false;
     }
 
-    struct Reset<'a>(&'a AtomicBool);
-    impl Drop for Reset<'_> {
+    struct OwnerGuard<'a, F: UnixFile>(&'a InflightBucket<F>);
+    impl<F: UnixFile> Drop for OwnerGuard<'_, F> {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
+            let mut st = self.0.gc_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.owner = None;
+            self.0.gc_done.notify_all();
         }
     }
-    let _reset = Reset(&bucket.gc_running);
+    let guard = OwnerGuard(&bucket);
 
-    // Snapshot all tracked inflight sockets and prune entries with zero inflight refs.
+    let mut total_collected = 0usize;
+    loop {
+        total_collected += run_gc_pass(&bucket);
+
+        let mut st = bucket.gc_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.pending {
+            st.owner = None;
+            bucket.gc_done.notify_all();
+            std::mem::forget(guard);
+            return total_collected;
+        }
+        st.pending = false;
+    }
+}
+
+fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
+    // Snapshot all tracked inflight sockets without calling `Weak::upgrade`
+    // while holding `bucket.entries`, so dropping a temporary `Arc` can never
+    // re-enter `close()` with `bucket.entries` locked.
     let tracked: Vec<(PollableId, Weak<UnixSocket<F>>)> = {
         let mut entries = bucket.entries.lock().unwrap();
-        entries.retain(|_, w| {
-            w.upgrade()
-                .is_some_and(|s| s.inner.inflight.load(Ordering::SeqCst) > 0)
-        });
+        entries.retain(|_, w| w.strong_count() > 0);
         if entries.is_empty() {
             return 0;
         }
@@ -425,28 +469,33 @@ pub fn collect_garbage<F: UnixFile>() -> usize {
             .collect()
     };
 
-    // Inspect each tracked socket's strong count WITHOUT holding an extra upgrade Arc
-    // while reading strong_count. A socket is an external root if Weak::strong_count
-    // exceeds its inflight count (at least one handle is held outside any recv_q).
+    // Upgrade each tracked socket and classify external roots. Because GC
+    // passes on `bucket` are serialized, no other pass holds temporary strong
+    // references to these sockets.
     let mut all_live: HashMap<PollableId, Arc<UnixSocket<F>>> = HashMap::new();
+    let mut zero_inflight: Vec<(PollableId, Arc<UnixSocket<F>>)> = Vec::new();
     let mut reachable: HashSet<PollableId> = HashSet::new();
     let mut queue: VecDeque<PollableId> = VecDeque::new();
 
     for (id, weak) in &tracked {
-        let total_strong = weak.strong_count();
-        if total_strong == 0 {
+        let Some(arc) = weak.upgrade() else {
+            continue;
+        };
+        let inflight = arc.inner.inflight.load(Ordering::SeqCst);
+        if inflight == 0 {
+            zero_inflight.push((*id, arc));
             continue;
         }
-        if let Some(arc) = weak.upgrade() {
-            // Note: `arc` adds +1 to strong_count, so compare `total_strong`
-            // (measured before upgrade) against `inflight`.
-            let inflight = arc.inner.inflight.load(Ordering::SeqCst);
-            if total_strong > inflight {
-                reachable.insert(*id);
-                queue.push_back(*id);
-            }
-            all_live.insert(*id, arc);
+        // `arc` itself contributes +1 to `strong_count`. Reading `inflight`
+        // before `Arc::strong_count` is conservative against a concurrent
+        // `InflightFile::new` (which already holds an `Arc` before bumping
+        // `inflight`).
+        let other_strong = Arc::strong_count(&arc).saturating_sub(1);
+        if other_strong > inflight {
+            reachable.insert(*id);
+            queue.push_back(*id);
         }
+        all_live.insert(*id, arc);
     }
 
     // Also inspect any tracked socket whose peer is externally alive and could
@@ -490,11 +539,19 @@ pub fn collect_garbage<F: UnixFile>() -> usize {
     drop(all_live);
     drop(drained_msgs);
 
-    // Prune now-dead entries from the inflight table.
+    // Prune now-dead entries and entries that still have zero inflight refs.
+    // Keep `zero_inflight` alive across the lock so no `Arc` drops while
+    // `bucket.entries` is held.
     {
         let mut entries = bucket.entries.lock().unwrap();
+        for (id, arc) in &zero_inflight {
+            if arc.inner.inflight.load(Ordering::SeqCst) == 0 {
+                entries.remove(id);
+            }
+        }
         entries.retain(|_, w| w.strong_count() > 0);
     }
+    drop(zero_inflight);
 
     collected
 }
@@ -3550,17 +3607,35 @@ mod tests {
 
     #[test]
     fn self_sent_socket_and_cycle_are_collected_without_leaking() {
+        // Use a file type local to this test so parallel tests sharing
+        // `TestFile` cannot trigger a collection between `drop(a)` and `drop(b)`
+        // or steal the return count of the explicit `collect_garbage()` call.
+        #[derive(Clone)]
+        enum IsolatedFile {
+            Regular(#[allow(dead_code)] Arc<DropTag>),
+            Socket(Arc<UnixSocket<Self>>),
+        }
+
+        impl UnixFile for IsolatedFile {
+            fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+                match self {
+                    Self::Socket(s) => Some(s),
+                    Self::Regular(_) => None,
+                }
+            }
+        }
+
         // 1. Self-sent socket: `a` sent via `b` into `a`'s own receive queue.
-        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let (a, b, _) = UnixSocket::<IsolatedFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
         let weak_a = Arc::downgrade(&a);
         let drops = Arc::new(AtomicUsize::new(0));
-        let tag = TestFile::Regular(Arc::new(DropTag {
+        let tag = IsolatedFile::Regular(Arc::new(DropTag {
             id: 7,
             drops: Arc::clone(&drops),
         }));
         let caller = CallerCreds::new(10, 0, 0);
 
-        let mut to_send = [Some(TestFile::Socket(Arc::clone(&a))), Some(tag)];
+        let mut to_send = [Some(IsolatedFile::Socket(Arc::clone(&a))), Some(tag)];
         b.sendmsg(
             b"self",
             &encode_rights(&[0, 1]),
@@ -3581,12 +3656,12 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
         // 2. Two-socket cycle: `p1` queued inside `p2` and `p2` queued inside `p1`.
-        let (p1, q1, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
-        let (p2, q2, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let (p1, q1, _) = UnixSocket::<IsolatedFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let (p2, q2, _) = UnixSocket::<IsolatedFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
         let weak_p1 = Arc::downgrade(&p1);
         let weak_p2 = Arc::downgrade(&p2);
 
-        let mut s1 = [Some(TestFile::Socket(Arc::clone(&p2)))];
+        let mut s1 = [Some(IsolatedFile::Socket(Arc::clone(&p2)))];
         q1.sendmsg(
             b"1",
             &encode_rights(&[0]),
@@ -3597,7 +3672,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut s2 = [Some(TestFile::Socket(Arc::clone(&p1)))];
+        let mut s2 = [Some(IsolatedFile::Socket(Arc::clone(&p1)))];
         q2.sendmsg(
             b"2",
             &encode_rights(&[0]),
@@ -3614,8 +3689,248 @@ mod tests {
         drop(q2);
         drop(p1);
         drop(p2);
-        assert!(collect_garbage::<TestFile>() >= 2);
+        assert!(collect_garbage::<IsolatedFile>() >= 2);
         assert!(weak_p1.upgrade().is_none());
         assert!(weak_p2.upgrade().is_none());
+    }
+
+    #[test]
+    fn reentrant_drop_during_gc_runs_followup_pass() {
+        // Dropping a carried file inside cycle 1 releases the last external
+        // handle to cycle 2 and drops a peer socket, re-entering
+        // `collect_garbage` on the same thread. The follow-up pass must break
+        // cycle 2 before the outer `drop(b1)` returns.
+        struct RunOnDrop(Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>);
+        impl Drop for RunOnDrop {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.lock().unwrap().take() {
+                    f();
+                }
+            }
+        }
+
+        // Wrap `RunOnDrop` inside a dedicated file type so `Drop` fires when
+        // cycle 1's drained message drops.
+        #[derive(Clone)]
+        enum ReentrantFile {
+            Socket(Arc<UnixSocket<Self>>),
+            OnDrop(#[allow(dead_code)] Arc<RunOnDrop>),
+        }
+
+        impl UnixFile for ReentrantFile {
+            fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+                match self {
+                    Self::Socket(s) => Some(s),
+                    Self::OnDrop(_) => None,
+                }
+            }
+        }
+
+        let caller = CallerCreds::new(11, 0, 0);
+
+        // Cycle 2: `a2` queued inside `a2`, initially kept alive by an external handle
+        // owned by the hook inside cycle 1.
+        let (a2, b2, _) = UnixSocket::<ReentrantFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let weak_a2 = Arc::downgrade(&a2);
+        let mut s2 = [Some(ReentrantFile::Socket(Arc::clone(&a2)))];
+        b2.sendmsg(
+            b"c2",
+            &encode_rights(&[0]),
+            0,
+            None,
+            &caller,
+            |_| s2[0].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        let hook = Arc::new(RunOnDrop(Arc::new(Mutex::new(Some(Box::new(move || {
+            drop(a2);
+            drop(b2);
+        }))))));
+
+        // Cycle 1: `a1` queued inside `a1`, carrying `hook`.
+        let (a1, b1, _) = UnixSocket::<ReentrantFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let weak_a1 = Arc::downgrade(&a1);
+        let mut s1 = [
+            Some(ReentrantFile::Socket(Arc::clone(&a1))),
+            Some(ReentrantFile::OnDrop(hook)),
+        ];
+        b1.sendmsg(
+            b"c1",
+            &encode_rights(&[0, 1]),
+            0,
+            None,
+            &caller,
+            |fd| s1[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        drop(a1);
+        drop(b1);
+
+        assert!(weak_a1.upgrade().is_none());
+        assert!(weak_a2.upgrade().is_none());
+    }
+
+    #[test]
+    fn concurrent_cycle_drops_collect_every_socket() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 32;
+
+        // Keep one externally reachable socket with an in-flight socket in its
+        // receive queue for the entire stress run to prove concurrent GC passes
+        // never falsely drain live sockets.
+        let caller = CallerCreds::new(42, 0, 0);
+        let (live_rx, live_tx, _) =
+            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let (carried, carried_peer, _) =
+            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let live_drops = Arc::new(AtomicUsize::new(0));
+        let mut live_send = [
+            Some(TestFile::Socket(Arc::clone(&carried))),
+            Some(TestFile::Regular(Arc::new(DropTag {
+                id: 99,
+                drops: Arc::clone(&live_drops),
+            }))),
+        ];
+        live_tx
+            .sendmsg(
+                b"alive",
+                &encode_rights(&[0, 1]),
+                0,
+                None,
+                &caller,
+                |fd| live_send[fd as usize].take().ok_or(EBADF),
+                None,
+            )
+            .unwrap();
+        drop(carried);
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let total_drops = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for tid in 0..THREADS {
+            let barrier = Arc::clone(&barrier);
+            let total_drops = Arc::clone(&total_drops);
+            handles.push(std::thread::spawn(move || {
+                let caller = CallerCreds::new(100 + tid as i32, 0, 0);
+                for round in 0..ROUNDS {
+                    if round % 2 == 0 {
+                        // Self-sent cycle broken automatically by `drop(b)`.
+                        let (a, b, _) =
+                            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+                        let weak_a = Arc::downgrade(&a);
+                        let tag = TestFile::Regular(Arc::new(DropTag {
+                            id: round as u32,
+                            drops: Arc::clone(&total_drops),
+                        }));
+                        let mut files = [Some(TestFile::Socket(Arc::clone(&a))), Some(tag)];
+                        b.sendmsg(
+                            b"self",
+                            &encode_rights(&[0, 1]),
+                            0,
+                            None,
+                            &caller,
+                            |fd| files[fd as usize].take().ok_or(EBADF),
+                            None,
+                        )
+                        .unwrap();
+
+                        drop(a);
+                        barrier.wait();
+                        drop(b);
+                        assert!(
+                            weak_a.upgrade().is_none(),
+                            "thread {tid} round {round}: self-sent socket leaked"
+                        );
+                    } else {
+                        // Two-socket cycle broken by dropping a peer after both
+                        // cycle members drop, exercising concurrent `collect_garbage`.
+                        let (p1, q1, _) =
+                            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+                        let (p2, q2, _) =
+                            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+                        let weak_p1 = Arc::downgrade(&p1);
+                        let weak_p2 = Arc::downgrade(&p2);
+                        let tag = TestFile::Regular(Arc::new(DropTag {
+                            id: round as u32,
+                            drops: Arc::clone(&total_drops),
+                        }));
+                        let mut f1 = [Some(TestFile::Socket(Arc::clone(&p2))), Some(tag)];
+                        q1.sendmsg(
+                            b"1",
+                            &encode_rights(&[0, 1]),
+                            0,
+                            None,
+                            &caller,
+                            |fd| f1[fd as usize].take().ok_or(EBADF),
+                            None,
+                        )
+                        .unwrap();
+                        let mut f2 = [Some(TestFile::Socket(Arc::clone(&p1)))];
+                        q2.sendmsg(
+                            b"2",
+                            &encode_rights(&[0]),
+                            0,
+                            None,
+                            &caller,
+                            |_| f2[0].take().ok_or(EBADF),
+                            None,
+                        )
+                        .unwrap();
+
+                        drop(p1);
+                        drop(p2);
+                        drop(q1);
+                        barrier.wait();
+                        drop(q2);
+                        assert!(
+                            weak_p1.upgrade().is_none(),
+                            "thread {tid} round {round}: cycle p1 leaked"
+                        );
+                        assert!(
+                            weak_p2.upgrade().is_none(),
+                            "thread {tid} round {round}: cycle p2 leaked"
+                        );
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(total_drops.load(Ordering::SeqCst), THREADS * ROUNDS);
+        assert_eq!(live_drops.load(Ordering::SeqCst), 0);
+
+        // Verify the live socket kept its queued message and rights intact.
+        let mut buf = [0u8; 16];
+        let mut ctrl = [0u8; 128];
+        let mut received = Vec::new();
+        let res = live_rx
+            .recvmsg(
+                &mut buf,
+                &mut ctrl,
+                0,
+                |f, _| {
+                    received.push(f);
+                    Ok(received.len() as i32 - 1)
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(&buf[..res.len], b"alive");
+        assert_eq!(received.len(), 2);
+        drop(received);
+        drop(carried_peer);
+        drop(live_tx);
+        drop(live_rx);
+        assert_eq!(live_drops.load(Ordering::SeqCst), 1);
     }
 }
