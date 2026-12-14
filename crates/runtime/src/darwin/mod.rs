@@ -100,7 +100,8 @@ impl Loaded {
     }
 }
 
-fn map_image(path: &Path) -> Result<Loaded, String> {
+/// Maps the translated image at `path`, shown to the guest as `shown`.
+fn map_image(path: &Path, shown: &str) -> Result<Loaded, String> {
     let translated::Opened { file, data, image } = translated::open(path)?;
     let interp = image.interpreter(&data);
 
@@ -159,6 +160,8 @@ fn map_image(path: &Path) -> Result<Loaded, String> {
         p
     };
     let slide = base as u64 - GUEST_OFFSET;
+    let mut maps = vm::maps();
+    maps.map(base as u64, span as u64, vm::anon(0, false, None));
     for s in &image.segments {
         let at = slide + s.vmaddr;
         let prot = s.prot as libc::c_int;
@@ -177,6 +180,11 @@ fn map_image(path: &Path) -> Result<Loaded, String> {
             if p == libc::MAP_FAILED {
                 return Err(os_error(&format!("mapping {}", s.name)));
             }
+            maps.map(
+                at,
+                vm::pages(s.filesize),
+                vm::file(prot as u64, false, shown, file.as_raw_fd(), s.fileoff),
+            );
         }
         if s.vmsize > s.filesize {
             // SAFETY: as above.
@@ -192,6 +200,14 @@ fn map_image(path: &Path) -> Result<Loaded, String> {
             };
             if p == libc::MAP_FAILED {
                 return Err(os_error(&format!("mapping {}'s zero fill", s.name)));
+            }
+            let filled = vm::pages(s.filesize);
+            if vm::pages(s.vmsize) > filled {
+                maps.map(
+                    at + filled,
+                    vm::pages(s.vmsize) - filled,
+                    vm::anon(prot as u64, false, None),
+                );
             }
         }
     }
@@ -372,10 +388,10 @@ pub fn run(
     futex::init()?;
     signal::init(opts.sigmask, opts.sigign, sme)?;
 
-    let loaded = map_image(&program)?;
+    let loaded = map_image(&program, path)?;
     let info = loaded.image.info.clone();
     let interp = match &loaded.interp {
-        Some(i) if translated.is_some() => Some(map_image(&image_of(i)?)?),
+        Some(i) if translated.is_some() => Some(map_image(&image_of(i)?, i)?),
         Some(i) => return Err(format!("{path} needs {i}: run it with --translated")),
         None => None,
     };
@@ -399,6 +415,15 @@ pub fn run(
     if stack == libc::MAP_FAILED {
         return Err(os_error("allocating the guest stack"));
     }
+    vm::maps().map(
+        stack as u64,
+        STACK_SIZE as u64,
+        vm::anon(
+            (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            false,
+            Some("[stack]"),
+        ),
+    );
     let top = stack as u64 + STACK_SIZE as u64;
 
     let mut random = [0u8; 16];

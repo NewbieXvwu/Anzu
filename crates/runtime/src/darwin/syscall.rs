@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anzu_abi::errno::*;
 use anzu_abi::nr;
 
-use super::{files, fs};
+use super::{files, fs, vm};
 use crate::errno::from_darwin;
 
 static STRACE: AtomicBool = AtomicBool::new(false);
@@ -48,6 +48,31 @@ const LINUX_MAP_IGNORED: u64 = 0x100 | 0x800 | 0x1000 | 0x2000 | 0x8000 | 0x1_00
 const PROT_ARM64_ONLY: u64 = 0x10 | 0x20;
 
 fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
+    let mut maps = vm::maps();
+    let r = place(addr, len, prot, flags, fd, off);
+    if r >= 0 {
+        let shared = flags & LINUX_MAP_SHARED != 0;
+        let file = (flags & LINUX_MAP_ANONYMOUS == 0)
+            .then(|| files::get(fd as i32).ok())
+            .flatten();
+        let region = match file {
+            // The binder receive area is not copied on fork either.
+            Some(f) => vm::file(
+                prot,
+                shared || f.binder.is_some(),
+                f.path.as_deref().unwrap_or(""),
+                f.fd(),
+                off,
+            ),
+            None => vm::anon(prot, shared, None),
+        };
+        maps.map(r as u64, vm::pages(len), region);
+    }
+    r
+}
+
+/// `mmap` on the host, for each kind of file.
+fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     let known = LINUX_MAP_SHARED
         | LINUX_MAP_PRIVATE
         | LINUX_MAP_FIXED
@@ -183,29 +208,49 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i6
     }
     let old_len = old_len.next_multiple_of(page);
     let new_len = new_len.next_multiple_of(page);
+    let mut maps = vm::maps();
     if flags & FIXED == 0 && new_len <= old_len {
         if new_len < old_len {
             // SAFETY: the tail of the guest's own mapping.
             unsafe { libc::munmap((old + new_len) as *mut _, (old_len - new_len) as usize) };
+            maps.unmap(old + new_len, old_len - new_len);
         }
         return old as i64;
     }
     if flags & MAYMOVE == 0 {
         return -ENOMEM;
     }
-    super::vm::move_pages(
+    let r = vm::move_pages(
         old,
         old_len,
         new_len,
         (flags & FIXED != 0).then_some(new_addr),
-    )
+    );
+    if r >= 0 {
+        maps.remap(old, old_len, r as u64, new_len);
+    }
+    r
 }
 
-fn prctl(option: u64) -> i64 {
+fn prctl(a: [u64; 6]) -> i64 {
     // linux/prctl.h
     const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
     const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
-    match option {
+    const PR_SET_VMA: u64 = 0x5356_4d41;
+    const PR_SET_VMA_ANON_NAME: u64 = 0;
+    match a[0] {
+        PR_SET_VMA if a[1] == PR_SET_VMA_ANON_NAME => {
+            // SAFETY: a guest string, or none to clear the name.
+            let name = (a[4] != 0)
+                .then(|| unsafe { std::ffi::CStr::from_ptr(a[4] as *const libc::c_char) })
+                .map(|n| n.to_string_lossy());
+            let mut maps = vm::maps();
+            if maps.name(a[2], vm::pages(a[3]), name.as_deref()) {
+                0
+            } else {
+                -EINVAL
+            }
+        }
         // Darwin's system calls reject tagged pointers with EFAULT, so the
         // guest gets no tagged-address ABI and bionic leaves pointers plain.
         PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => -EINVAL,
@@ -467,20 +512,34 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             }
             nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
             nr::MREMAP => mremap(a[0], a[1], a[2], a[3], a[4]),
-            nr::MUNMAP => ret(libc::munmap(a[0] as *mut _, a[1] as usize).into()),
-            nr::MPROTECT => ret(libc::mprotect(
-                a[0] as *mut _,
-                a[1] as usize,
-                (a[2] & !PROT_ARM64_ONLY) as i32,
-            )
-            .into()),
+            nr::MUNMAP => {
+                let mut maps = vm::maps();
+                let r = ret(libc::munmap(a[0] as *mut _, a[1] as usize).into());
+                if r == 0 {
+                    maps.unmap(a[0], vm::pages(a[1]));
+                }
+                r
+            }
+            nr::MPROTECT => {
+                let mut maps = vm::maps();
+                let r = ret(libc::mprotect(
+                    a[0] as *mut _,
+                    a[1] as usize,
+                    (a[2] & !PROT_ARM64_ONLY) as i32,
+                )
+                .into());
+                if r == 0 {
+                    maps.protect(a[0], vm::pages(a[1]), vm::anon(a[2], false, None).prot);
+                }
+                r
+            }
             nr::MADVISE => 0,
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
             nr::FUTEX => super::futex::syscall(a),
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
-            nr::PRCTL => prctl(a[0]),
+            nr::PRCTL => prctl(a),
             nr::IOCTL => match files::get(a[0] as i32) {
                 Ok(f) => super::binder::ioctl(&f, a[1], a[2]).unwrap_or(-ENOTTY),
                 Err(e) => -e,

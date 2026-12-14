@@ -5,14 +5,16 @@
 //! answers the system calls the guest makes.
 //!
 //! The host-neutral parts (stack layout, errno values, uname, descriptor
-//! tables, futex, wait queues, eventfd and epoll) build and test anywhere;
-//! the [`darwin`] backend loads and runs images on Apple hosts.
+//! tables, mapping records, futex, wait queues, eventfd and epoll) build
+//! and test anywhere; the [`darwin`] backend loads and runs images on Apple
+//! hosts.
 
 pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod fdtable;
 pub mod futex;
+pub mod mm;
 pub mod signal;
 pub mod stack;
 pub mod uname;
