@@ -1,33 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Host-neutral in-process `AF_UNIX` sockets (`SOCK_STREAM`, `SOCK_DGRAM`,
-//! and `SOCK_SEQPACKET`).
+//! and `SOCK_SEQPACKET`) with `SCM_RIGHTS`, `SCM_CREDENTIALS`, `SO_PEERCRED`,
+//! and `SO_PEERSEC`.
 //!
 //! Because all guest processes live in one host process, Unix-domain sockets
 //! between guest processes are implemented directly in memory on top of
 //! [`crate::waitq`] without host sockets.
 //!
-//! Semantics follow `man 7 unix`, `man 2 socket`, and `man 2 recvmsg`.
-//! Ancillary data (`SCM_RIGHTS`, `SCM_CREDENTIALS`, `SO_PEERCRED`) is left as
-//! a typed slot on queued messages for the follow-up issue (#78).
+//! # Breaking cycles of sockets in flight
+//!
+//! A socket sent over itself (or a cycle of sockets `A -> B -> A` sitting in
+//! receive queues) creates an `Arc<UnixSocket<F>>` reference cycle that plain
+//! reference counting cannot free. To break such cycles without leaking:
+//!
+//! 1. File types that can hold a [`UnixSocket`] implement [`UnixFile::as_unix_socket`].
+//! 2. Whenever a file referencing a `UnixSocket<F>` is queued in `SCM_RIGHTS`,
+//!    that socket's atomic `inflight` counter is incremented and a `Weak<UnixSocket<F>>`
+//!    is recorded in a per-`F` inflight table; dequeuing or dropping the message
+//!    decrements `inflight`.
+//! 3. [`collect_garbage`] implements Linux's mark-and-sweep reachability rule:
+//!    any inflight socket with `Arc::strong_count > inflight` has at least one
+//!    handle outside receive queues and is a root; BFS marks all sockets reachable
+//!    from roots through `recv_q`s; any remaining unmarked inflight socket is part
+//!    of an unreachable cycle, so its `recv_q` is drained outside locks, breaking
+//!    the `Arc` cycle and dropping all cyclic sockets and carried files.
+//! 4. [`UnixSocket::close`] drains `recv_q` immediately and triggers
+//!    [`collect_garbage`]; dropping any [`UnixSocket`] also triggers
+//!    [`collect_garbage`] whenever inflight sockets exist.
+//!
+//! Semantics follow `man 7 unix`, `man 2 socket`, `man 2 recvmsg`, and `man 3 cmsg`.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::any::{Any, TypeId};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anzu_abi::errno::{
     EADDRINUSE, EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EINTR, EINVAL,
-    EISCONN, EMSGSIZE, ENOPROTOOPT, ENOTCONN, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT, EPROTOTYPE,
-    ESOCKTNOSUPPORT,
+    EISCONN, EMSGSIZE, ENOPROTOOPT, ENOTCONN, EOPNOTSUPP, EPERM, EPIPE, EPROTONOSUPPORT,
+    EPROTOTYPE, ESOCKTNOSUPPORT,
 };
 use anzu_abi::uapi::{
     AF_UNIX, AF_UNSPEC, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, EPOLLRDNORM,
-    EPOLLWRNORM, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SHUT_RD,
-    SHUT_RDWR, SHUT_WR, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE,
-    SO_SNDBUF, SO_SNDBUFFORCE, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET,
-    SOCK_STREAM, SOL_SOCKET, sockaddr_un,
+    EPOLLWRNORM, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_PEEK,
+    MSG_TRUNC, MSG_WAITALL, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR,
+    SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_SNDBUF, SO_SNDBUFFORCE, SO_TYPE, SOCK_CLOEXEC,
+    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, sockaddr_un, ucred,
 };
 
+use crate::cmsg::{ControlWriter, SCM_MAX_FD, parse_control};
 use crate::waitq::{Pollable, PollableId, WaitCallback, WaitKey, WaitQueue, WaitResult, Waiter};
 
 /// Default socket send/receive buffer size (Linux `rmem_default`/`wmem_default`).
@@ -53,6 +75,90 @@ const SOCKADDR_UN_SIZE: usize = core::mem::size_of::<sockaddr_un>();
 
 /// Mask for the base socket type bits in Linux `socket()` / `socketpair()`.
 const SOCK_TYPE_MASK: u32 = 0xf;
+
+/// Default Linux `SO_PEERCRED` value for an unconnected socket.
+const UNCONNECTED_UCRED: ucred = ucred {
+    pid: 0,
+    uid: u32::MAX,
+    gid: u32::MAX,
+};
+
+/// File type that can be passed over [`UnixSocket`] via `SCM_RIGHTS`.
+///
+/// Types that may contain an `Arc<UnixSocket<Self>>` should override
+/// [`as_unix_socket`](Self::as_unix_socket) so [`collect_garbage`] can break
+/// reference cycles of sockets in flight.
+pub trait UnixFile: Send + Sync + 'static {
+    /// Returns the underlying `Arc<UnixSocket<Self>>` if this file handle
+    /// refers to a Unix-domain socket.
+    fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+impl UnixFile for () {}
+
+/// Caller identity supplied to `socketpair`, `bind`/`listen`, `connect`, and
+/// `sendmsg` for `SO_PEERCRED`, `SO_PEERSEC`, and `SCM_CREDENTIALS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerCreds {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+    /// `true` if the caller has `CAP_SYS_ADMIN` / root privileges and may
+    /// send arbitrary credentials in explicit `SCM_CREDENTIALS`.
+    pub is_root: bool,
+    /// Security label returned by `SO_PEERSEC` (SELinux enforcement is off).
+    pub sec_label: String,
+}
+
+impl Default for CallerCreds {
+    fn default() -> Self {
+        Self {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+            is_root: true,
+            sec_label: String::new(),
+        }
+    }
+}
+
+impl CallerCreds {
+    /// Creates caller credentials with `is_root = (uid == 0)` and an empty security label.
+    pub fn new(pid: i32, uid: u32, gid: u32) -> Self {
+        Self {
+            pid,
+            uid,
+            gid,
+            is_root: uid == 0,
+            sec_label: String::new(),
+        }
+    }
+
+    /// Creates caller credentials with an explicit security label for `SO_PEERSEC`.
+    pub fn with_label(pid: i32, uid: u32, gid: u32, sec_label: impl Into<String>) -> Self {
+        Self {
+            pid,
+            uid,
+            gid,
+            is_root: uid == 0,
+            sec_label: sec_label.into(),
+        }
+    }
+
+    /// Converts these credentials to a Linux [`ucred`].
+    pub const fn as_ucred(&self) -> ucred {
+        ucred {
+            pid: self.pid,
+            uid: self.uid,
+            gid: self.gid,
+        }
+    }
+}
 
 /// Supported `AF_UNIX` socket types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,23 +281,228 @@ impl UnixAddr {
     }
 }
 
-/// Placeholder for ancillary control data carried with a queued message.
-///
-/// Extended with `SCM_RIGHTS` and `SCM_CREDENTIALS` in #78.
-#[derive(Debug, Default)]
-pub struct Ancillary {}
+/// Ancillary control data carried with a queued `AF_UNIX` message.
+#[derive(Debug)]
+pub struct Ancillary<F: UnixFile = ()> {
+    /// Files transferred via `SCM_RIGHTS`.
+    pub rights: Vec<F>,
+    /// Sender credentials (`SCM_CREDENTIALS`), either explicit or captured from
+    /// the sending caller.
+    pub creds: Option<ucred>,
+}
 
-impl Ancillary {
-    /// Returns `true` when no ancillary data is attached.
-    pub fn is_empty(&self) -> bool {
-        true
+impl<F: UnixFile> Default for Ancillary<F> {
+    fn default() -> Self {
+        Self {
+            rights: Vec::new(),
+            creds: None,
+        }
     }
 }
 
-/// Error returned by `send` / `sendto`.
+impl<F: UnixFile> Ancillary<F> {
+    /// Returns `true` when no `SCM_RIGHTS` files are attached.
+    pub fn has_rights(&self) -> bool {
+        !self.rights.is_empty()
+    }
+
+    /// Returns `true` when neither rights nor credentials are attached.
+    pub fn is_empty(&self) -> bool {
+        self.rights.is_empty() && self.creds.is_none()
+    }
+}
+
+/// Wrapper around an in-flight `F` that maintains the target socket's
+/// `inflight` reference count automatically on creation and drop.
+struct InflightFile<F: UnixFile> {
+    file: Option<F>,
+}
+
+impl<F: UnixFile> InflightFile<F> {
+    fn new(file: F) -> Self {
+        if let Some(sock) = file.as_unix_socket() {
+            sock.inner.inflight.fetch_add(1, Ordering::SeqCst);
+            register_inflight(sock);
+        }
+        Self { file: Some(file) }
+    }
+
+    fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<F>>> {
+        self.file.as_ref().and_then(UnixFile::as_unix_socket)
+    }
+
+    fn into_inner(mut self) -> F {
+        let f = self.file.take().unwrap();
+        if let Some(sock) = f.as_unix_socket() {
+            sock.inner.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+        f
+    }
+}
+
+impl<F: UnixFile> Drop for InflightFile<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            if let Some(sock) = f.as_unix_socket() {
+                sock.inner.inflight.fetch_sub(1, Ordering::SeqCst);
+            }
+            drop(f);
+        }
+    }
+}
+
+struct InflightBucket<F: UnixFile> {
+    entries: Mutex<HashMap<PollableId, Weak<UnixSocket<F>>>>,
+    gc_running: AtomicBool,
+}
+
+impl<F: UnixFile> InflightBucket<F> {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            gc_running: AtomicBool::new(false),
+        }
+    }
+}
+
+fn gc_bucket<F: UnixFile>() -> Arc<InflightBucket<F>> {
+    static BUCKETS: OnceLock<Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>> = OnceLock::new();
+    let map = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    let entry = guard
+        .entry(TypeId::of::<F>())
+        .or_insert_with(|| Arc::new(InflightBucket::<F>::new()));
+    Arc::clone(entry)
+        .downcast::<InflightBucket<F>>()
+        .expect("TypeId bucket mismatch")
+}
+
+fn register_inflight<F: UnixFile>(sock: &Arc<UnixSocket<F>>) {
+    let bucket = gc_bucket::<F>();
+    let mut entries = bucket.entries.lock().unwrap();
+    entries.insert(sock.inner.id, Arc::downgrade(sock));
+}
+
+/// Runs the `AF_UNIX` cycle garbage collector for file type `F`.
+///
+/// Any socket currently in flight whose every remaining `Arc<UnixSocket<F>>`
+/// reference lives inside receive queues of unreachable sockets has its
+/// receive queue drained outside locks, breaking self-send and multi-socket
+/// cycles.
+///
+/// Returns the number of cyclic sockets whose receive queues were drained.
+pub fn collect_garbage<F: UnixFile>() -> usize {
+    let bucket = gc_bucket::<F>();
+    if bucket
+        .gc_running
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+
+    struct Reset<'a>(&'a AtomicBool);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _reset = Reset(&bucket.gc_running);
+
+    // Snapshot all tracked inflight sockets and prune entries with zero inflight refs.
+    let tracked: Vec<(PollableId, Weak<UnixSocket<F>>)> = {
+        let mut entries = bucket.entries.lock().unwrap();
+        entries.retain(|_, w| {
+            w.upgrade()
+                .is_some_and(|s| s.inner.inflight.load(Ordering::SeqCst) > 0)
+        });
+        if entries.is_empty() {
+            return 0;
+        }
+        entries
+            .iter()
+            .map(|(&id, w)| (id, Weak::clone(w)))
+            .collect()
+    };
+
+    // Inspect each tracked socket's strong count WITHOUT holding an extra upgrade Arc
+    // while reading strong_count. A socket is an external root if Weak::strong_count
+    // exceeds its inflight count (at least one handle is held outside any recv_q).
+    let mut all_live: HashMap<PollableId, Arc<UnixSocket<F>>> = HashMap::new();
+    let mut reachable: HashSet<PollableId> = HashSet::new();
+    let mut queue: VecDeque<PollableId> = VecDeque::new();
+
+    for (id, weak) in &tracked {
+        let total_strong = weak.strong_count();
+        if total_strong == 0 {
+            continue;
+        }
+        if let Some(arc) = weak.upgrade() {
+            // Note: `arc` adds +1 to strong_count, so compare `total_strong`
+            // (measured before upgrade) against `inflight`.
+            let inflight = arc.inner.inflight.load(Ordering::SeqCst);
+            if total_strong > inflight {
+                reachable.insert(*id);
+                queue.push_back(*id);
+            }
+            all_live.insert(*id, arc);
+        }
+    }
+
+    // Also inspect any tracked socket whose peer is externally alive and could
+    // not be drained? No: a peer can only send to a socket, never receive from
+    // its recv_q. Only handles to the socket itself (or sockets whose recv_q
+    // contains a handle to it) can ever dequeue its messages.
+    // BFS from all external roots through queued SCM_RIGHTS sockets.
+    while let Some(id) = queue.pop_front() {
+        let Some(sock) = all_live.get(&id) else {
+            continue;
+        };
+        let st = sock.inner.state.lock().unwrap();
+        for msg in &st.recv_q {
+            for inf in &msg.rights {
+                if let Some(child) = inf.as_unix_socket() {
+                    let cid = child.inner.id;
+                    if reachable.insert(cid) {
+                        queue.push_back(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain recv_q of every unreachable tracked socket to break the cycle.
+    let mut drained_msgs: Vec<Message<F>> = Vec::new();
+    let mut collected = 0usize;
+    for (id, sock) in &all_live {
+        if reachable.contains(id) {
+            continue;
+        }
+        let mut st = sock.inner.state.lock().unwrap();
+        if !st.recv_q.is_empty() {
+            drained_msgs.extend(st.recv_q.drain(..));
+            st.recv_bytes = 0;
+            collected += 1;
+        }
+    }
+
+    // Drop our temporary strong handles and drained messages outside all locks.
+    drop(all_live);
+    drop(drained_msgs);
+
+    // Prune now-dead entries from the inflight table.
+    {
+        let mut entries = bucket.entries.lock().unwrap();
+        entries.retain(|_, w| w.strong_count() > 0);
+    }
+
+    collected
+}
+
+/// Error returned by `send` / `sendto` / `sendmsg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendError {
-    /// Positive Linux errno (e.g. `EPIPE`, `EAGAIN`, `ENOTCONN`).
+    /// Positive Linux errno (e.g. `EPIPE`, `EAGAIN`, `ENOTCONN`, `EPERM`).
     pub errno: i64,
     /// `true` when the caller should raise `SIGPIPE` (`errno == EPIPE` and
     /// `MSG_NOSIGNAL` was not set).
@@ -216,7 +527,7 @@ impl SendError {
 
 /// Result of a successful `recv` / `recvfrom`.
 #[derive(Debug)]
-pub struct RecvResult {
+pub struct RecvResult<F: UnixFile = ()> {
     /// Byte count returned to the caller (for `MSG_TRUNC` on datagram or
     /// seqpacket sockets, this is the untruncated packet length).
     pub len: usize,
@@ -224,25 +535,48 @@ pub struct RecvResult {
     pub flags: u32,
     /// Peer address for datagram receptions, if available.
     pub sender: Option<UnixAddr>,
-    /// Ancillary data received with the message (populated in #78).
-    pub ancillary: Ancillary,
+    /// Ancillary data received with the message.
+    pub ancillary: Ancillary<F>,
+}
+
+/// Result of a successful `recvmsg`.
+#[derive(Debug)]
+pub struct RecvMsgResult {
+    /// Payload byte count returned to the caller.
+    pub len: usize,
+    /// Bytes written to the caller's control buffer (`msg_controllen`).
+    pub control_len: usize,
+    /// Output `msg_flags` (`MSG_TRUNC`, `MSG_CTRUNC`, `MSG_EOR`).
+    pub flags: u32,
+    /// Sender address for datagram receptions, if available.
+    pub sender: Option<UnixAddr>,
 }
 
 /// Namespace registry mapping bound abstract names and resolved guest paths
 /// to live [`UnixSocket`] endpoints.
-#[derive(Default)]
-pub struct UnixRegistry {
-    state: Mutex<RegistryState>,
+pub struct UnixRegistry<F: UnixFile = ()> {
+    state: Mutex<RegistryState<F>>,
     autobind_seq: AtomicU64,
 }
 
-#[derive(Default)]
-struct RegistryState {
-    abstract_ns: HashMap<Vec<u8>, Weak<SocketInner>>,
-    paths: HashMap<Vec<u8>, Weak<SocketInner>>,
+impl<F: UnixFile> Default for UnixRegistry<F> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(RegistryState {
+                abstract_ns: HashMap::new(),
+                paths: HashMap::new(),
+            }),
+            autobind_seq: AtomicU64::new(0),
+        }
+    }
 }
 
-impl UnixRegistry {
+struct RegistryState<F: UnixFile> {
+    abstract_ns: HashMap<Vec<u8>, Weak<SocketInner<F>>>,
+    paths: HashMap<Vec<u8>, Weak<SocketInner<F>>>,
+}
+
+impl<F: UnixFile> UnixRegistry<F> {
     /// Creates an empty registry.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -255,7 +589,7 @@ impl UnixRegistry {
         st.paths.remove(path).is_some()
     }
 
-    fn bind_abstract(&self, name: Vec<u8>, target: &Arc<SocketInner>) -> Result<(), i64> {
+    fn bind_abstract(&self, name: Vec<u8>, target: &Arc<SocketInner<F>>) -> Result<(), i64> {
         let mut st = self.state.lock().unwrap();
         if let Some(existing) = st.abstract_ns.get(&name)
             && let Some(live) = existing.upgrade()
@@ -267,7 +601,7 @@ impl UnixRegistry {
         Ok(())
     }
 
-    fn autobind(&self, target: &Arc<SocketInner>) -> Vec<u8> {
+    fn autobind(&self, target: &Arc<SocketInner<F>>) -> Vec<u8> {
         let mut st = self.state.lock().unwrap();
         loop {
             let n = self.autobind_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -284,7 +618,7 @@ impl UnixRegistry {
         }
     }
 
-    fn bind_path(&self, path: Vec<u8>, target: &Arc<SocketInner>) -> Result<(), i64> {
+    fn bind_path(&self, path: Vec<u8>, target: &Arc<SocketInner<F>>) -> Result<(), i64> {
         let mut st = self.state.lock().unwrap();
         if let Some(existing) = st.paths.get(&path)
             && let Some(live) = existing.upgrade()
@@ -323,7 +657,7 @@ impl UnixRegistry {
         }
     }
 
-    fn lookup(&self, addr: &UnixAddr) -> Option<Arc<SocketInner>> {
+    fn lookup(&self, addr: &UnixAddr) -> Option<Arc<SocketInner<F>>> {
         let mut st = self.state.lock().unwrap();
         match addr {
             UnixAddr::Abstract(name) => {
@@ -351,39 +685,54 @@ impl UnixRegistry {
     }
 }
 
-struct Message {
+struct Message<F: UnixFile> {
     data: Vec<u8>,
     offset: usize,
     sender: Option<UnixAddr>,
-    #[allow(dead_code)]
-    ancillary: Ancillary,
+    rights: Vec<InflightFile<F>>,
+    creds: Option<ucred>,
 }
 
-impl Message {
+impl<F: UnixFile> Message<F> {
     fn remaining(&self) -> usize {
         self.data.len() - self.offset
     }
+
+    fn has_rights(&self) -> bool {
+        !self.rights.is_empty()
+    }
+
+    fn take_rights(&mut self) -> Vec<F> {
+        self.rights
+            .drain(..)
+            .map(InflightFile::into_inner)
+            .collect()
+    }
 }
 
-enum ConnState {
+enum ConnState<F: UnixFile> {
     Unconnected,
     Listening {
         backlog: usize,
-        pending: VecDeque<Arc<UnixSocket>>,
+        pending: VecDeque<Arc<UnixSocket<F>>>,
     },
     Connected {
-        peer: Arc<SocketInner>,
+        peer: Arc<SocketInner<F>>,
     },
     /// Previously connected (`SOCK_STREAM`/`SOCK_SEQPACKET`) and peer closed.
     Disconnected,
 }
 
-struct SocketState {
+struct SocketState<F: UnixFile> {
     closed: bool,
     nonblock: bool,
     local_addr: UnixAddr,
-    registry: Option<Arc<UnixRegistry>>,
-    conn: ConnState,
+    registry: Option<Arc<UnixRegistry<F>>>,
+    conn: ConnState<F>,
+    local_cred: ucred,
+    local_sec: String,
+    peer_cred: Option<ucred>,
+    peer_sec: Option<String>,
     shut_rd: bool,
     shut_wr: bool,
     peer_shut_wr: bool,
@@ -393,16 +742,16 @@ struct SocketState {
     sndbuf: usize,
     rcvbuf: usize,
     passcred: bool,
-    recv_q: VecDeque<Message>,
+    recv_q: VecDeque<Message<F>>,
     recv_bytes: usize,
 }
 
-struct SocketInner {
+struct SocketInner<F: UnixFile> {
     id: PollableId,
     kind: SocketKind,
-    state: Mutex<SocketState>,
-    /// Readiness queue for `epoll`, `recv`, `accept4`, and `send` writers
-    /// blocked on this socket's peer becoming writable.
+    inflight: AtomicUsize,
+    state: Mutex<SocketState<F>>,
+    /// Readiness queue for `epoll`, `recv`, `accept4`, and peer-writable wakeups.
     waitq: WaitQueue,
     /// Queue for writers blocked because THIS socket's receive buffer is full.
     peer_space_waitq: WaitQueue,
@@ -410,17 +759,22 @@ struct SocketInner {
     backlog_waitq: WaitQueue,
 }
 
-impl SocketInner {
-    fn new(kind: SocketKind, nonblock: bool) -> Arc<Self> {
+impl<F: UnixFile> SocketInner<F> {
+    fn new(kind: SocketKind, nonblock: bool, creds: &CallerCreds) -> Arc<Self> {
         Arc::new(Self {
             id: PollableId::next(),
             kind,
+            inflight: AtomicUsize::new(0),
             state: Mutex::new(SocketState {
                 closed: false,
                 nonblock,
                 local_addr: UnixAddr::Unnamed,
                 registry: None,
                 conn: ConnState::Unconnected,
+                local_cred: creds.as_ucred(),
+                local_sec: creds.sec_label.clone(),
+                peer_cred: None,
+                peer_sec: None,
                 shut_rd: false,
                 shut_wr: false,
                 peer_shut_wr: false,
@@ -448,8 +802,6 @@ impl SocketInner {
     }
 
     fn compute_poll_events(&self) -> u32 {
-        // Snapshot the peer handle under our lock, then re-acquire in ID order
-        // if we need to inspect the peer's buffer occupancy for EPOLLOUT.
         let (peer_opt, quick_events) = {
             let st = self.state.lock().unwrap();
             if st.closed {
@@ -489,9 +841,6 @@ impl SocketInner {
                         }
                         SocketKind::Stream | SocketKind::Seqpacket => {
                             if matches!(st.conn, ConnState::Disconnected) {
-                                // Peer closed: readable (EOF or pending data),
-                                // writable (send fails immediately with EPIPE),
-                                // RDHUP and HUP both raised (matches Linux 0x2015).
                                 ev |= EPOLLIN
                                     | EPOLLRDNORM
                                     | EPOLLOUT
@@ -499,8 +848,6 @@ impl SocketInner {
                                     | EPOLLRDHUP
                                     | EPOLLHUP;
                             } else {
-                                // Unconnected stream/seqpacket: Linux reports EPOLLOUT | EPOLLHUP
-                                // until connected or listening.
                                 if !st.recv_q.is_empty() || st.shut_rd {
                                     ev |= EPOLLIN | EPOLLRDNORM;
                                 }
@@ -524,7 +871,7 @@ impl SocketInner {
         Self::events_with_peer(&st, &peer_st, self.kind)
     }
 
-    fn events_with_peer(st: &SocketState, peer_st: &SocketState, kind: SocketKind) -> u32 {
+    fn events_with_peer(st: &SocketState<F>, peer_st: &SocketState<F>, kind: SocketKind) -> u32 {
         let mut ev = 0u32;
         if st.pending_error != 0 {
             ev |= EPOLLERR;
@@ -542,15 +889,12 @@ impl SocketInner {
             ev |= EPOLLHUP;
         }
 
-        // On Linux, EPOLLOUT is set when the peer has space OR when writing
-        // would fail immediately (EPIPE / peer closed / shutdown).
         let limit = Self::effective_limit(st.sndbuf, peer_st.rcvbuf);
         let has_space = peer_st.recv_bytes < limit;
         if snd_done || has_space {
             ev |= EPOLLOUT | EPOLLWRNORM;
         }
 
-        // For SOCK_DGRAM, peer close on socketpair also sets EPOLLIN | EPOLLOUT | EPOLLHUP | EPOLLRDHUP.
         if kind == SocketKind::Dgram && (st.peer_closed || peer_st.closed) {
             ev |= EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM | EPOLLHUP | EPOLLRDHUP;
         }
@@ -558,14 +902,14 @@ impl SocketInner {
     }
 
     fn close(self: &Arc<Self>) {
-        let (peer_opt, reg_and_addr, had_unread, pending_accepted) = {
+        let (peer_opt, reg_and_addr, had_unread, pending_accepted, dropped_msgs) = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
                 return;
             }
             st.closed = true;
             let had_unread = !st.recv_q.is_empty();
-            st.recv_q.clear();
+            let dropped_msgs: Vec<Message<F>> = st.recv_q.drain(..).collect();
             st.recv_bytes = 0;
 
             let reg_and_addr = st.registry.take().map(|r| (r, st.local_addr.clone()));
@@ -578,15 +922,22 @@ impl SocketInner {
                 }
                 ConnState::Unconnected | ConnState::Disconnected => None,
             };
-            (peer_opt, reg_and_addr, had_unread, pending_accepted)
+            (
+                peer_opt,
+                reg_and_addr,
+                had_unread,
+                pending_accepted,
+                dropped_msgs,
+            )
         };
+
+        // Drop drained messages (releasing any in-flight SCM_RIGHTS files) outside locks.
+        drop(dropped_msgs);
 
         if let Some((reg, addr)) = reg_and_addr {
             reg.unbind(&addr, self.id);
         }
 
-        // Drop any unaccepted sockets in a listening queue; their Drop closes
-        // them and notifies waiting clients.
         drop(pending_accepted);
 
         if let Some(peer) = peer_opt {
@@ -612,8 +963,6 @@ impl SocketInner {
                 peer.waitq.notify(wake_mask);
                 peer.peer_space_waitq.notify(EPOLLOUT | EPOLLHUP);
             } else {
-                // SOCK_DGRAM: mark peer_closed if peer was connected to us
-                // (e.g. socketpair). Unconnected peers are unaffected.
                 let mut notify_peer = false;
                 {
                     let mut pst = peer.state.lock().unwrap();
@@ -636,17 +985,20 @@ impl SocketInner {
         self.waitq.close();
         self.peer_space_waitq.close();
         self.backlog_waitq.close();
+
+        // Break any cycles of sockets in flight that became unreachable.
+        collect_garbage::<F>();
     }
 }
 
 /// Locks two distinct `SocketInner` mutexes in deterministic [`PollableId`]
 /// order to prevent lock-order inversion deadlocks.
-fn lock_pair<'a>(
-    a: &'a SocketInner,
-    b: &'a SocketInner,
+fn lock_pair<'a, F: UnixFile>(
+    a: &'a SocketInner<F>,
+    b: &'a SocketInner<F>,
 ) -> (
-    std::sync::MutexGuard<'a, SocketState>,
-    std::sync::MutexGuard<'a, SocketState>,
+    std::sync::MutexGuard<'a, SocketState<F>>,
+    std::sync::MutexGuard<'a, SocketState<F>>,
 ) {
     debug_assert_ne!(a.id, b.id);
     if a.id < b.id {
@@ -660,16 +1012,16 @@ fn lock_pair<'a>(
     }
 }
 
-/// An open in-process `AF_UNIX` socket.
+/// An open in-process `AF_UNIX` socket generic over the transferred file type `F`.
 ///
 /// Closing the socket (explicitly via [`close`](Self::close) or when the last
-/// `Arc<UnixSocket>` drops) notifies its peer and unregisters any abstract
-/// binding.
-pub struct UnixSocket {
-    inner: Arc<SocketInner>,
+/// `Arc<UnixSocket<F>>` drops) drains its receive queue, notifies its peer,
+/// unregisters any binding, and runs [`collect_garbage`].
+pub struct UnixSocket<F: UnixFile = ()> {
+    inner: Arc<SocketInner<F>>,
 }
 
-impl Drop for UnixSocket {
+impl<F: UnixFile> Drop for UnixSocket<F> {
     fn drop(&mut self) {
         self.inner.close();
     }
@@ -701,19 +1053,36 @@ fn parse_socket_args(
     Ok((kind, nonblock, cloexec))
 }
 
-impl UnixSocket {
+impl<F: UnixFile> UnixSocket<F> {
     /// Creates an unbound `AF_UNIX` socket, matching Linux `socket(2)`.
     ///
     /// Returns `(socket, cloexec)`.
     pub fn socket(domain: u32, sock_type: u32, protocol: u32) -> Result<(Arc<Self>, bool), i64> {
+        Self::socket_with_creds(domain, sock_type, protocol, &CallerCreds::default())
+    }
+
+    /// Creates an unbound `AF_UNIX` socket recording the creator's credentials
+    /// and security label (used as `SO_PEERCRED` / `SO_PEERSEC` when this socket
+    /// becomes a listener).
+    pub fn socket_with_creds(
+        domain: u32,
+        sock_type: u32,
+        protocol: u32,
+        creds: &CallerCreds,
+    ) -> Result<(Arc<Self>, bool), i64> {
         let (kind, nonblock, cloexec) = parse_socket_args(domain, sock_type, protocol)?;
-        Ok((Self::new(kind, nonblock), cloexec))
+        Ok((Self::new_with_creds(kind, nonblock, creds), cloexec))
     }
 
     /// Creates an unbound socket with an explicit [`SocketKind`] and non-blocking flag.
     pub fn new(kind: SocketKind, nonblock: bool) -> Arc<Self> {
+        Self::new_with_creds(kind, nonblock, &CallerCreds::default())
+    }
+
+    /// Creates an unbound socket with explicit kind, non-blocking flag, and credentials.
+    pub fn new_with_creds(kind: SocketKind, nonblock: bool, creds: &CallerCreds) -> Arc<Self> {
         Arc::new(Self {
-            inner: SocketInner::new(kind, nonblock),
+            inner: SocketInner::new(kind, nonblock, creds),
         })
     }
 
@@ -725,15 +1094,36 @@ impl UnixSocket {
         sock_type: u32,
         protocol: u32,
     ) -> Result<(Arc<Self>, Arc<Self>, bool), i64> {
+        Self::socketpair_with_creds(domain, sock_type, protocol, &CallerCreds::default())
+    }
+
+    /// Creates a connected pair of `AF_UNIX` sockets recording `creds` as
+    /// `SO_PEERCRED` and `SO_PEERSEC` on both ends.
+    pub fn socketpair_with_creds(
+        domain: u32,
+        sock_type: u32,
+        protocol: u32,
+        creds: &CallerCreds,
+    ) -> Result<(Arc<Self>, Arc<Self>, bool), i64> {
         let (kind, nonblock, cloexec) = parse_socket_args(domain, sock_type, protocol)?;
-        let a = SocketInner::new(kind, nonblock);
-        let b = SocketInner::new(kind, nonblock);
-        a.state.lock().unwrap().conn = ConnState::Connected {
-            peer: Arc::clone(&b),
-        };
-        b.state.lock().unwrap().conn = ConnState::Connected {
-            peer: Arc::clone(&a),
-        };
+        let a = SocketInner::new(kind, nonblock, creds);
+        let b = SocketInner::new(kind, nonblock, creds);
+        {
+            let mut ast = a.state.lock().unwrap();
+            ast.conn = ConnState::Connected {
+                peer: Arc::clone(&b),
+            };
+            ast.peer_cred = Some(creds.as_ucred());
+            ast.peer_sec = Some(creds.sec_label.clone());
+        }
+        {
+            let mut bst = b.state.lock().unwrap();
+            bst.conn = ConnState::Connected {
+                peer: Arc::clone(&a),
+            };
+            bst.peer_cred = Some(creds.as_ucred());
+            bst.peer_sec = Some(creds.sec_label.clone());
+        }
         Ok((
             Arc::new(Self { inner: a }),
             Arc::new(Self { inner: b }),
@@ -756,7 +1146,7 @@ impl UnixSocket {
         self.inner.state.lock().unwrap().nonblock = nonblock;
     }
 
-    /// Explicitly closes this socket, notifying its peer immediately.
+    /// Explicitly closes this socket, releasing queued files and notifying its peer.
     pub fn close(&self) {
         self.inner.close();
     }
@@ -764,7 +1154,7 @@ impl UnixSocket {
     /// Binds this socket to `addr` in `registry`.
     ///
     /// Passing [`UnixAddr::Unnamed`] performs Linux-style abstract autobind.
-    pub fn bind(&self, registry: &Arc<UnixRegistry>, addr: UnixAddr) -> Result<(), i64> {
+    pub fn bind(&self, registry: &Arc<UnixRegistry<F>>, addr: UnixAddr) -> Result<(), i64> {
         let mut st = self.inner.state.lock().unwrap();
         if st.closed {
             return Err(EBADF);
@@ -794,6 +1184,13 @@ impl UnixSocket {
     /// Marks a bound `SOCK_STREAM` or `SOCK_SEQPACKET` socket as listening
     /// with the requested backlog.
     pub fn listen(&self, backlog: i32) -> Result<(), i64> {
+        self.listen_with_creds(backlog, None)
+    }
+
+    /// Like [`listen`](Self::listen), optionally updating the listener's
+    /// credentials/security label recorded for connecting peers' `SO_PEERCRED`
+    /// and `SO_PEERSEC`.
+    pub fn listen_with_creds(&self, backlog: i32, creds: Option<&CallerCreds>) -> Result<(), i64> {
         if !self.inner.kind.is_connection_oriented() {
             return Err(EOPNOTSUPP);
         }
@@ -808,6 +1205,10 @@ impl UnixSocket {
         }
         if st.local_addr == UnixAddr::Unnamed {
             return Err(EINVAL);
+        }
+        if let Some(c) = creds {
+            st.local_cred = c.as_ucred();
+            st.local_sec = c.sec_label.clone();
         }
         match &mut st.conn {
             ConnState::Unconnected => {
@@ -826,13 +1227,32 @@ impl UnixSocket {
     }
 
     /// Connects this socket to the socket bound at `addr` in `registry`.
-    ///
-    /// For `SOCK_STREAM` and `SOCK_SEQPACKET`, blocks (taking `waiter`) when
-    /// the listener's backlog is full, or returns `EAGAIN` if non-blocking.
     pub fn connect(
         &self,
-        registry: &Arc<UnixRegistry>,
+        registry: &Arc<UnixRegistry<F>>,
         addr: &UnixAddr,
+        waiter: Option<&Waiter>,
+    ) -> Result<(), i64> {
+        let local_creds = {
+            let st = self.inner.state.lock().unwrap();
+            CallerCreds {
+                pid: st.local_cred.pid,
+                uid: st.local_cred.uid,
+                gid: st.local_cred.gid,
+                is_root: st.local_cred.uid == 0,
+                sec_label: st.local_sec.clone(),
+            }
+        };
+        self.connect_with_creds(registry, addr, &local_creds, waiter)
+    }
+
+    /// Connects this socket to `addr`, recording `creds` as the client's
+    /// credentials for the server's `SO_PEERCRED` and `SO_PEERSEC`.
+    pub fn connect_with_creds(
+        &self,
+        registry: &Arc<UnixRegistry<F>>,
+        addr: &UnixAddr,
+        creds: &CallerCreds,
         waiter: Option<&Waiter>,
     ) -> Result<(), i64> {
         if *addr == UnixAddr::Unnamed {
@@ -843,10 +1263,18 @@ impl UnixSocket {
             if target.kind != SocketKind::Dgram {
                 return Err(EPROTOTYPE);
             }
+            let (target_cred, target_sec) = {
+                let tst = target.state.lock().unwrap();
+                (tst.local_cred, tst.local_sec.clone())
+            };
             let mut st = self.inner.state.lock().unwrap();
             if st.closed {
                 return Err(EBADF);
             }
+            st.local_cred = creds.as_ucred();
+            st.local_sec = creds.sec_label.clone();
+            st.peer_cred = Some(target_cred);
+            st.peer_sec = Some(target_sec);
             st.conn = ConnState::Connected { peer: target };
             st.peer_closed = false;
             st.peer_shut_rd = false;
@@ -856,7 +1284,6 @@ impl UnixSocket {
             return Ok(());
         }
 
-        // Connection-oriented (SOCK_STREAM / SOCK_SEQPACKET).
         let mut owned_waiter: Option<Waiter> = None;
         loop {
             let target = registry.lookup(addr).ok_or(ECONNREFUSED)?;
@@ -880,8 +1307,7 @@ impl UnixSocket {
                 st.nonblock
             };
 
-            // Try to enqueue on the listener.
-            match self.try_connect_once(&target) {
+            match self.try_connect_once(&target, creds) {
                 Ok(()) => {
                     target.waitq.notify(EPOLLIN | EPOLLRDNORM);
                     self.inner.waitq.notify(EPOLLOUT | EPOLLWRNORM);
@@ -895,7 +1321,6 @@ impl UnixSocket {
                 Err(e) => return Err(e),
             }
 
-            // Backlog is full: wait on listener's backlog_waitq.
             let w = match waiter {
                 Some(w) => w,
                 None => owned_waiter.get_or_insert_with(Waiter::new),
@@ -908,8 +1333,7 @@ impl UnixSocket {
                 return Err(ECONNREFUSED);
             };
 
-            // Re-try after registering to avoid lost wakeups.
-            match self.try_connect_once(&target) {
+            match self.try_connect_once(&target, creds) {
                 Ok(()) => {
                     target.backlog_waitq.unregister(key);
                     target.waitq.notify(EPOLLIN | EPOLLRDNORM);
@@ -931,7 +1355,11 @@ impl UnixSocket {
         }
     }
 
-    fn try_connect_once(&self, listener: &Arc<SocketInner>) -> Result<(), i64> {
+    fn try_connect_once(
+        &self,
+        listener: &Arc<SocketInner<F>>,
+        client_creds: &CallerCreds,
+    ) -> Result<(), i64> {
         let (mut my_st, mut l_st) = lock_pair(&self.inner, listener);
         if my_st.closed {
             return Err(EBADF);
@@ -945,6 +1373,9 @@ impl UnixSocket {
             return Err(ECONNREFUSED);
         }
         let listener_addr = l_st.local_addr.clone();
+        let listener_cred = l_st.local_cred;
+        let listener_sec = l_st.local_sec.clone();
+        let listener_passcred = l_st.passcred;
         let ConnState::Listening { backlog, pending } = &mut l_st.conn else {
             return Err(ECONNREFUSED);
         };
@@ -952,14 +1383,28 @@ impl UnixSocket {
             return Err(EAGAIN);
         }
 
-        let server_inner = SocketInner::new(self.inner.kind, false);
+        let listener_caller = CallerCreds {
+            pid: listener_cred.pid,
+            uid: listener_cred.uid,
+            gid: listener_cred.gid,
+            is_root: listener_cred.uid == 0,
+            sec_label: listener_sec.clone(),
+        };
+        let server_inner = SocketInner::new(self.inner.kind, false, &listener_caller);
         {
             let mut s_st = server_inner.state.lock().unwrap();
             s_st.local_addr = listener_addr;
+            s_st.passcred = listener_passcred;
+            s_st.peer_cred = Some(client_creds.as_ucred());
+            s_st.peer_sec = Some(client_creds.sec_label.clone());
             s_st.conn = ConnState::Connected {
                 peer: Arc::clone(&self.inner),
             };
         }
+        my_st.local_cred = client_creds.as_ucred();
+        my_st.local_sec = client_creds.sec_label.clone();
+        my_st.peer_cred = Some(listener_cred);
+        my_st.peer_sec = Some(listener_sec);
         my_st.conn = ConnState::Connected {
             peer: Arc::clone(&server_inner),
         };
@@ -979,6 +1424,8 @@ impl UnixSocket {
             return Err(EBADF);
         }
         st.conn = ConnState::Unconnected;
+        st.peer_cred = None;
+        st.peer_sec = None;
         st.peer_closed = false;
         st.peer_shut_rd = false;
         st.peer_shut_wr = false;
@@ -1029,7 +1476,6 @@ impl UnixSocket {
                 return Err(EBADF);
             };
 
-            // Re-check after registering.
             match self.try_accept_once(child_nonblock) {
                 Ok((sock, peer_addr)) => {
                     self.inner.waitq.unregister(key);
@@ -1159,7 +1605,6 @@ impl UnixSocket {
             }
             peer.waitq.notify(pwake);
             if peer_wake.0 {
-                // Wake any writer on peer blocked on our receive buffer so it gets EPIPE.
                 self.inner.peer_space_waitq.notify(EPOLLOUT | EPOLLHUP);
             }
         }
@@ -1190,6 +1635,29 @@ impl UnixSocket {
         Ok(pst.local_addr.clone())
     }
 
+    /// Returns the peer's credentials captured at `socketpair` or `connect`
+    /// time (`getsockopt(SOL_SOCKET, SO_PEERCRED)`).
+    ///
+    /// Unconnected sockets return `{ pid: 0, uid: u32::MAX, gid: u32::MAX }`,
+    /// matching Linux.
+    pub fn getsockopt_peercred(&self) -> Result<ucred, i64> {
+        let st = self.inner.state.lock().unwrap();
+        if st.closed {
+            return Err(EBADF);
+        }
+        Ok(st.peer_cred.unwrap_or(UNCONNECTED_UCRED))
+    }
+
+    /// Returns the peer's security label captured at `socketpair` or `connect`
+    /// time (`getsockopt(SOL_SOCKET, SO_PEERSEC)`).
+    pub fn getsockopt_peersec(&self) -> Result<String, i64> {
+        let st = self.inner.state.lock().unwrap();
+        if st.closed {
+            return Err(EBADF);
+        }
+        st.peer_sec.clone().ok_or(ENOTCONN)
+    }
+
     /// Sends data on a connected socket (`send(2)`).
     pub fn send(
         &self,
@@ -1206,11 +1674,78 @@ impl UnixSocket {
         &self,
         data: &[u8],
         flags: u32,
-        dest: Option<(&Arc<UnixRegistry>, &UnixAddr)>,
+        dest: Option<(&Arc<UnixRegistry<F>>, &UnixAddr)>,
+        waiter: Option<&Waiter>,
+    ) -> Result<usize, SendError> {
+        let default_cred = {
+            let st = self.inner.state.lock().unwrap();
+            st.local_cred
+        };
+        self.send_internal(data, flags, dest, Vec::new(), Some(default_cred), waiter)
+    }
+
+    /// Sends data with Linux `msg_control` ancillary data (`sendmsg(2)`).
+    ///
+    /// `resolve_fd` converts guest descriptor numbers from `SCM_RIGHTS` into
+    /// owned `F` values; `caller` validates explicit `SCM_CREDENTIALS` (`EPERM`
+    /// for a non-root false claim) and supplies automatic credentials for
+    /// `SO_PASSCRED` receivers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sendmsg<R>(
+        &self,
+        data: &[u8],
+        control: &[u8],
+        flags: u32,
+        dest: Option<(&Arc<UnixRegistry<F>>, &UnixAddr)>,
+        caller: &CallerCreds,
+        mut resolve_fd: R,
+        waiter: Option<&Waiter>,
+    ) -> Result<usize, SendError>
+    where
+        R: FnMut(i32) -> Result<F, i64>,
+    {
+        let parsed = parse_control(control).map_err(SendError::plain)?;
+        if parsed.fds.len() > SCM_MAX_FD {
+            return Err(SendError::plain(EINVAL));
+        }
+
+        let effective_cred = match parsed.creds {
+            Some(claimed) => {
+                if !caller.is_root
+                    && (claimed.pid != caller.pid
+                        || claimed.uid != caller.uid
+                        || claimed.gid != caller.gid)
+                {
+                    return Err(SendError::plain(EPERM));
+                }
+                claimed
+            }
+            None => caller.as_ucred(),
+        };
+
+        let mut files = Vec::with_capacity(parsed.fds.len());
+        for fd in parsed.fds {
+            let f = resolve_fd(fd).map_err(SendError::plain)?;
+            files.push(f);
+        }
+
+        self.send_internal(data, flags, dest, files, Some(effective_cred), waiter)
+    }
+
+    fn send_internal(
+        &self,
+        data: &[u8],
+        flags: u32,
+        dest: Option<(&Arc<UnixRegistry<F>>, &UnixAddr)>,
+        rights: Vec<F>,
+        creds: Option<ucred>,
         waiter: Option<&Waiter>,
     ) -> Result<usize, SendError> {
         let allowed_flags = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR;
         if (flags & !allowed_flags) != 0 {
+            return Err(SendError::plain(EINVAL));
+        }
+        if rights.len() > SCM_MAX_FD {
             return Err(SendError::plain(EINVAL));
         }
 
@@ -1264,10 +1799,18 @@ impl UnixSocket {
 
         let nonblock = nonblock_sock || (flags & MSG_DONTWAIT) != 0;
         let mut owned_waiter: Option<Waiter> = None;
+        let mut pending_rights: Option<Vec<F>> = Some(rights);
 
         if self.inner.kind.preserves_boundaries() {
             loop {
-                match self.try_send_packet(&peer, data, flags, &sender_addr) {
+                match self.try_send_packet(
+                    &peer,
+                    data,
+                    flags,
+                    &sender_addr,
+                    &mut pending_rights,
+                    creds,
+                ) {
                     Ok(n) => {
                         peer.waitq.notify(EPOLLIN | EPOLLRDNORM);
                         return Ok(n);
@@ -1295,7 +1838,14 @@ impl UnixSocket {
                     return Err(SendError::pipe(flags));
                 };
 
-                match self.try_send_packet(&peer, data, flags, &sender_addr) {
+                match self.try_send_packet(
+                    &peer,
+                    data,
+                    flags,
+                    &sender_addr,
+                    &mut pending_rights,
+                    creds,
+                ) {
                     Ok(n) => {
                         peer.peer_space_waitq.unregister(key);
                         peer.waitq.notify(EPOLLIN | EPOLLRDNORM);
@@ -1315,10 +1865,11 @@ impl UnixSocket {
                 }
             }
         } else {
-            // SOCK_STREAM: may send in chunks as buffer space becomes available.
+            // SOCK_STREAM: rights attach to the first byte chunk sent.
             let mut sent = 0usize;
             loop {
-                match self.try_send_stream(&peer, &data[sent..], flags) {
+                match self.try_send_stream(&peer, &data[sent..], flags, &mut pending_rights, creds)
+                {
                     Ok(n) => {
                         sent += n;
                         if n > 0 {
@@ -1367,7 +1918,8 @@ impl UnixSocket {
                     };
                 };
 
-                match self.try_send_stream(&peer, &data[sent..], flags) {
+                match self.try_send_stream(&peer, &data[sent..], flags, &mut pending_rights, creds)
+                {
                     Ok(n) => {
                         peer.peer_space_waitq.unregister(key);
                         sent += n;
@@ -1401,27 +1953,50 @@ impl UnixSocket {
 
     fn try_send_packet(
         &self,
-        peer: &Arc<SocketInner>,
+        peer: &Arc<SocketInner<F>>,
         data: &[u8],
         flags: u32,
         sender: &Option<UnixAddr>,
+        pending_rights: &mut Option<Vec<F>>,
+        creds: Option<ucred>,
     ) -> Result<usize, SendError> {
         if self.inner.id == peer.id {
             let mut st = self.inner.state.lock().unwrap();
             let meta = SenderMeta::from_state(&st);
-            return Self::push_packet(meta, &mut st, data, flags, sender, self.inner.kind);
+            return Self::push_packet(
+                meta,
+                &mut st,
+                data,
+                flags,
+                sender,
+                pending_rights,
+                creds,
+                self.inner.kind,
+            );
         }
         let (my_st, mut peer_st) = lock_pair(&self.inner, peer);
         let meta = SenderMeta::from_state(&my_st);
-        Self::push_packet(meta, &mut peer_st, data, flags, sender, self.inner.kind)
+        Self::push_packet(
+            meta,
+            &mut peer_st,
+            data,
+            flags,
+            sender,
+            pending_rights,
+            creds,
+            self.inner.kind,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_packet(
         meta: SenderMeta,
-        peer_st: &mut SocketState,
+        peer_st: &mut SocketState<F>,
         data: &[u8],
         flags: u32,
         sender: &Option<UnixAddr>,
+        pending_rights: &mut Option<Vec<F>>,
+        creds: Option<ucred>,
         kind: SocketKind,
     ) -> Result<usize, SendError> {
         if meta.closed {
@@ -1430,15 +2005,11 @@ impl UnixSocket {
         if meta.shut_wr || meta.peer_shut_rd || meta.peer_closed || peer_st.closed {
             return Err(SendError::pipe(flags));
         }
-        if kind == SocketKind::Seqpacket && peer_st.shut_rd {
-            return Err(SendError::pipe(flags));
-        }
-        if kind == SocketKind::Dgram && peer_st.shut_rd {
-            // Peer shut down reading on DGRAM: Linux fails with EPIPE.
+        if (kind == SocketKind::Seqpacket || kind == SocketKind::Dgram) && peer_st.shut_rd {
             return Err(SendError::pipe(flags));
         }
 
-        let limit = SocketInner::effective_limit(meta.sndbuf, peer_st.rcvbuf);
+        let limit = SocketInner::<F>::effective_limit(meta.sndbuf, peer_st.rcvbuf);
         if data.len() > limit {
             return Err(SendError::plain(EMSGSIZE));
         }
@@ -1446,11 +2017,18 @@ impl UnixSocket {
         if peer_st.recv_bytes + charge > limit {
             return Err(SendError::plain(EAGAIN));
         }
+        let rights = pending_rights
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(InflightFile::new)
+            .collect();
         peer_st.recv_q.push_back(Message {
             data: data.to_vec(),
             offset: 0,
             sender: sender.clone(),
-            ancillary: Ancillary::default(),
+            rights,
+            creds,
         });
         peer_st.recv_bytes += charge;
         Ok(data.len())
@@ -1458,9 +2036,11 @@ impl UnixSocket {
 
     fn try_send_stream(
         &self,
-        peer: &Arc<SocketInner>,
+        peer: &Arc<SocketInner<F>>,
         data: &[u8],
         flags: u32,
+        pending_rights: &mut Option<Vec<F>>,
+        creds: Option<ucred>,
     ) -> Result<usize, SendError> {
         let (my_st, mut peer_st) = lock_pair(&self.inner, peer);
         if my_st.closed {
@@ -1477,17 +2057,24 @@ impl UnixSocket {
         if data.is_empty() {
             return Ok(0);
         }
-        let limit = SocketInner::effective_limit(my_st.sndbuf, peer_st.rcvbuf);
+        let limit = SocketInner::<F>::effective_limit(my_st.sndbuf, peer_st.rcvbuf);
         let avail = limit.saturating_sub(peer_st.recv_bytes);
         if avail == 0 {
             return Err(SendError::plain(EAGAIN));
         }
         let chunk = data.len().min(avail);
+        let rights = pending_rights
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(InflightFile::new)
+            .collect();
         peer_st.recv_q.push_back(Message {
             data: data[..chunk].to_vec(),
             offset: 0,
             sender: None,
-            ancillary: Ancillary::default(),
+            rights,
+            creds,
         });
         peer_st.recv_bytes += chunk;
         Ok(chunk)
@@ -1495,24 +2082,82 @@ impl UnixSocket {
 
     /// Receives data from the socket (`recv(2)` / `recvfrom(2)`).
     ///
-    /// Supports `MSG_DONTWAIT`, `MSG_PEEK`, `MSG_WAITALL` (stream), and
-    /// `MSG_TRUNC` (datagram and seqpacket).
+    /// Any ancillary rights attached to the message are returned in
+    /// [`RecvResult::ancillary`].
     pub fn recv(
         &self,
         buf: &mut [u8],
         flags: u32,
         waiter: Option<&Waiter>,
-    ) -> Result<RecvResult, i64> {
+    ) -> Result<RecvResult<F>, i64> {
         let allowed_flags = MSG_DONTWAIT | MSG_PEEK | MSG_WAITALL | MSG_TRUNC;
         if (flags & !allowed_flags) != 0 {
             return Err(EINVAL);
         }
+        self.recv_internal(buf, flags, waiter)
+    }
+
+    /// Receives data and encodes ancillary data (`SCM_CREDENTIALS` when
+    /// `SO_PASSCRED` is enabled, and `SCM_RIGHTS` via `install_fd`) into
+    /// `control` (`recvmsg(2)`).
+    ///
+    /// Supports `MSG_DONTWAIT`, `MSG_PEEK`, `MSG_WAITALL`, `MSG_TRUNC`, and
+    /// `MSG_CMSG_CLOEXEC`. If `control` is too small, sets `MSG_CTRUNC` in
+    /// [`RecvMsgResult::flags`] and drops any files that did not fit.
+    pub fn recvmsg<I>(
+        &self,
+        buf: &mut [u8],
+        control: &mut [u8],
+        flags: u32,
+        mut install_fd: I,
+        waiter: Option<&Waiter>,
+    ) -> Result<RecvMsgResult, i64>
+    where
+        I: FnMut(F, bool) -> Result<i32, i64>,
+    {
+        let allowed_flags = MSG_DONTWAIT | MSG_PEEK | MSG_WAITALL | MSG_TRUNC | MSG_CMSG_CLOEXEC;
+        if (flags & !allowed_flags) != 0 {
+            return Err(EINVAL);
+        }
+        let cmsg_cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
+        let passcred = self.inner.state.lock().unwrap().passcred;
+
+        let res = self.recv_internal(buf, flags & !MSG_CMSG_CLOEXEC, waiter)?;
+        let mut out_flags = res.flags;
+        let mut writer = ControlWriter::new(control);
+
+        if passcred && let Some(cred) = res.ancillary.creds {
+            writer.push_credentials(cred);
+        }
+        if !res.ancillary.rights.is_empty() {
+            writer.push_rights(res.ancillary.rights, |f| install_fd(f, cmsg_cloexec));
+        }
+
+        let (control_len, truncated) = writer.finish();
+        if truncated {
+            out_flags |= MSG_CTRUNC;
+        }
+        Ok(RecvMsgResult {
+            len: res.len,
+            control_len,
+            flags: out_flags,
+            sender: res.sender,
+        })
+    }
+
+    fn recv_internal(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        waiter: Option<&Waiter>,
+    ) -> Result<RecvResult<F>, i64> {
         let peek = (flags & MSG_PEEK) != 0;
         let want_trunc_len = (flags & MSG_TRUNC) != 0;
         let waitall = (flags & MSG_WAITALL) != 0 && !peek && self.inner.kind == SocketKind::Stream;
 
         let mut owned_waiter: Option<Waiter> = None;
         let mut total_read = 0usize;
+        let mut carried_ancillary = Ancillary::default();
 
         loop {
             let attempt = self.try_recv_once(&mut buf[total_read..], peek, want_trunc_len);
@@ -1525,6 +2170,7 @@ impl UnixSocket {
                     ancillary,
                     freed_space,
                     peer_to_notify,
+                    stopped_at_ancillary,
                 }) => {
                     if freed_space {
                         self.inner.peer_space_waitq.notify(EPOLLOUT);
@@ -1533,16 +2179,23 @@ impl UnixSocket {
                         }
                     }
                     if self.inner.kind == SocketKind::Stream {
+                        if total_read == 0 {
+                            carried_ancillary = ancillary;
+                        }
                         total_read += copied;
-                        if !waitall || total_read == buf.len() || copied == 0 {
+                        if !waitall
+                            || total_read == buf.len()
+                            || copied == 0
+                            || stopped_at_ancillary
+                            || carried_ancillary.has_rights()
+                        {
                             return Ok(RecvResult {
                                 len: total_read,
                                 flags: out_flags,
                                 sender: None,
-                                ancillary,
+                                ancillary: carried_ancillary,
                             });
                         }
-                        // MSG_WAITALL: continue until buf is filled or EOF.
                         continue;
                     }
                     return Ok(RecvResult {
@@ -1557,7 +2210,7 @@ impl UnixSocket {
                         len: total_read,
                         flags: 0,
                         sender: None,
-                        ancillary: Ancillary::default(),
+                        ancillary: carried_ancillary,
                     });
                 }
                 Err(EAGAIN) => {
@@ -1568,7 +2221,7 @@ impl UnixSocket {
                                 len: total_read,
                                 flags: 0,
                                 sender: None,
-                                ancillary: Ancillary::default(),
+                                ancillary: carried_ancillary,
                             })
                         } else {
                             Err(EAGAIN)
@@ -1581,7 +2234,7 @@ impl UnixSocket {
                             len: total_read,
                             flags: 0,
                             sender: None,
-                            ancillary: Ancillary::default(),
+                            ancillary: carried_ancillary,
                         })
                     } else {
                         Err(e)
@@ -1599,7 +2252,7 @@ impl UnixSocket {
                         len: total_read,
                         flags: 0,
                         sender: None,
-                        ancillary: Ancillary::default(),
+                        ancillary: carried_ancillary,
                     })
                 } else {
                     Err(EINTR)
@@ -1610,7 +2263,6 @@ impl UnixSocket {
                 return Err(EBADF);
             };
 
-            // Re-check after registering so a concurrent send/close is not missed.
             match self.try_recv_once(&mut buf[total_read..], peek, want_trunc_len) {
                 Ok(RecvStep::Got {
                     copied,
@@ -1620,6 +2272,7 @@ impl UnixSocket {
                     ancillary,
                     freed_space,
                     peer_to_notify,
+                    stopped_at_ancillary,
                 }) => {
                     self.inner.waitq.unregister(key);
                     if freed_space {
@@ -1629,13 +2282,21 @@ impl UnixSocket {
                         }
                     }
                     if self.inner.kind == SocketKind::Stream {
+                        if total_read == 0 {
+                            carried_ancillary = ancillary;
+                        }
                         total_read += copied;
-                        if !waitall || total_read == buf.len() || copied == 0 {
+                        if !waitall
+                            || total_read == buf.len()
+                            || copied == 0
+                            || stopped_at_ancillary
+                            || carried_ancillary.has_rights()
+                        {
                             return Ok(RecvResult {
                                 len: total_read,
                                 flags: out_flags,
                                 sender: None,
-                                ancillary,
+                                ancillary: carried_ancillary,
                             });
                         }
                         continue;
@@ -1653,7 +2314,7 @@ impl UnixSocket {
                         len: total_read,
                         flags: 0,
                         sender: None,
-                        ancillary: Ancillary::default(),
+                        ancillary: carried_ancillary,
                     });
                 }
                 Err(EAGAIN) => {}
@@ -1664,7 +2325,7 @@ impl UnixSocket {
                             len: total_read,
                             flags: 0,
                             sender: None,
-                            ancillary: Ancillary::default(),
+                            ancillary: carried_ancillary,
                         })
                     } else {
                         Err(e)
@@ -1680,7 +2341,7 @@ impl UnixSocket {
                         len: total_read,
                         flags: 0,
                         sender: None,
-                        ancillary: Ancillary::default(),
+                        ancillary: carried_ancillary,
                     })
                 } else {
                     Err(EINTR)
@@ -1694,7 +2355,7 @@ impl UnixSocket {
         buf: &mut [u8],
         peek: bool,
         want_trunc_len: bool,
-    ) -> Result<RecvStep, i64> {
+    ) -> Result<RecvStep<F>, i64> {
         let mut st = self.inner.state.lock().unwrap();
         if st.closed {
             return Err(EBADF);
@@ -1728,7 +2389,7 @@ impl UnixSocket {
         };
 
         if self.inner.kind.preserves_boundaries() {
-            let msg = if peek {
+            if peek {
                 let front = st.recv_q.front().unwrap();
                 let real_len = front.data.len();
                 let copied = real_len.min(buf.len());
@@ -1745,13 +2406,17 @@ impl UnixSocket {
                     reported_len,
                     out_flags,
                     sender: front.sender.clone(),
-                    ancillary: Ancillary::default(),
+                    ancillary: Ancillary {
+                        rights: Vec::new(),
+                        creds: front.creds,
+                    },
                     freed_space: false,
                     peer_to_notify: None,
+                    stopped_at_ancillary: false,
                 });
-            } else {
-                st.recv_q.pop_front().unwrap()
-            };
+            }
+
+            let mut msg = st.recv_q.pop_front().unwrap();
             let charge = msg.data.len().max(1);
             st.recv_bytes = st.recv_bytes.saturating_sub(charge);
             let real_len = msg.data.len();
@@ -1764,82 +2429,130 @@ impl UnixSocket {
                 out_flags |= MSG_EOR;
             }
             let reported_len = if want_trunc_len { real_len } else { copied };
-            Ok(RecvStep::Got {
+            let rights = msg.take_rights();
+            let creds = msg.creds;
+            return Ok(RecvStep::Got {
                 copied,
                 reported_len,
                 out_flags,
                 sender: msg.sender,
-                ancillary: msg.ancillary,
+                ancillary: Ancillary { rights, creds },
                 freed_space: true,
                 peer_to_notify,
-            })
-        } else {
-            // SOCK_STREAM
-            if buf.is_empty() {
-                return Ok(RecvStep::Got {
-                    copied: 0,
-                    reported_len: 0,
-                    out_flags: 0,
-                    sender: None,
-                    ancillary: Ancillary::default(),
-                    freed_space: false,
-                    peer_to_notify: None,
-                });
-            }
-            let mut copied = 0usize;
-            if peek {
-                for msg in &st.recv_q {
-                    let avail = msg.remaining();
-                    let take = avail.min(buf.len() - copied);
-                    buf[copied..copied + take]
-                        .copy_from_slice(&msg.data[msg.offset..msg.offset + take]);
-                    copied += take;
-                    if copied == buf.len() {
-                        break;
-                    }
-                }
-                return Ok(RecvStep::Got {
-                    copied,
-                    reported_len: copied,
-                    out_flags: 0,
-                    sender: None,
-                    ancillary: Ancillary::default(),
-                    freed_space: false,
-                    peer_to_notify: None,
-                });
-            }
+                stopped_at_ancillary: false,
+            });
+        }
 
-            while copied < buf.len() {
-                let Some(front) = st.recv_q.front_mut() else {
-                    break;
-                };
-                // In #78, stop before merging across a message boundary that carries ancillary data.
-                if copied > 0 && !front.ancillary.is_empty() {
+        // SOCK_STREAM
+        if buf.is_empty() {
+            return Ok(RecvStep::Got {
+                copied: 0,
+                reported_len: 0,
+                out_flags: 0,
+                sender: None,
+                ancillary: Ancillary::default(),
+                freed_space: false,
+                peer_to_notify: None,
+                stopped_at_ancillary: false,
+            });
+        }
+
+        let passcred = st.passcred;
+        if peek {
+            let mut copied = 0usize;
+            let mut first_creds: Option<ucred> = None;
+            let mut first_had_rights = false;
+            for (idx, msg) in st.recv_q.iter().enumerate() {
+                if idx == 0 {
+                    first_creds = msg.creds;
+                    first_had_rights = msg.has_rights();
+                } else if msg.has_rights()
+                    || first_had_rights
+                    || (passcred && !ucred_eq(first_creds, msg.creds))
+                {
                     break;
                 }
-                let avail = front.remaining();
+                let avail = msg.remaining();
                 let take = avail.min(buf.len() - copied);
                 buf[copied..copied + take]
-                    .copy_from_slice(&front.data[front.offset..front.offset + take]);
-                front.offset += take;
-                let finished = front.offset == front.data.len();
+                    .copy_from_slice(&msg.data[msg.offset..msg.offset + take]);
                 copied += take;
-                st.recv_bytes = st.recv_bytes.saturating_sub(take);
-                if finished {
-                    st.recv_q.pop_front();
+                if copied == buf.len() {
+                    break;
                 }
             }
-
-            Ok(RecvStep::Got {
+            return Ok(RecvStep::Got {
                 copied,
                 reported_len: copied,
                 out_flags: 0,
                 sender: None,
-                ancillary: Ancillary::default(),
-                freed_space: copied > 0,
-                peer_to_notify,
-            })
+                ancillary: Ancillary {
+                    rights: Vec::new(),
+                    creds: first_creds,
+                },
+                freed_space: false,
+                peer_to_notify: None,
+                stopped_at_ancillary: false,
+            });
         }
+
+        let mut copied = 0usize;
+        let mut taken_rights: Vec<F> = Vec::new();
+        let mut taken_creds: Option<ucred> = None;
+        let mut stopped_at_ancillary = false;
+
+        while copied < buf.len() {
+            let Some(front) = st.recv_q.front_mut() else {
+                break;
+            };
+            if copied > 0 {
+                // Never merge rights across sends, and stop when credentials
+                // change while SO_PASSCRED is active.
+                if front.has_rights()
+                    || !taken_rights.is_empty()
+                    || (passcred && !ucred_eq(taken_creds, front.creds))
+                {
+                    stopped_at_ancillary = true;
+                    break;
+                }
+            } else {
+                taken_creds = front.creds;
+                if front.has_rights() {
+                    // Rights travel with the first byte of the send.
+                    taken_rights = front.take_rights();
+                }
+            }
+            let avail = front.remaining();
+            let take = avail.min(buf.len() - copied);
+            buf[copied..copied + take]
+                .copy_from_slice(&front.data[front.offset..front.offset + take]);
+            front.offset += take;
+            let finished = front.offset == front.data.len();
+            copied += take;
+            st.recv_bytes = st.recv_bytes.saturating_sub(take);
+            if finished {
+                st.recv_q.pop_front();
+                if !taken_rights.is_empty() {
+                    // Do not merge subsequent sends into a read that carried SCM_RIGHTS.
+                    stopped_at_ancillary = true;
+                    break;
+                }
+            }
+        }
+
+        Ok(RecvStep::Got {
+            copied,
+            reported_len: copied,
+            out_flags: 0,
+            sender: None,
+            ancillary: Ancillary {
+                rights: taken_rights,
+                creds: taken_creds,
+            },
+            freed_space: copied > 0,
+            peer_to_notify,
+            stopped_at_ancillary,
+        })
     }
 
     /// Sets a socket option (`setsockopt(2)`).
@@ -1918,6 +2631,14 @@ impl UnixSocket {
     }
 }
 
+fn ucred_eq(a: Option<ucred>, b: Option<ucred>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.pid == y.pid && x.uid == y.uid && x.gid == y.gid,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SenderMeta {
     closed: bool,
@@ -1928,7 +2649,7 @@ struct SenderMeta {
 }
 
 impl SenderMeta {
-    fn from_state(st: &SocketState) -> Self {
+    fn from_state<F: UnixFile>(st: &SocketState<F>) -> Self {
         Self {
             closed: st.closed,
             shut_wr: st.shut_wr,
@@ -1939,20 +2660,21 @@ impl SenderMeta {
     }
 }
 
-enum RecvStep {
+enum RecvStep<F: UnixFile> {
     Got {
         copied: usize,
         reported_len: usize,
         out_flags: u32,
         sender: Option<UnixAddr>,
-        ancillary: Ancillary,
+        ancillary: Ancillary<F>,
         freed_space: bool,
-        peer_to_notify: Option<Arc<SocketInner>>,
+        peer_to_notify: Option<Arc<SocketInner<F>>>,
+        stopped_at_ancillary: bool,
     },
     Eof,
 }
 
-impl Pollable for UnixSocket {
+impl<F: UnixFile> Pollable for UnixSocket<F> {
     fn poll_id(&self) -> PollableId {
         self.inner.id
     }
@@ -1978,34 +2700,38 @@ impl Pollable for UnixSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
     use std::time::Duration;
 
     use anzu_abi::uapi::{AF_INET, SOCK_RAW};
 
+    use crate::cmsg::{CMSG_HDRLEN, encode_credentials, encode_rights};
     use crate::epoll::{Epoll, EpollEvent};
+    use crate::fdtable::FdTable;
 
     #[test]
     fn socket_creation_errors_and_flags() {
         assert_eq!(
-            UnixSocket::socket(AF_INET, SOCK_STREAM, 0).err(),
+            UnixSocket::<()>::socket(AF_INET, SOCK_STREAM, 0).err(),
             Some(EAFNOSUPPORT)
         );
         assert_eq!(
-            UnixSocket::socket(AF_UNIX, SOCK_RAW, 0).err(),
+            UnixSocket::<()>::socket(AF_UNIX, SOCK_RAW, 0).err(),
             Some(ESOCKTNOSUPPORT)
         );
         assert_eq!(
-            UnixSocket::socket(AF_UNIX, SOCK_STREAM, 6).err(),
+            UnixSocket::<()>::socket(AF_UNIX, SOCK_STREAM, 6).err(),
             Some(EPROTONOSUPPORT)
         );
         assert_eq!(
-            UnixSocket::socket(AF_UNIX, SOCK_STREAM | 0x4000, 0).err(),
+            UnixSocket::<()>::socket(AF_UNIX, SOCK_STREAM | 0x4000, 0).err(),
             Some(EINVAL)
         );
 
         let (s, cloexec) =
-            UnixSocket::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0).unwrap();
+            UnixSocket::<()>::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+                .unwrap();
         assert_eq!(s.kind(), SocketKind::Seqpacket);
         assert!(s.is_nonblock());
         assert!(cloexec);
@@ -2024,7 +2750,6 @@ mod tests {
             Ok(Some(UnixAddr::Unnamed))
         );
 
-        // Abstract name with embedded NUL byte.
         let abs = UnixAddr::Abstract(b"anzu\0test".to_vec());
         let (sa, len) = abs.to_sockaddr_un();
         assert_eq!(len as usize, 2 + 1 + 9);
@@ -2043,7 +2768,7 @@ mod tests {
     fn socketpair_roundtrip_all_three_types() {
         for kind_flag in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
             let (a, b, cloexec) =
-                UnixSocket::socketpair(AF_UNIX, kind_flag | SOCK_CLOEXEC, 0).unwrap();
+                UnixSocket::<()>::socketpair(AF_UNIX, kind_flag | SOCK_CLOEXEC, 0).unwrap();
             assert!(cloexec);
             assert_eq!(a.getsockname().to_sockaddr_un().1, 2);
             assert_eq!(a.getpeername().unwrap().to_sockaddr_un().1, 2);
@@ -2061,19 +2786,15 @@ mod tests {
 
     #[test]
     fn bind_listen_connect_accept_abstract_and_path() {
-        let reg = UnixRegistry::new();
+        let reg = UnixRegistry::<()>::new();
 
-        // Abstract stream server.
         let (srv, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         let abs = UnixAddr::Abstract(b"anzu-srv".to_vec());
         srv.bind(&reg, abs.clone()).unwrap();
-        // Duplicate bind -> EADDRINUSE.
         let (dup, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         assert_eq!(dup.bind(&reg, abs.clone()), Err(EADDRINUSE));
-        // Connect before listen -> ECONNREFUSED.
         let (cli, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         assert_eq!(cli.connect(&reg, &abs, None), Err(ECONNREFUSED));
-        // Wrong type -> EPROTOTYPE.
         srv.listen(4).unwrap();
         let (dg, _) = UnixSocket::socket(AF_UNIX, SOCK_DGRAM, 0).unwrap();
         assert_eq!(dg.connect(&reg, &abs, None), Err(EPROTOTYPE));
@@ -2091,13 +2812,11 @@ mod tests {
         let r = acc.recv(&mut buf, 0, None).unwrap();
         assert_eq!(&buf[..r.len], b"ping");
 
-        // Closing abstract listener releases name.
         srv.close();
         let (cli2, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         assert_eq!(cli2.connect(&reg, &abs, None), Err(ECONNREFUSED));
         dup.bind(&reg, abs).unwrap();
 
-        // Path-bound seqpacket server.
         let path = UnixAddr::Path(b"/dev/socket/testd".to_vec());
         let (psrv, _) = UnixSocket::socket(AF_UNIX, SOCK_SEQPACKET, 0).unwrap();
         psrv.bind(&reg, path.clone()).unwrap();
@@ -2119,7 +2838,7 @@ mod tests {
 
     #[test]
     fn backlog_full_nonblocking_eagain_and_blocking_wakeup() {
-        let reg = UnixRegistry::new();
+        let reg = UnixRegistry::<()>::new();
         let addr = UnixAddr::Abstract(b"backlog-test".to_vec());
         let (srv, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         srv.bind(&reg, addr.clone()).unwrap();
@@ -2128,11 +2847,9 @@ mod tests {
         let (c1, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         c1.connect(&reg, &addr, None).unwrap();
 
-        // Backlog is now full: non-blocking client gets EAGAIN.
         let (c2_nb, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
         assert_eq!(c2_nb.connect(&reg, &addr, None), Err(EAGAIN));
 
-        // Blocking client waits until accept4 drains a slot.
         let (c3, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         let reg_c = Arc::clone(&reg);
         let addr_c = addr.clone();
@@ -2147,27 +2864,23 @@ mod tests {
 
     #[test]
     fn boundaries_peek_trunc_and_waitall() {
-        // Datagram & seqpacket preserve message boundaries, MSG_PEEK, MSG_TRUNC.
         for kind in [SOCK_DGRAM, SOCK_SEQPACKET] {
-            let (a, b, _) = UnixSocket::socketpair(AF_UNIX, kind, 0).unwrap();
+            let (a, b, _) = UnixSocket::<()>::socketpair(AF_UNIX, kind, 0).unwrap();
             a.send(b"abcdef", 0, None).unwrap();
             a.send(b"", 0, None).unwrap();
             a.send(b"xy", 0, None).unwrap();
 
-            // MSG_PEEK does not consume.
             let mut small = [0u8; 4];
             let r = b.recv(&mut small, MSG_PEEK, None).unwrap();
             assert_eq!(r.len, 4);
             assert_eq!(&small, b"abcd");
             assert_ne!(r.flags & MSG_TRUNC, 0);
 
-            // MSG_TRUNC returns real length while copying at most buf.len().
             let r = b.recv(&mut small, MSG_TRUNC, None).unwrap();
             assert_eq!(r.len, 6);
             assert_eq!(&small, b"abcd");
             assert_ne!(r.flags & MSG_TRUNC, 0);
 
-            // Zero-length packet is preserved as a separate message.
             let r = b.recv(&mut small, 0, None).unwrap();
             assert_eq!(r.len, 0);
             assert_eq!(r.flags & MSG_TRUNC, 0);
@@ -2177,8 +2890,7 @@ mod tests {
             assert_eq!(&small[..2], b"xy");
         }
 
-        // Unconnected SOCK_DGRAM sendto/recvfrom delivers sender address.
-        let reg = UnixRegistry::new();
+        let reg = UnixRegistry::<()>::new();
         let (d1, _) = UnixSocket::socket(AF_UNIX, SOCK_DGRAM, 0).unwrap();
         let (d2, _) = UnixSocket::socket(AF_UNIX, SOCK_DGRAM, 0).unwrap();
         let a1 = UnixAddr::Abstract(b"dg-1".to_vec());
@@ -2191,8 +2903,7 @@ mod tests {
         assert_eq!(&buf[..r.len], b"dgram");
         assert_eq!(r.sender, Some(a1));
 
-        // Stream MSG_PEEK and MSG_WAITALL across multiple sends from another thread.
-        let (sa, sb, _) = UnixSocket::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        let (sa, sb, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
         sa.send(b"123", 0, None).unwrap();
         let mut pbuf = [0u8; 8];
         let pr = sb.recv(&mut pbuf, MSG_PEEK, None).unwrap();
@@ -2214,8 +2925,7 @@ mod tests {
 
     #[test]
     fn shutdown_peer_close_epipe_eof_and_econnreset() {
-        // SHUT_WR causes EOF after draining queued data; SHUT_RD causes EPIPE on peer.
-        let (a, b, _) = UnixSocket::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        let (a, b, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
         a.send(b"last", 0, None).unwrap();
         a.shutdown(SHUT_WR).unwrap();
         assert_eq!(
@@ -2235,30 +2945,27 @@ mod tests {
 
         let mut buf = [0u8; 8];
         assert_eq!(b.recv(&mut buf, 0, None).unwrap().len, 4);
-        assert_eq!(b.recv(&mut buf, 0, None).unwrap().len, 0); // EOF
+        assert_eq!(b.recv(&mut buf, 0, None).unwrap().len, 0);
 
         b.shutdown(SHUT_RD).unwrap();
         assert_eq!(b.recv(&mut buf, 0, None).unwrap().len, 0);
 
-        // Clean close -> peer gets EOF, no ECONNRESET.
-        let (c, d, _) = UnixSocket::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        let (c, d, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
         d.close();
         assert_eq!(c.recv(&mut buf, 0, None).unwrap().len, 0);
         assert_eq!(c.getsockopt(SOL_SOCKET, SO_ERROR), Ok(0));
 
-        // Close with unread data in closing socket's receive queue -> peer gets ECONNRESET.
-        let (e, f, _) = UnixSocket::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        let (e, f, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
         e.send(b"unread-by-f", 0, None).unwrap();
         f.close();
         assert_ne!(e.poll_events() & EPOLLERR, 0);
         assert_eq!(e.recv(&mut buf, 0, None).err(), Some(ECONNRESET));
-        // Subsequent recv returns EOF because error was consumed.
         assert_eq!(e.recv(&mut buf, 0, None).unwrap().len, 0);
     }
 
     #[test]
     fn sockopts_doubling_and_plain_options() {
-        let reg = UnixRegistry::new();
+        let reg = UnixRegistry::<()>::new();
         let (s, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         assert_eq!(s.getsockopt(SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM as i32));
         assert_eq!(s.getsockopt(SOL_SOCKET, SO_DOMAIN), Ok(AF_UNIX as i32));
@@ -2292,8 +2999,7 @@ mod tests {
 
     #[test]
     fn blocking_writer_released_by_reader_and_eintr() {
-        let (a, b, _) = UnixSocket::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
-        // Set small receive buffer (2048 -> doubled to 4096).
+        let (a, b, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
         b.setsockopt(SOL_SOCKET, SO_RCVBUF, 2048).unwrap();
         assert_eq!(b.getsockopt(SOL_SOCKET, SO_RCVBUF), Ok(4096));
 
@@ -2302,7 +3008,6 @@ mod tests {
         let payload_t = payload.clone();
         let writer = thread::spawn(move || a_t.send(&payload_t, 0, None));
 
-        // Give writer time to fill the 4 KiB buffer and block.
         thread::sleep(Duration::from_millis(20));
 
         let mut received = Vec::new();
@@ -2314,7 +3019,6 @@ mod tests {
         assert_eq!(writer.join().unwrap().unwrap(), payload.len());
         assert_eq!(received, payload);
 
-        // EINTR on blocking recv.
         let w = Arc::new(Waiter::new());
         let intr = w.interrupter();
         let b_t = Arc::clone(&b);
@@ -2327,7 +3031,6 @@ mod tests {
         intr.interrupt();
         assert_eq!(reader.join().unwrap(), Some(EINTR));
 
-        // EINTR on blocking send when buffer is full.
         a.send(&[1u8; 4096], 0, None).unwrap();
         let w2 = Arc::new(Waiter::new());
         let intr2 = w2.interrupter();
@@ -2342,7 +3045,7 @@ mod tests {
     #[test]
     fn epoll_readiness_for_listener_and_connected_sockets() {
         let ep = Epoll::create1(0).unwrap();
-        let reg = UnixRegistry::new();
+        let reg = UnixRegistry::<()>::new();
         let addr = UnixAddr::Abstract(b"epoll-unix".to_vec());
 
         let (srv, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
@@ -2364,7 +3067,6 @@ mod tests {
         let (cli, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
         cli.connect(&reg, &addr, None).unwrap();
 
-        // Listener becomes readable when a connection is queued.
         assert_eq!(ep.wait(&mut out, Some(Duration::ZERO), None).unwrap(), 1);
         assert_eq!(out[0].data, 100);
         assert_ne!(out[0].events & EPOLLIN, 0);
@@ -2382,14 +3084,12 @@ mod tests {
         )
         .unwrap();
 
-        // Initially writable only.
         assert_eq!(ep.wait(&mut out, Some(Duration::ZERO), None).unwrap(), 1);
         assert_eq!(
             out[0].events & (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP),
             EPOLLOUT
         );
 
-        // Sending makes accepted end readable.
         cli.send(b"hi", 0, None).unwrap();
         assert_eq!(ep.wait(&mut out, Some(Duration::ZERO), None).unwrap(), 1);
         assert_eq!(out[0].events & (EPOLLIN | EPOLLOUT), EPOLLIN | EPOLLOUT);
@@ -2397,14 +3097,12 @@ mod tests {
         let mut buf = [0u8; 8];
         acc.recv(&mut buf, 0, None).unwrap();
 
-        // Peer SHUT_WR raises EPOLLIN | EPOLLRDHUP (not EPOLLHUP).
         cli.shutdown(SHUT_WR).unwrap();
         assert_eq!(ep.wait(&mut out, Some(Duration::ZERO), None).unwrap(), 1);
         assert_ne!(out[0].events & EPOLLIN, 0);
         assert_ne!(out[0].events & EPOLLRDHUP, 0);
         assert_eq!(out[0].events & EPOLLHUP, 0);
 
-        // Peer close raises EPOLLHUP.
         cli.close();
         assert_eq!(ep.wait(&mut out, Some(Duration::ZERO), None).unwrap(), 1);
         assert_ne!(out[0].events & EPOLLHUP, 0);
@@ -2412,7 +3110,7 @@ mod tests {
 
     #[test]
     fn threaded_two_process_seqpacket_exchange() {
-        let reg = UnixRegistry::new();
+        let reg = UnixRegistry::<()>::new();
         let addr = UnixAddr::Path(b"/dev/socket/threaded_seq".to_vec());
         let (srv, _) = UnixSocket::socket(AF_UNIX, SOCK_SEQPACKET, 0).unwrap();
         srv.bind(&reg, addr.clone()).unwrap();
@@ -2428,7 +3126,6 @@ mod tests {
                 assert_eq!(buf[0], i);
                 conn.send(&[i, buf[1], buf[2], buf[3]], 0, None).unwrap();
             }
-            // Expect clean EOF.
             assert_eq!(conn.recv(&mut buf, 0, None).unwrap().len, 0);
         });
 
@@ -2448,5 +3145,477 @@ mod tests {
 
         client_thread.join().unwrap();
         server_thread.join().unwrap();
+    }
+
+    // ---- #78 tests: SCM_RIGHTS, SCM_CREDENTIALS, SO_PEERCRED, SO_PEERSEC, GC ----
+
+    struct DropTag {
+        id: u32,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropTag {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    enum TestFile {
+        Regular(Arc<DropTag>),
+        Socket(Arc<UnixSocket<TestFile>>),
+    }
+
+    impl UnixFile for TestFile {
+        fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+            match self {
+                Self::Socket(s) => Some(s),
+                Self::Regular(_) => None,
+            }
+        }
+    }
+
+    #[test]
+    fn scm_rights_pass_one_and_several_with_cloexec() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut sender_fds = FdTable::<TestFile>::default();
+        let mut recv_fds = FdTable::<TestFile>::default();
+
+        let fd1 = sender_fds
+            .insert(
+                TestFile::Regular(Arc::new(DropTag {
+                    id: 10,
+                    drops: Arc::clone(&drops),
+                })),
+                false,
+            )
+            .unwrap();
+        let fd2 = sender_fds
+            .insert(
+                TestFile::Regular(Arc::new(DropTag {
+                    id: 20,
+                    drops: Arc::clone(&drops),
+                })),
+                false,
+            )
+            .unwrap();
+        let fd3 = sender_fds
+            .insert(
+                TestFile::Regular(Arc::new(DropTag {
+                    id: 30,
+                    drops: Arc::clone(&drops),
+                })),
+                false,
+            )
+            .unwrap();
+
+        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let caller = CallerCreds::new(100, 1000, 1000);
+
+        // Pass a single file without MSG_CMSG_CLOEXEC.
+        let c1 = encode_rights(&[fd1]);
+        a.sendmsg(
+            b"one",
+            &c1,
+            0,
+            None,
+            &caller,
+            |fd| sender_fds.get(fd).cloned().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 16];
+        let mut cbuf = [0u8; 128];
+        let r1 = b
+            .recvmsg(
+                &mut buf,
+                &mut cbuf,
+                0,
+                |file, cloexec| recv_fds.insert(file, cloexec),
+                None,
+            )
+            .unwrap();
+        assert_eq!(&buf[..r1.len], b"one");
+        assert_eq!(r1.flags & MSG_CTRUNC, 0);
+        let parsed1 = parse_control(&cbuf[..r1.control_len]).unwrap();
+        assert_eq!(parsed1.fds.len(), 1);
+        assert_eq!(recv_fds.cloexec(parsed1.fds[0]), Some(false));
+
+        // Pass several files with MSG_CMSG_CLOEXEC; sender closes its copies while in flight.
+        let c2 = encode_rights(&[fd2, fd3]);
+        a.sendmsg(
+            b"two",
+            &c2,
+            0,
+            None,
+            &caller,
+            |fd| sender_fds.get(fd).cloned().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+        sender_fds.remove(fd2);
+        sender_fds.remove(fd3);
+        // Files in flight still hold their references!
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let r2 = b
+            .recvmsg(
+                &mut buf,
+                &mut cbuf,
+                MSG_CMSG_CLOEXEC,
+                |file, cloexec| recv_fds.insert(file, cloexec),
+                None,
+            )
+            .unwrap();
+        let parsed2 = parse_control(&cbuf[..r2.control_len]).unwrap();
+        assert_eq!(parsed2.fds.len(), 2);
+        for &rfd in &parsed2.fds {
+            assert_eq!(recv_fds.cloexec(rfd), Some(true));
+        }
+        match recv_fds.get(parsed2.fds[0]).unwrap() {
+            TestFile::Regular(tag) => assert_eq!(tag.id, 20),
+            _ => panic!("expected regular file"),
+        }
+        match recv_fds.get(parsed2.fds[1]).unwrap() {
+            TestFile::Regular(tag) => assert_eq!(tag.id, 30),
+            _ => panic!("expected regular file"),
+        }
+    }
+
+    #[test]
+    fn scm_rights_ctrunc_releases_dropped_files_and_enforces_max_fd() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_SEQPACKET, 0).unwrap();
+        let caller = CallerCreds::new(200, 1000, 1000);
+
+        let f1 = TestFile::Regular(Arc::new(DropTag {
+            id: 1,
+            drops: Arc::clone(&drops),
+        }));
+        let f2 = TestFile::Regular(Arc::new(DropTag {
+            id: 2,
+            drops: Arc::clone(&drops),
+        }));
+        let f3 = TestFile::Regular(Arc::new(DropTag {
+            id: 3,
+            drops: Arc::clone(&drops),
+        }));
+        let mut owned = [Some(f1), Some(f2), Some(f3)];
+
+        let ctrl = encode_rights(&[0, 1, 2]);
+        a.sendmsg(
+            b"abc",
+            &ctrl,
+            0,
+            None,
+            &caller,
+            |fd| owned[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Control buffer holds only 1 fd (CMSG_HDRLEN + 4 = 20 bytes); remaining 2 drop!
+        let mut buf = [0u8; 8];
+        let mut cbuf = [0u8; CMSG_HDRLEN + 4];
+        let mut recv_fds = FdTable::<TestFile>::default();
+        let r = b
+            .recvmsg(
+                &mut buf,
+                &mut cbuf,
+                0,
+                |file, cloexec| recv_fds.insert(file, cloexec),
+                None,
+            )
+            .unwrap();
+        assert_ne!(r.flags & MSG_CTRUNC, 0);
+        let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+        assert_eq!(parsed.fds.len(), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // Exceeding SCM_MAX_FD (253) fails with EINVAL.
+        let too_many: Vec<i32> = (0..=(SCM_MAX_FD as i32)).collect();
+        let big_ctrl = encode_rights(&too_many);
+        let err = a
+            .sendmsg(
+                b"x",
+                &big_ctrl,
+                0,
+                None,
+                &caller,
+                |_| {
+                    Ok(TestFile::Regular(Arc::new(DropTag {
+                        id: 99,
+                        drops: Arc::clone(&drops),
+                    })))
+                },
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.errno, EINVAL);
+    }
+
+    #[test]
+    fn stream_rights_travel_with_first_byte_and_do_not_merge_across_sends() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        let caller = CallerCreds::new(300, 1000, 1000);
+
+        let make = |id| {
+            TestFile::Regular(Arc::new(DropTag {
+                id,
+                drops: Arc::clone(&drops),
+            }))
+        };
+        let mut fds = [Some(make(1)), Some(make(2))];
+
+        // Two consecutive stream sends, each carrying one file.
+        a.sendmsg(
+            b"abc",
+            &encode_rights(&[0]),
+            0,
+            None,
+            &caller,
+            |fd| fds[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+        a.sendmsg(
+            b"def",
+            &encode_rights(&[1]),
+            0,
+            None,
+            &caller,
+            |fd| fds[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        let mut recv_fds = FdTable::<TestFile>::default();
+        let mut cbuf = [0u8; 64];
+
+        // Reading 1 byte takes the first send's right with the first byte ("a").
+        let mut one = [0u8; 1];
+        let r1 = b
+            .recvmsg(&mut one, &mut cbuf, 0, |f, c| recv_fds.insert(f, c), None)
+            .unwrap();
+        assert_eq!(&one[..r1.len], b"a");
+        let p1 = parse_control(&cbuf[..r1.control_len]).unwrap();
+        assert_eq!(p1.fds.len(), 1);
+        match recv_fds.get(p1.fds[0]).unwrap() {
+            TestFile::Regular(t) => assert_eq!(t.id, 1),
+            _ => panic!("expected tag 1"),
+        }
+
+        // Next read gets "bc" with NO rights and stops before "def" (which carries tag 2).
+        let mut big = [0u8; 16];
+        let r2 = b
+            .recvmsg(&mut big, &mut cbuf, 0, |f, c| recv_fds.insert(f, c), None)
+            .unwrap();
+        assert_eq!(&big[..r2.len], b"bc");
+        assert_eq!(r2.control_len, 0);
+
+        // Next read gets "def" with tag 2.
+        let r3 = b
+            .recvmsg(&mut big, &mut cbuf, 0, |f, c| recv_fds.insert(f, c), None)
+            .unwrap();
+        assert_eq!(&big[..r3.len], b"def");
+        let p3 = parse_control(&cbuf[..r3.control_len]).unwrap();
+        assert_eq!(p3.fds.len(), 1);
+        match recv_fds.get(p3.fds[0]).unwrap() {
+            TestFile::Regular(t) => assert_eq!(t.id, 2),
+            _ => panic!("expected tag 2"),
+        }
+    }
+
+    #[test]
+    fn scm_credentials_explicit_automatic_and_eperm_on_spoof() {
+        let (a, b, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        b.setsockopt(SOL_SOCKET, SO_PASSCRED, 1).unwrap();
+
+        let nonroot = CallerCreds::new(501, 1000, 2000);
+        let root = CallerCreds::new(1, 0, 0);
+
+        // Automatic credentials when receiver has SO_PASSCRED enabled.
+        a.sendmsg(b"auto", &[], 0, None, &nonroot, |_| Err(EBADF), None)
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let mut cbuf = [0u8; 64];
+        let r = b
+            .recvmsg(&mut buf, &mut cbuf, 0, |_, _| Err(EBADF), None)
+            .unwrap();
+        let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+        let cred = parsed.creds.unwrap();
+        assert_eq!((cred.pid, cred.uid, cred.gid), (501, 1000, 2000));
+
+        // Explicit matching credentials from non-root succeed.
+        let own = encode_credentials(ucred {
+            pid: 501,
+            uid: 1000,
+            gid: 2000,
+        });
+        a.sendmsg(b"own", &own, 0, None, &nonroot, |_| Err(EBADF), None)
+            .unwrap();
+        let r = b
+            .recvmsg(&mut buf, &mut cbuf, 0, |_, _| Err(EBADF), None)
+            .unwrap();
+        let cred = parse_control(&cbuf[..r.control_len])
+            .unwrap()
+            .creds
+            .unwrap();
+        assert_eq!((cred.pid, cred.uid, cred.gid), (501, 1000, 2000));
+
+        // Non-root claiming another pid/uid/gid fails with EPERM.
+        let fake = encode_credentials(ucred {
+            pid: 501,
+            uid: 0,
+            gid: 2000,
+        });
+        let err = a
+            .sendmsg(b"spoof", &fake, 0, None, &nonroot, |_| Err(EBADF), None)
+            .unwrap_err();
+        assert_eq!(err.errno, EPERM);
+
+        // Root may send arbitrary credentials.
+        let spoof_by_root = encode_credentials(ucred {
+            pid: 999,
+            uid: 1001,
+            gid: 1002,
+        });
+        a.sendmsg(
+            b"root",
+            &spoof_by_root,
+            0,
+            None,
+            &root,
+            |_| Err(EBADF),
+            None,
+        )
+        .unwrap();
+        let r = b
+            .recvmsg(&mut buf, &mut cbuf, 0, |_, _| Err(EBADF), None)
+            .unwrap();
+        let cred = parse_control(&cbuf[..r.control_len])
+            .unwrap()
+            .creds
+            .unwrap();
+        assert_eq!((cred.pid, cred.uid, cred.gid), (999, 1001, 1002));
+    }
+
+    #[test]
+    fn so_peercred_and_so_peersec_on_socketpair_and_accept() {
+        let pair_creds = CallerCreds::with_label(42, 1000, 1001, "u:r:untrusted_app:s0");
+        let (a, b, _) =
+            UnixSocket::<()>::socketpair_with_creds(AF_UNIX, SOCK_STREAM, 0, &pair_creds).unwrap();
+        let ca = a.getsockopt_peercred().unwrap();
+        let cb = b.getsockopt_peercred().unwrap();
+        assert_eq!((ca.pid, ca.uid, ca.gid), (42, 1000, 1001));
+        assert_eq!((cb.pid, cb.uid, cb.gid), (42, 1000, 1001));
+        assert_eq!(a.getsockopt_peersec().unwrap(), "u:r:untrusted_app:s0");
+        assert_eq!(b.getsockopt_peersec().unwrap(), "u:r:untrusted_app:s0");
+
+        let reg = UnixRegistry::<()>::new();
+        let addr = UnixAddr::Abstract(b"peercred-srv".to_vec());
+        let srv_creds = CallerCreds::with_label(1, 0, 0, "u:r:init:s0");
+        let cli_creds = CallerCreds::with_label(777, 10123, 10123, "u:r:system_server:s0");
+
+        let (srv, _) = UnixSocket::socket_with_creds(AF_UNIX, SOCK_STREAM, 0, &srv_creds).unwrap();
+        // Unconnected socket reports Linux's {0, -1, -1} peercred.
+        let unconn = srv.getsockopt_peercred().unwrap();
+        assert_eq!(
+            (unconn.pid, unconn.uid, unconn.gid),
+            (0, u32::MAX, u32::MAX)
+        );
+
+        srv.bind(&reg, addr.clone()).unwrap();
+        srv.listen(4).unwrap();
+
+        let (cli, _) = UnixSocket::socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        cli.connect_with_creds(&reg, &addr, &cli_creds, None)
+            .unwrap();
+        let (acc, _, _) = srv.accept4(0, None).unwrap();
+
+        let acc_peer = acc.getsockopt_peercred().unwrap();
+        assert_eq!(
+            (acc_peer.pid, acc_peer.uid, acc_peer.gid),
+            (777, 10123, 10123)
+        );
+        assert_eq!(acc.getsockopt_peersec().unwrap(), "u:r:system_server:s0");
+
+        let cli_peer = cli.getsockopt_peercred().unwrap();
+        assert_eq!((cli_peer.pid, cli_peer.uid, cli_peer.gid), (1, 0, 0));
+        assert_eq!(cli.getsockopt_peersec().unwrap(), "u:r:init:s0");
+    }
+
+    #[test]
+    fn self_sent_socket_and_cycle_are_collected_without_leaking() {
+        // 1. Self-sent socket: `a` sent via `b` into `a`'s own receive queue.
+        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let weak_a = Arc::downgrade(&a);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let tag = TestFile::Regular(Arc::new(DropTag {
+            id: 7,
+            drops: Arc::clone(&drops),
+        }));
+        let caller = CallerCreds::new(10, 0, 0);
+
+        let mut to_send = [Some(TestFile::Socket(Arc::clone(&a))), Some(tag)];
+        b.sendmsg(
+            b"self",
+            &encode_rights(&[0, 1]),
+            0,
+            None,
+            &caller,
+            |fd| to_send[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        // Drop external handle to `a` first: `a` is still referenced inside its own recv_q.
+        drop(a);
+        assert!(weak_a.upgrade().is_some());
+        // Dropping `b` triggers automatic garbage collection which breaks `a`'s self-cycle!
+        drop(b);
+        assert!(weak_a.upgrade().is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // 2. Two-socket cycle: `p1` queued inside `p2` and `p2` queued inside `p1`.
+        let (p1, q1, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let (p2, q2, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let weak_p1 = Arc::downgrade(&p1);
+        let weak_p2 = Arc::downgrade(&p2);
+
+        let mut s1 = [Some(TestFile::Socket(Arc::clone(&p2)))];
+        q1.sendmsg(
+            b"1",
+            &encode_rights(&[0]),
+            0,
+            None,
+            &caller,
+            |_| s1[0].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+        let mut s2 = [Some(TestFile::Socket(Arc::clone(&p1)))];
+        q2.sendmsg(
+            b"2",
+            &encode_rights(&[0]),
+            0,
+            None,
+            &caller,
+            |_| s2[0].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        // Even if q1 and q2 drop before p1 and p2, explicit collect_garbage breaks the cycle.
+        drop(q1);
+        drop(q2);
+        drop(p1);
+        drop(p2);
+        assert!(collect_garbage::<TestFile>() >= 2);
+        assert!(weak_p1.upgrade().is_none());
+        assert!(weak_p2.upgrade().is_none());
     }
 }

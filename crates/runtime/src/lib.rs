@@ -9,6 +9,7 @@
 //! build and test anywhere; the [`darwin`] backend loads and runs images on
 //! Apple hosts.
 
+pub mod cmsg;
 pub mod cpu;
 pub mod cred;
 pub mod epoll;
