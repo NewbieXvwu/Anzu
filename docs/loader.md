@@ -95,6 +95,9 @@ executable pages from signed images.
   past the original file, at the address its
   file offset implies, because `linker64` finds its own program headers at
   `base + e_phoff`.
+- **Legacy VNDK.** Both tree translation and the survey skip and count
+  arm64 ELF files under `/apex/com.android.vndk.v<version>/`. These libraries
+  support older vendor images, and Anzu supplies its own Android 17 vendor layer.
 - **Survey.** `anzu translate --tree ROOT --survey` translates in memory
   and fails on translation errors. Per file it reports byte size, rewritten
   sites, candidates left as metadata, mapped data, literals or unknowns,

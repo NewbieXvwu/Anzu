@@ -200,6 +200,15 @@ fn is_arm64_elf(data: &[u8]) -> bool {
         && u16::from_le_bytes([data[18], data[19]]) == 183
 }
 
+/// Match the unpacked APEX directory directly below the image's apex root.
+fn legacy_vndk(rel: &Path) -> Option<&str> {
+    let mut path = rel.strip_prefix("apex").ok()?.iter();
+    let name = path.next()?.to_str()?;
+    let version = name.strip_prefix("com.android.vndk.v")?;
+    (path.next().is_some() && !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(name)
+}
+
 fn translate_tree(
     tp: anzu_image::TpMode,
     root: &Path,
@@ -219,6 +228,7 @@ fn translate_tree(
         collect(start, &mut files).map_err(|e| format!("{}: {e}", start.display()))?;
     }
     files.sort();
+    let mut skipped = BTreeMap::<&str, u64>::new();
     let (mut done, mut failed, mut fips) = (0u64, 0u64, 0u64);
     for file in &files {
         let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -226,6 +236,10 @@ fn translate_tree(
             continue;
         }
         let rel = file.strip_prefix(root).expect("collected under the root");
+        if let Some(apex) = legacy_vndk(rel) {
+            *skipped.entry(apex).or_default() += 1;
+            continue;
+        }
         let t = match anzu_translate::translate(&data, tp) {
             Ok(t) => t,
             Err(e) => {
@@ -257,7 +271,13 @@ fn translate_tree(
         let elf = output.join("elf").join(rel);
         std::fs::set_permissions(&elf, perms).map_err(|e| format!("{}: {e}", elf.display()))?;
     }
-    eprintln!("{done} files translated ({fips} FIPS module hashes replaced), {failed} failed");
+    let legacy = skipped.values().sum::<u64>();
+    for (name, count) in skipped {
+        eprintln!("/apex/{name}: {count} legacy VNDK skipped");
+    }
+    eprintln!(
+        "{done} files translated ({fips} FIPS module hashes replaced), {legacy} legacy VNDK skipped, {failed} failed"
+    );
     if failed > 0 {
         return Err(format!("{failed} files could not be translated"));
     }
