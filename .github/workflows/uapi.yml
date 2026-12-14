@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Checks that crates/abi/src/uapi.rs matches what tools/gen-uapi.py generates
+# from the pinned bionic headers.
+name: uapi
+
+on:
+  push:
+    branches: [main]
+    paths: ['tools/gen-uapi.py', 'crates/abi/src/uapi.rs', '.github/workflows/uapi.yml']
+  pull_request:
+    paths: ['tools/gen-uapi.py', 'crates/abi/src/uapi.rs', '.github/workflows/uapi.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uapi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Installs the pinned Rust toolchain and rustfmt from rust-toolchain.toml.
+      - run: rustup toolchain install
+
+      - name: Install libclang 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-19-dev clang-19
+          echo "LIBCLANG_PATH=/usr/lib/llvm-19/lib" >> "$GITHUB_ENV"
+          clang-19 --version
+
+      - name: Cache bindgen-cli 0.73.2
+        id: bindgen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/bindgen
+          key: bindgen-cli-0.73.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install bindgen-cli 0.73.2
+        if: steps.bindgen-cache.outputs.cache-hit != 'true'
+        run: cargo install bindgen-cli --version 0.73.2 --locked
+
+      - name: Read pinned bionic revision
+        id: bionic
+        run: |
+          ref=$(python3 -c 'import re, pathlib; print(re.search(r"^REF\s*=\s*\"([^\"]+)\"", pathlib.Path("tools/gen-uapi.py").read_text(), re.M).group(1))')
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Cache bionic header tarballs
+        uses: actions/cache@v4
+        with:
+          path: work/uapi-cache
+          key: uapi-bionic-${{ steps.bionic.outputs.ref }}
+
+      - name: Check crates/abi/src/uapi.rs
+        run: |
+          bindgen --version
+          rustfmt --version
+          set +e
+          python3 tools/gen-uapi.py --check --cache work/uapi-cache
+          status=$?
+          set -e
+          if [ "$status" -eq 75 ]; then
+            echo "::warning::Could not fetch bionic headers from android.googlesource.com after retries; skipping uapi.rs freshness check."
+            exit 0
+          fi
+          exit "$status"

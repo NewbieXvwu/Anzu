@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+
 """Regenerate crates/abi/src/uapi.rs from bionic's arm64 headers.
 
     cargo install bindgen-cli --version 0.73.2 --locked
-    tools/gen-uapi.py [--ref BIONIC_REF] [--check]
+    tools/gen-uapi.py [--ref BIONIC_REF] [--cache DIR] [--check]
 
 Tested with libclang 19.1.7 and the repository's rustfmt. No NDK is needed.
 """
+
 import argparse
+import io
+import os
+import random
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -21,6 +29,9 @@ OUTPUT = ROOT / "crates/abi/src/uapi.rs"
 REF = "1e1721d77f0129d8c097bc7a745c65cece499ae1"
 BIONIC = "https://android.googlesource.com/platform/bionic"
 INCLUDES = ("kernel/uapi", "kernel/android/uapi", "include")
+# Distinct exit code (EX_TEMPFAIL) when android.googlesource.com is unreachable
+# or returns 429/5xx after retries, so CI can warn instead of failing.
+FETCH_TEMPFAIL = 75
 
 # Include the Binder payloads used by #38 as well as the basic transaction.
 TYPES = """
@@ -33,6 +44,7 @@ TYPES = """
     binder_frozen_status_info binder_frozen_state_info binder_ptr_cookie binder_handle_cookie
     transaction_flags flat_binder_object_shifts flat_binder_object_flags
 """.split()
+
 VARS = """
     FUTEX2?_.* EFD_.* TFD_(TIMER_.*|CLOEXEC|NONBLOCK)
     EPOLL_CTL_.* EPOLL_CLOEXEC BINDER_TYPE_.* BINDER_BUFFER_FLAG_.*
@@ -72,14 +84,53 @@ _Static_assert(__builtin_offsetof(struct linux_dirent64, d_name) ==
 """
 
 
-def fetch(ref, dest):
+class TransientFetchError(Exception):
+    """Raised when googlesource returns 429/5xx or times out after retries."""
+
+
+def download_with_retry(url, tries=5, base_delay=5.0):
+    last_err = None
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read()
+        except urllib.error.HTTPError as err:
+            if not (err.code == 429 or err.code >= 500):
+                raise
+            last_err = err
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+            last_err = err
+        if attempt == tries - 1:
+            raise TransientFetchError(f"failed to fetch {url}: {last_err}") from last_err
+        delay = base_delay * (2 ** attempt) * random.uniform(0.5, 1.5)
+        print(
+            f"retrying {url} in {delay:.1f}s ({attempt + 1}/{tries}): {last_err}",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def fetch(ref, dest, cache_dir=None):
     # The cleaned UAPI includes linux/compiler.h from kernel/android/uapi
     # and bits/{timespec,epoll_event}.h from libc/include.
     for path in INCLUDES:
-        url = f"{BIONIC}/+archive/{ref}/libc/{path}.tar.gz"
-        with urllib.request.urlopen(url, timeout=60) as response:
-            with tarfile.open(fileobj=response, mode="r|gz") as archive:
-                archive.extractall(dest / path, filter="data")
+        cache_file = None
+        if cache_dir is not None:
+            safe_name = path.replace("/", "_") + ".tar.gz"
+            cache_file = Path(cache_dir) / ref / safe_name
+        if cache_file is not None and cache_file.exists():
+            data = cache_file.read_bytes()
+        else:
+            url = f"{BIONIC}/+archive/{ref}/libc/{path}.tar.gz"
+            data = download_with_retry(url)
+            if cache_file is not None:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp_file = cache_file.with_suffix(".tmp")
+                tmp_file.write_bytes(data)
+                os.replace(tmp_file, cache_file)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            archive.extractall(dest / path, filter="data")
 
 
 def constants(uapi):
@@ -96,8 +147,8 @@ def constants(uapi):
     return "".join(f"static const uint32_t ANZU_{name} = {name};\n" for name in names)
 
 
-def generate(ref, work):
-    fetch(ref, work)
+def generate(ref, work, cache_dir=None):
+    fetch(ref, work, cache_dir=cache_dir)
     # Keep host headers out, including Clang's host stddef.h. The bionic
     # headers above need only size_t, using the target's built-in type.
     (work / "stddef.h").write_text("typedef __SIZE_TYPE__ size_t;\n")
@@ -115,6 +166,7 @@ def generate(ref, work):
 // @generated from bionic's libc/kernel/uapi and libc/include at {ref}.
 // UAPI definitions are covered by GPL-2.0 WITH Linux-syscall-note.
 // Regenerate with tools/gen-uapi.py --ref {ref}. Do not edit.
+
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
 """
@@ -126,12 +178,17 @@ def generate(ref, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ref", default=REF, help="bionic revision (default: %(default)s)")
+    parser.add_argument("--cache", type=Path, help="directory to cache downloaded bionic tarballs")
     parser.add_argument("--check", action="store_true", help="fail if uapi.rs would change")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", args.ref):
         parser.error("invalid bionic ref")
-    with tempfile.TemporaryDirectory() as temp:
-        result = generate(args.ref, Path(temp))
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            result = generate(args.ref, Path(temp), cache_dir=args.cache)
+    except TransientFetchError as err:
+        print(f"error: {err}", file=sys.stderr)
+        raise SystemExit(FETCH_TEMPFAIL)
     if args.check:
         if not OUTPUT.exists() or OUTPUT.read_bytes() != result:
             raise SystemExit("crates/abi/src/uapi.rs is stale; run tools/gen-uapi.py")
