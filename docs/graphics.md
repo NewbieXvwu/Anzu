@@ -139,7 +139,7 @@ Rejected:
 | gfxstream host (`hardware/google/gfxstream`, also on GitHub) | Apache-2.0 | **reuse**, built for macOS, iOS and the Simulator: `stream_renderer` with the Vulkan decoder and compositor. |
 | rutabaga_gfx | BSD-3-Clause | **reuse** as a Rust dependency of the runtime, gfxstream feature only. |
 | MoltenVK | Apache-2.0 | **reuse**; MoltenVK 1.4.2 reports Vulkan 1.4. |
-| KosmicKrisp (Mesa) | MIT | **reuse** later: Metal 4 only, no iOS code in the build's Mesa tree yet. |
+| KosmicKrisp (Mesa) | MIT | **reuse** later: Metal 4 only; upstream Mesa builds it for macOS only. |
 | ANGLE | BSD-3-Clause | the image's guest copy; a host copy (Metal backend) only for the fallback. |
 | VirtualAndroid-iOS `gfx` | Apache-2.0 | **borrow**: build scripts for gfxstream, ANGLE and MoltenVK on iOS and the Simulator, its gfxstream patches (iOS EGL, sync) and its IOSurface present path. Its `integration/ranchu_gfx.*` (GPL-2.0-or-later) is QEMU glue and is not needed. |
 | minigbm, libdrm, gfxstream guest, ranchu hwc3 | BSD-3-Clause, MIT, Apache-2.0 | stay in the image, unmodified. |
@@ -151,9 +151,14 @@ All are compatible with GPL-3.0-or-later; none is GPL-2.0-only.
 - **No CPU JIT on a device.** SwiftShader, llvmpipe and lavapipe are out.
   Metal's own compilation of shader source is allowed: MoltenVK and
   KosmicKrisp both translate SPIR-V to Metal shaders at run time.
-- **iOS devices.** MoltenVK runs on A-series GPUs. KosmicKrisp needs Metal 4
-  (macOS 26, iOS 26); its documentation names A14 as the iOS floor, but the
-  build's Mesa tree (August 2026) has no iOS support.
+- **iOS devices.** MoltenVK runs on A-series GPUs. KosmicKrisp needs Metal 4,
+  which Apple supports from iOS 26 on A14 (iPhone 12) and later, and picks
+  only a device in `MTLGPUFamilyMetal4`. Upstream Mesa (main, December 2026)
+  states that iOS is not supported yet, though the design targets A14 and
+  later. The only iOS change is an open merge request, idle since January
+  2026, that puts two macOS-only calls (`MTLDevice.peerGroupID`/`peerIndex`
+  and `CAMetalLayer.displaySyncEnabled`) behind `TARGET_OS_OSX`. An A-series
+  GPU is already in its test matrix through the A18 Pro Mac.
 - **Simulator.** Metal works there, and MoltenVK and gfxstream have run in it
   (VirtualAndroid-iOS). KosmicKrisp does not.
 - **Vulkan level.** The image's Vulkan APEX declares Vulkan 1.3; the host
@@ -177,25 +182,33 @@ a bionic library, with its Metal calls bridged to the host the way system
 calls are. GLES goes through the image's ANGLE on it. gfxstream's
 serialization, decoder threads and handle boxing disappear.
 
-Why it looks feasible: KosmicKrisp already keeps Metal behind a C bridge
-(`src/kosmickrisp/bridge/mtl_*.h`, about 150 functions), and non-Apple builds
-link stub versions of it. Replacing those stubs with calls into the runtime
-gives a driver whose code is ordinary translated guest code. Because guest
-pointers are host pointers, Metal objects and `MTLBuffer` contents need no
-marshalling.
+Why it looks feasible: KosmicKrisp keeps every Metal call behind a C bridge
+(`src/kosmickrisp/bridge`, 15 Objective-C files, 187 functions). Every Metal
+object crosses it as an opaque pointer (`typedef void mtl_device`), and
+non-Apple builds link a stub `.c` file in place of each one. Replacing those
+stubs with calls into the runtime gives a driver whose code is ordinary
+translated guest code. Because guest pointers are host pointers, Metal objects
+and `MTLBuffer` contents need no marshalling, and
+`VK_EXT_external_memory_host` already lets it wrap existing memory. Shaders
+are compiled from Metal source by `MTL4Compiler` at run time, which iOS
+allows without a CPU JIT.
 
 Open questions:
 
 - **Host calls.** A call from translated code into a host function, alongside
   the `svc` rewriting, with the [thread pointer](thread-pointer.md) saved and
   restored at the boundary.
-- **Android WSI.** `VK_ANDROID_native_buffer` and AHardwareBuffer import and
-  export, which KosmicKrisp lacks; Mesa's common Android code covers part.
+- **Host callbacks.** One bridge type, the Metal 4 feedback handler, calls
+  back from the host into the driver.
+- **Android WSI.** KosmicKrisp has no Android code: no
+  `VK_ANDROID_native_buffer`, no AHardwareBuffer import or export, and its
+  only external memory types are `MTLHeap` and host allocations. Mesa's
+  common Android code covers part.
 - **Buffers and the screen.** gralloc has to hand out IOSurface-backed
   buffers and the composer has to present to `CAMetalLayer`: Anzu's own
   vendor HALs, hence Anzu's own image.
 - **Fences.** `sync_file` backed by `MTLSharedEvent`.
 - **Reach.** Metal 4 only, so it complements gfxstream rather than replacing
-  it; it has no CI coverage, and KosmicKrisp's iOS port is still to come.
+  it. It has no CI coverage, and its iOS port is still to come.
 - **Build.** Mesa's Android build with KosmicKrisp enabled; LLVM and libclc
   are needed at build time only.
