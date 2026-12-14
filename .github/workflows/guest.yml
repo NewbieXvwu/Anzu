@@ -52,6 +52,7 @@ jobs:
             target/guest/binder
             target/guest/threads
             target/guest/pthreads
+            target/guest/stub_signals
             target/guest/creds
             target/guest/events
             target/guest/memory
