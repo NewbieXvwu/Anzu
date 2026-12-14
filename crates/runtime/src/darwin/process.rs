@@ -140,7 +140,8 @@ fn program(path: &str, mut argv: Vec<CString>) -> Result<(String, Vec<CString>),
         let host = CString::new(r.host.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
         // SAFETY: a valid C string.
         if unsafe { libc::access(host.as_ptr(), libc::X_OK) } != 0 {
-            return Err(EACCES);
+            // A missing file is ENOENT, a file without the bit EACCES.
+            return Err(-super::syscall::errno());
         }
         let mut head = [0u8; 256];
         let n = std::fs::File::open(&r.host)
