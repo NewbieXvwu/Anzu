@@ -44,12 +44,19 @@ TYPES = """
     binder_node_debug_info binder_node_info_for_ref binder_freeze_info
     binder_frozen_status_info binder_frozen_state_info binder_ptr_cookie binder_handle_cookie
     transaction_flags flat_binder_object_shifts flat_binder_object_flags
+    sockaddr_un msghdr cmsghdr ucred iovec inotify_event signalfd_siginfo
+    ashmem_pin sched_attr sched_param rlimit rlimit64
 """.split()
 
 VARS = """
     FUTEX2?_.* EFD_.* TFD_(TIMER_.*|CLOEXEC|NONBLOCK)
     EPOLL_CTL_.* EPOLL_CLOEXEC BINDER_TYPE_.* BINDER_BUFFER_FLAG_.*
     BINDER_CURRENT_PROTOCOL_VERSION ANZU_.*
+    AF_(UNIX|LOCAL|UNSPEC) PF_(UNIX|LOCAL|UNSPEC) SOCK_.* MSG_.* SCM_.*
+    SOL_SOCKET SO_.* SHUT_(RD|WR|RDWR) UNIX_PATH_MAX
+    IN_.* SFD_.* MFD_.* F_(ADD|GET)_SEALS F_SEAL_.*
+    ASHMEM_(NAME_LEN|NOT_PURGED|WAS_PURGED|IS_UNPINNED|IS_PINNED)
+    PR_.* HWCAP2?_.* IOPRIO_.* SCHED_.* RLIMIT_.* PIDFD_.*
 """.split()
 
 WRAPPER = """
@@ -66,6 +73,19 @@ WRAPPER = """
 #include <linux/timerfd.h>
 #include <linux/futex.h>
 #include <linux/android/binder.h>
+#include <sys/socket.h>
+#include <linux/un.h>
+#include <linux/inotify.h>
+#include <linux/signalfd.h>
+#include <linux/memfd.h>
+#include <linux/fcntl.h>
+#include <linux/ashmem.h>
+#include <linux/prctl.h>
+#include <asm/hwcap.h>
+#include <linux/ioprio.h>
+#include <linux/sched.h>
+#include <linux/sched/types.h>
+#include <linux/pidfd.h>
 
 // bionic renames the kernel type to distinguish it from libc's sigaction.
 typedef struct __kernel_sigaction sigaction;
@@ -145,6 +165,9 @@ def constants(uapi):
     poll = (uapi / "linux/eventpoll.h").read_text()
     names += re.findall(r"^#define (EPOLL\w+) .*__poll_t", poll, re.M)
     names.append("TFD_IOC_SET_TICKS")
+    # ashmem's ioctl numbers are enum initializers built with _IO*.
+    ashmem = (uapi / "linux/ashmem.h").read_text()
+    names += re.findall(r"\b(ASHMEM_\w+)\s*=\s*_IO[WR]*\(", ashmem)
     return "".join(f"static const uint32_t ANZU_{name} = {name};\n" for name in names)
 
 

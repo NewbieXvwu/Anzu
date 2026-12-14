@@ -36,6 +36,32 @@ impl<T> ::core::fmt::Debug for __IncompleteArrayField<T> {
         fmt.write_str("__IncompleteArrayField")
     }
 }
+pub const RLIMIT_CPU: u32 = 0;
+pub const RLIMIT_FSIZE: u32 = 1;
+pub const RLIMIT_DATA: u32 = 2;
+pub const RLIMIT_STACK: u32 = 3;
+pub const RLIMIT_CORE: u32 = 4;
+pub const RLIMIT_RSS: u32 = 5;
+pub const RLIMIT_NPROC: u32 = 6;
+pub const RLIMIT_NOFILE: u32 = 7;
+pub const RLIMIT_MEMLOCK: u32 = 8;
+pub const RLIMIT_AS: u32 = 9;
+pub const RLIMIT_LOCKS: u32 = 10;
+pub const RLIMIT_SIGPENDING: u32 = 11;
+pub const RLIMIT_MSGQUEUE: u32 = 12;
+pub const RLIMIT_NICE: u32 = 13;
+pub const RLIMIT_RTPRIO: u32 = 14;
+pub const RLIMIT_RTTIME: u32 = 15;
+pub const F_ADD_SEALS: u32 = 1033;
+pub const F_GET_SEALS: u32 = 1034;
+pub const F_SEAL_SEAL: u32 = 1;
+pub const F_SEAL_SHRINK: u32 = 2;
+pub const F_SEAL_GROW: u32 = 4;
+pub const F_SEAL_WRITE: u32 = 8;
+pub const F_SEAL_FUTURE_WRITE: u32 = 16;
+pub const F_SEAL_EXEC: u32 = 32;
+pub const PIDFD_SELF_THREAD: i32 = -10000;
+pub const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
 pub const EPOLL_CLOEXEC: u32 = 524288;
 pub const EPOLL_CTL_ADD: u32 = 1;
 pub const EPOLL_CTL_DEL: u32 = 2;
@@ -105,7 +131,587 @@ pub const FUTEX_OP_CMP_LE: u32 = 3;
 pub const FUTEX_OP_CMP_GT: u32 = 4;
 pub const FUTEX_OP_CMP_GE: u32 = 5;
 pub const BINDER_CURRENT_PROTOCOL_VERSION: u32 = 8;
+pub const SOL_SOCKET: u32 = 1;
+pub const SO_DEBUG: u32 = 1;
+pub const SO_REUSEADDR: u32 = 2;
+pub const SO_TYPE: u32 = 3;
+pub const SO_ERROR: u32 = 4;
+pub const SO_DONTROUTE: u32 = 5;
+pub const SO_BROADCAST: u32 = 6;
+pub const SO_SNDBUF: u32 = 7;
+pub const SO_RCVBUF: u32 = 8;
+pub const SO_SNDBUFFORCE: u32 = 32;
+pub const SO_RCVBUFFORCE: u32 = 33;
+pub const SO_KEEPALIVE: u32 = 9;
+pub const SO_OOBINLINE: u32 = 10;
+pub const SO_NO_CHECK: u32 = 11;
+pub const SO_PRIORITY: u32 = 12;
+pub const SO_LINGER: u32 = 13;
+pub const SO_BSDCOMPAT: u32 = 14;
+pub const SO_REUSEPORT: u32 = 15;
+pub const SO_PASSCRED: u32 = 16;
+pub const SO_PEERCRED: u32 = 17;
+pub const SO_RCVLOWAT: u32 = 18;
+pub const SO_SNDLOWAT: u32 = 19;
+pub const SO_RCVTIMEO_OLD: u32 = 20;
+pub const SO_SNDTIMEO_OLD: u32 = 21;
+pub const SO_SECURITY_AUTHENTICATION: u32 = 22;
+pub const SO_SECURITY_ENCRYPTION_TRANSPORT: u32 = 23;
+pub const SO_SECURITY_ENCRYPTION_NETWORK: u32 = 24;
+pub const SO_BINDTODEVICE: u32 = 25;
+pub const SO_ATTACH_FILTER: u32 = 26;
+pub const SO_DETACH_FILTER: u32 = 27;
+pub const SO_GET_FILTER: u32 = 26;
+pub const SO_PEERNAME: u32 = 28;
+pub const SO_ACCEPTCONN: u32 = 30;
+pub const SO_PEERSEC: u32 = 31;
+pub const SO_PASSSEC: u32 = 34;
+pub const SO_MARK: u32 = 36;
+pub const SO_PROTOCOL: u32 = 38;
+pub const SO_DOMAIN: u32 = 39;
+pub const SO_RXQ_OVFL: u32 = 40;
+pub const SO_WIFI_STATUS: u32 = 41;
+pub const SCM_WIFI_STATUS: u32 = 41;
+pub const SO_PEEK_OFF: u32 = 42;
+pub const SO_NOFCS: u32 = 43;
+pub const SO_LOCK_FILTER: u32 = 44;
+pub const SO_SELECT_ERR_QUEUE: u32 = 45;
+pub const SO_BUSY_POLL: u32 = 46;
+pub const SO_MAX_PACING_RATE: u32 = 47;
+pub const SO_BPF_EXTENSIONS: u32 = 48;
+pub const SO_INCOMING_CPU: u32 = 49;
+pub const SO_ATTACH_BPF: u32 = 50;
+pub const SO_DETACH_BPF: u32 = 27;
+pub const SO_ATTACH_REUSEPORT_CBPF: u32 = 51;
+pub const SO_ATTACH_REUSEPORT_EBPF: u32 = 52;
+pub const SO_CNX_ADVICE: u32 = 53;
+pub const SCM_TIMESTAMPING_OPT_STATS: u32 = 54;
+pub const SO_MEMINFO: u32 = 55;
+pub const SO_INCOMING_NAPI_ID: u32 = 56;
+pub const SO_COOKIE: u32 = 57;
+pub const SCM_TIMESTAMPING_PKTINFO: u32 = 58;
+pub const SO_PEERGROUPS: u32 = 59;
+pub const SO_ZEROCOPY: u32 = 60;
+pub const SO_TXTIME: u32 = 61;
+pub const SCM_TXTIME: u32 = 61;
+pub const SO_BINDTOIFINDEX: u32 = 62;
+pub const SO_TIMESTAMP_OLD: u32 = 29;
+pub const SO_TIMESTAMPNS_OLD: u32 = 35;
+pub const SO_TIMESTAMPING_OLD: u32 = 37;
+pub const SO_TIMESTAMP_NEW: u32 = 63;
+pub const SO_TIMESTAMPNS_NEW: u32 = 64;
+pub const SO_TIMESTAMPING_NEW: u32 = 65;
+pub const SO_RCVTIMEO_NEW: u32 = 66;
+pub const SO_SNDTIMEO_NEW: u32 = 67;
+pub const SO_DETACH_REUSEPORT_BPF: u32 = 68;
+pub const SO_PREFER_BUSY_POLL: u32 = 69;
+pub const SO_BUSY_POLL_BUDGET: u32 = 70;
+pub const SO_NETNS_COOKIE: u32 = 71;
+pub const SO_BUF_LOCK: u32 = 72;
+pub const SO_RESERVE_MEM: u32 = 73;
+pub const SO_TXREHASH: u32 = 74;
+pub const SO_RCVMARK: u32 = 75;
+pub const SO_PASSPIDFD: u32 = 76;
+pub const SO_PEERPIDFD: u32 = 77;
+pub const SO_DEVMEM_LINEAR: u32 = 78;
+pub const SCM_DEVMEM_LINEAR: u32 = 78;
+pub const SO_DEVMEM_DMABUF: u32 = 79;
+pub const SCM_DEVMEM_DMABUF: u32 = 79;
+pub const SO_DEVMEM_DONTNEED: u32 = 80;
+pub const SCM_TS_OPT_ID: u32 = 81;
+pub const SO_RCVPRIORITY: u32 = 82;
+pub const SO_PASSRIGHTS: u32 = 83;
+pub const SO_INQ: u32 = 84;
+pub const SCM_INQ: u32 = 84;
+pub const SO_TIMESTAMP: u32 = 29;
+pub const SO_TIMESTAMPNS: u32 = 35;
+pub const SO_TIMESTAMPING: u32 = 37;
+pub const SO_RCVTIMEO: u32 = 20;
+pub const SO_SNDTIMEO: u32 = 21;
+pub const SCM_TIMESTAMP: u32 = 29;
+pub const SCM_TIMESTAMPNS: u32 = 35;
+pub const SCM_TIMESTAMPING: u32 = 37;
+pub const SOCK_IOC_TYPE: u32 = 137;
+pub const SOCK_STREAM: u32 = 1;
+pub const SOCK_DGRAM: u32 = 2;
+pub const SOCK_RAW: u32 = 3;
+pub const SOCK_RDM: u32 = 4;
+pub const SOCK_SEQPACKET: u32 = 5;
+pub const SOCK_DCCP: u32 = 6;
+pub const SOCK_PACKET: u32 = 10;
+pub const SOCK_CLOEXEC: u32 = 524288;
+pub const SOCK_NONBLOCK: u32 = 2048;
+pub const SCM_RIGHTS: u32 = 1;
+pub const SCM_CREDENTIALS: u32 = 2;
+pub const SCM_SECURITY: u32 = 3;
+pub const AF_UNSPEC: u32 = 0;
+pub const AF_UNIX: u32 = 1;
+pub const AF_LOCAL: u32 = 1;
+pub const PF_UNSPEC: u32 = 0;
+pub const PF_UNIX: u32 = 1;
+pub const PF_LOCAL: u32 = 1;
+pub const MSG_OOB: u32 = 1;
+pub const MSG_PEEK: u32 = 2;
+pub const MSG_DONTROUTE: u32 = 4;
+pub const MSG_TRYHARD: u32 = 4;
+pub const MSG_CTRUNC: u32 = 8;
+pub const MSG_PROBE: u32 = 16;
+pub const MSG_TRUNC: u32 = 32;
+pub const MSG_DONTWAIT: u32 = 64;
+pub const MSG_EOR: u32 = 128;
+pub const MSG_WAITALL: u32 = 256;
+pub const MSG_FIN: u32 = 512;
+pub const MSG_SYN: u32 = 1024;
+pub const MSG_CONFIRM: u32 = 2048;
+pub const MSG_RST: u32 = 4096;
+pub const MSG_ERRQUEUE: u32 = 8192;
+pub const MSG_NOSIGNAL: u32 = 16384;
+pub const MSG_MORE: u32 = 32768;
+pub const MSG_WAITFORONE: u32 = 65536;
+pub const MSG_BATCH: u32 = 262144;
+pub const MSG_FASTOPEN: u32 = 536870912;
+pub const MSG_CMSG_CLOEXEC: u32 = 1073741824;
+pub const MSG_EOF: u32 = 512;
+pub const MSG_CMSG_COMPAT: u32 = 0;
+pub const SOCK_SNDBUF_LOCK: u32 = 1;
+pub const SOCK_RCVBUF_LOCK: u32 = 2;
+pub const SOCK_BUF_LOCK_MASK: u32 = 3;
+pub const SOCK_TXREHASH_DEFAULT: u32 = 255;
+pub const SOCK_TXREHASH_DISABLED: u32 = 0;
+pub const SOCK_TXREHASH_ENABLED: u32 = 1;
+pub const UNIX_PATH_MAX: u32 = 108;
+pub const IN_ACCESS: u32 = 1;
+pub const IN_MODIFY: u32 = 2;
+pub const IN_ATTRIB: u32 = 4;
+pub const IN_CLOSE_WRITE: u32 = 8;
+pub const IN_CLOSE_NOWRITE: u32 = 16;
+pub const IN_OPEN: u32 = 32;
+pub const IN_MOVED_FROM: u32 = 64;
+pub const IN_MOVED_TO: u32 = 128;
+pub const IN_CREATE: u32 = 256;
+pub const IN_DELETE: u32 = 512;
+pub const IN_DELETE_SELF: u32 = 1024;
+pub const IN_MOVE_SELF: u32 = 2048;
+pub const IN_UNMOUNT: u32 = 8192;
+pub const IN_Q_OVERFLOW: u32 = 16384;
+pub const IN_IGNORED: u32 = 32768;
+pub const IN_CLOSE: u32 = 24;
+pub const IN_MOVE: u32 = 192;
+pub const IN_ONLYDIR: u32 = 16777216;
+pub const IN_DONT_FOLLOW: u32 = 33554432;
+pub const IN_EXCL_UNLINK: u32 = 67108864;
+pub const IN_MASK_CREATE: u32 = 268435456;
+pub const IN_MASK_ADD: u32 = 536870912;
+pub const IN_ISDIR: u32 = 1073741824;
+pub const IN_ONESHOT: u32 = 2147483648;
+pub const IN_ALL_EVENTS: u32 = 4095;
+pub const IN_CLOEXEC: u32 = 524288;
+pub const IN_NONBLOCK: u32 = 2048;
+pub const SFD_CLOEXEC: u32 = 524288;
+pub const SFD_NONBLOCK: u32 = 2048;
+pub const MFD_CLOEXEC: u32 = 1;
+pub const MFD_ALLOW_SEALING: u32 = 2;
+pub const MFD_HUGETLB: u32 = 4;
+pub const MFD_NOEXEC_SEAL: u32 = 8;
+pub const MFD_EXEC: u32 = 16;
+pub const MFD_HUGE_SHIFT: u32 = 26;
+pub const MFD_HUGE_MASK: u32 = 63;
+pub const MFD_HUGE_64KB: u32 = 1073741824;
+pub const MFD_HUGE_512KB: u32 = 1275068416;
+pub const MFD_HUGE_1MB: u32 = 1342177280;
+pub const MFD_HUGE_2MB: u32 = 1409286144;
+pub const MFD_HUGE_8MB: u32 = 1543503872;
+pub const MFD_HUGE_16MB: u32 = 1610612736;
+pub const MFD_HUGE_32MB: u32 = 1677721600;
+pub const MFD_HUGE_256MB: u32 = 1879048192;
+pub const MFD_HUGE_512MB: u32 = 1946157056;
+pub const MFD_HUGE_1GB: u32 = 2013265920;
+pub const MFD_HUGE_2GB: u32 = 2080374784;
+pub const MFD_HUGE_16GB: u32 = 2281701376;
+pub const ASHMEM_NAME_LEN: u32 = 256;
+pub const ASHMEM_NOT_PURGED: u32 = 0;
+pub const ASHMEM_WAS_PURGED: u32 = 1;
+pub const ASHMEM_IS_UNPINNED: u32 = 0;
+pub const ASHMEM_IS_PINNED: u32 = 1;
+pub const PR_SET_PDEATHSIG: u32 = 1;
+pub const PR_GET_PDEATHSIG: u32 = 2;
+pub const PR_GET_DUMPABLE: u32 = 3;
+pub const PR_SET_DUMPABLE: u32 = 4;
+pub const PR_GET_UNALIGN: u32 = 5;
+pub const PR_SET_UNALIGN: u32 = 6;
+pub const PR_UNALIGN_NOPRINT: u32 = 1;
+pub const PR_UNALIGN_SIGBUS: u32 = 2;
+pub const PR_GET_KEEPCAPS: u32 = 7;
+pub const PR_SET_KEEPCAPS: u32 = 8;
+pub const PR_GET_FPEMU: u32 = 9;
+pub const PR_SET_FPEMU: u32 = 10;
+pub const PR_FPEMU_NOPRINT: u32 = 1;
+pub const PR_FPEMU_SIGFPE: u32 = 2;
+pub const PR_GET_FPEXC: u32 = 11;
+pub const PR_SET_FPEXC: u32 = 12;
+pub const PR_FP_EXC_SW_ENABLE: u32 = 128;
+pub const PR_FP_EXC_DIV: u32 = 65536;
+pub const PR_FP_EXC_OVF: u32 = 131072;
+pub const PR_FP_EXC_UND: u32 = 262144;
+pub const PR_FP_EXC_RES: u32 = 524288;
+pub const PR_FP_EXC_INV: u32 = 1048576;
+pub const PR_FP_EXC_DISABLED: u32 = 0;
+pub const PR_FP_EXC_NONRECOV: u32 = 1;
+pub const PR_FP_EXC_ASYNC: u32 = 2;
+pub const PR_FP_EXC_PRECISE: u32 = 3;
+pub const PR_GET_TIMING: u32 = 13;
+pub const PR_SET_TIMING: u32 = 14;
+pub const PR_TIMING_STATISTICAL: u32 = 0;
+pub const PR_TIMING_TIMESTAMP: u32 = 1;
+pub const PR_SET_NAME: u32 = 15;
+pub const PR_GET_NAME: u32 = 16;
+pub const PR_GET_ENDIAN: u32 = 19;
+pub const PR_SET_ENDIAN: u32 = 20;
+pub const PR_ENDIAN_BIG: u32 = 0;
+pub const PR_ENDIAN_LITTLE: u32 = 1;
+pub const PR_ENDIAN_PPC_LITTLE: u32 = 2;
+pub const PR_GET_SECCOMP: u32 = 21;
+pub const PR_SET_SECCOMP: u32 = 22;
+pub const PR_CAPBSET_READ: u32 = 23;
+pub const PR_CAPBSET_DROP: u32 = 24;
+pub const PR_GET_TSC: u32 = 25;
+pub const PR_SET_TSC: u32 = 26;
+pub const PR_TSC_ENABLE: u32 = 1;
+pub const PR_TSC_SIGSEGV: u32 = 2;
+pub const PR_GET_SECUREBITS: u32 = 27;
+pub const PR_SET_SECUREBITS: u32 = 28;
+pub const PR_SET_TIMERSLACK: u32 = 29;
+pub const PR_GET_TIMERSLACK: u32 = 30;
+pub const PR_TASK_PERF_EVENTS_DISABLE: u32 = 31;
+pub const PR_TASK_PERF_EVENTS_ENABLE: u32 = 32;
+pub const PR_MCE_KILL: u32 = 33;
+pub const PR_MCE_KILL_CLEAR: u32 = 0;
+pub const PR_MCE_KILL_SET: u32 = 1;
+pub const PR_MCE_KILL_LATE: u32 = 0;
+pub const PR_MCE_KILL_EARLY: u32 = 1;
+pub const PR_MCE_KILL_DEFAULT: u32 = 2;
+pub const PR_MCE_KILL_GET: u32 = 34;
+pub const PR_SET_MM: u32 = 35;
+pub const PR_SET_MM_START_CODE: u32 = 1;
+pub const PR_SET_MM_END_CODE: u32 = 2;
+pub const PR_SET_MM_START_DATA: u32 = 3;
+pub const PR_SET_MM_END_DATA: u32 = 4;
+pub const PR_SET_MM_START_STACK: u32 = 5;
+pub const PR_SET_MM_START_BRK: u32 = 6;
+pub const PR_SET_MM_BRK: u32 = 7;
+pub const PR_SET_MM_ARG_START: u32 = 8;
+pub const PR_SET_MM_ARG_END: u32 = 9;
+pub const PR_SET_MM_ENV_START: u32 = 10;
+pub const PR_SET_MM_ENV_END: u32 = 11;
+pub const PR_SET_MM_AUXV: u32 = 12;
+pub const PR_SET_MM_EXE_FILE: u32 = 13;
+pub const PR_SET_MM_MAP: u32 = 14;
+pub const PR_SET_MM_MAP_SIZE: u32 = 15;
+pub const PR_SET_PTRACER: u32 = 1499557217;
+pub const PR_SET_CHILD_SUBREAPER: u32 = 36;
+pub const PR_GET_CHILD_SUBREAPER: u32 = 37;
+pub const PR_SET_NO_NEW_PRIVS: u32 = 38;
+pub const PR_GET_NO_NEW_PRIVS: u32 = 39;
+pub const PR_GET_TID_ADDRESS: u32 = 40;
+pub const PR_SET_THP_DISABLE: u32 = 41;
+pub const PR_THP_DISABLE_EXCEPT_ADVISED: u32 = 2;
+pub const PR_GET_THP_DISABLE: u32 = 42;
+pub const PR_MPX_ENABLE_MANAGEMENT: u32 = 43;
+pub const PR_MPX_DISABLE_MANAGEMENT: u32 = 44;
+pub const PR_SET_FP_MODE: u32 = 45;
+pub const PR_GET_FP_MODE: u32 = 46;
+pub const PR_FP_MODE_FR: u32 = 1;
+pub const PR_FP_MODE_FRE: u32 = 2;
+pub const PR_CAP_AMBIENT: u32 = 47;
+pub const PR_CAP_AMBIENT_IS_SET: u32 = 1;
+pub const PR_CAP_AMBIENT_RAISE: u32 = 2;
+pub const PR_CAP_AMBIENT_LOWER: u32 = 3;
+pub const PR_CAP_AMBIENT_CLEAR_ALL: u32 = 4;
+pub const PR_SVE_SET_VL: u32 = 50;
+pub const PR_SVE_SET_VL_ONEXEC: u32 = 262144;
+pub const PR_SVE_GET_VL: u32 = 51;
+pub const PR_SVE_VL_LEN_MASK: u32 = 65535;
+pub const PR_SVE_VL_INHERIT: u32 = 131072;
+pub const PR_GET_SPECULATION_CTRL: u32 = 52;
+pub const PR_SET_SPECULATION_CTRL: u32 = 53;
+pub const PR_SPEC_STORE_BYPASS: u32 = 0;
+pub const PR_SPEC_INDIRECT_BRANCH: u32 = 1;
+pub const PR_SPEC_L1D_FLUSH: u32 = 2;
+pub const PR_SPEC_NOT_AFFECTED: u32 = 0;
+pub const PR_SPEC_PRCTL: u32 = 1;
+pub const PR_SPEC_ENABLE: u32 = 2;
+pub const PR_SPEC_DISABLE: u32 = 4;
+pub const PR_SPEC_FORCE_DISABLE: u32 = 8;
+pub const PR_SPEC_DISABLE_NOEXEC: u32 = 16;
+pub const PR_PAC_RESET_KEYS: u32 = 54;
+pub const PR_PAC_APIAKEY: u32 = 1;
+pub const PR_PAC_APIBKEY: u32 = 2;
+pub const PR_PAC_APDAKEY: u32 = 4;
+pub const PR_PAC_APDBKEY: u32 = 8;
+pub const PR_PAC_APGAKEY: u32 = 16;
+pub const PR_SET_TAGGED_ADDR_CTRL: u32 = 55;
+pub const PR_GET_TAGGED_ADDR_CTRL: u32 = 56;
+pub const PR_TAGGED_ADDR_ENABLE: u32 = 1;
+pub const PR_MTE_TCF_NONE: u32 = 0;
+pub const PR_MTE_TCF_SYNC: u32 = 2;
+pub const PR_MTE_TCF_ASYNC: u32 = 4;
+pub const PR_MTE_TCF_MASK: u32 = 6;
+pub const PR_MTE_TAG_SHIFT: u32 = 3;
+pub const PR_MTE_TAG_MASK: u32 = 524280;
+pub const PR_MTE_TCF_SHIFT: u32 = 1;
+pub const PR_MTE_STORE_ONLY: u32 = 524288;
+pub const PR_PMLEN_SHIFT: u32 = 24;
+pub const PR_PMLEN_MASK: u32 = 2130706432;
+pub const PR_SET_IO_FLUSHER: u32 = 57;
+pub const PR_GET_IO_FLUSHER: u32 = 58;
+pub const PR_SET_SYSCALL_USER_DISPATCH: u32 = 59;
+pub const PR_SYS_DISPATCH_OFF: u32 = 0;
+pub const PR_SYS_DISPATCH_EXCLUSIVE_ON: u32 = 1;
+pub const PR_SYS_DISPATCH_INCLUSIVE_ON: u32 = 2;
+pub const PR_SYS_DISPATCH_ON: u32 = 1;
+pub const PR_PAC_SET_ENABLED_KEYS: u32 = 60;
+pub const PR_PAC_GET_ENABLED_KEYS: u32 = 61;
+pub const PR_SCHED_CORE: u32 = 62;
+pub const PR_SCHED_CORE_GET: u32 = 0;
+pub const PR_SCHED_CORE_CREATE: u32 = 1;
+pub const PR_SCHED_CORE_SHARE_TO: u32 = 2;
+pub const PR_SCHED_CORE_SHARE_FROM: u32 = 3;
+pub const PR_SCHED_CORE_MAX: u32 = 4;
+pub const PR_SCHED_CORE_SCOPE_THREAD: u32 = 0;
+pub const PR_SCHED_CORE_SCOPE_THREAD_GROUP: u32 = 1;
+pub const PR_SCHED_CORE_SCOPE_PROCESS_GROUP: u32 = 2;
+pub const PR_SME_SET_VL: u32 = 63;
+pub const PR_SME_SET_VL_ONEXEC: u32 = 262144;
+pub const PR_SME_GET_VL: u32 = 64;
+pub const PR_SME_VL_LEN_MASK: u32 = 65535;
+pub const PR_SME_VL_INHERIT: u32 = 131072;
+pub const PR_SET_MDWE: u32 = 65;
+pub const PR_MDWE_REFUSE_EXEC_GAIN: u32 = 1;
+pub const PR_MDWE_NO_INHERIT: u32 = 2;
+pub const PR_GET_MDWE: u32 = 66;
+pub const PR_SET_VMA: u32 = 1398164801;
+pub const PR_SET_VMA_ANON_NAME: u32 = 0;
+pub const PR_GET_AUXV: u32 = 1096112214;
+pub const PR_SET_MEMORY_MERGE: u32 = 67;
+pub const PR_GET_MEMORY_MERGE: u32 = 68;
+pub const PR_RISCV_V_SET_CONTROL: u32 = 69;
+pub const PR_RISCV_V_GET_CONTROL: u32 = 70;
+pub const PR_RISCV_V_VSTATE_CTRL_DEFAULT: u32 = 0;
+pub const PR_RISCV_V_VSTATE_CTRL_OFF: u32 = 1;
+pub const PR_RISCV_V_VSTATE_CTRL_ON: u32 = 2;
+pub const PR_RISCV_V_VSTATE_CTRL_INHERIT: u32 = 16;
+pub const PR_RISCV_V_VSTATE_CTRL_CUR_MASK: u32 = 3;
+pub const PR_RISCV_V_VSTATE_CTRL_NEXT_MASK: u32 = 12;
+pub const PR_RISCV_V_VSTATE_CTRL_MASK: u32 = 31;
+pub const PR_RISCV_SET_ICACHE_FLUSH_CTX: u32 = 71;
+pub const PR_RISCV_CTX_SW_FENCEI_ON: u32 = 0;
+pub const PR_RISCV_CTX_SW_FENCEI_OFF: u32 = 1;
+pub const PR_RISCV_SCOPE_PER_PROCESS: u32 = 0;
+pub const PR_RISCV_SCOPE_PER_THREAD: u32 = 1;
+pub const PR_PPC_GET_DEXCR: u32 = 72;
+pub const PR_PPC_SET_DEXCR: u32 = 73;
+pub const PR_PPC_DEXCR_SBHE: u32 = 0;
+pub const PR_PPC_DEXCR_IBRTPD: u32 = 1;
+pub const PR_PPC_DEXCR_SRAPD: u32 = 2;
+pub const PR_PPC_DEXCR_NPHIE: u32 = 3;
+pub const PR_PPC_DEXCR_CTRL_EDITABLE: u32 = 1;
+pub const PR_PPC_DEXCR_CTRL_SET: u32 = 2;
+pub const PR_PPC_DEXCR_CTRL_CLEAR: u32 = 4;
+pub const PR_PPC_DEXCR_CTRL_SET_ONEXEC: u32 = 8;
+pub const PR_PPC_DEXCR_CTRL_CLEAR_ONEXEC: u32 = 16;
+pub const PR_PPC_DEXCR_CTRL_MASK: u32 = 31;
+pub const PR_GET_SHADOW_STACK_STATUS: u32 = 74;
+pub const PR_SET_SHADOW_STACK_STATUS: u32 = 75;
+pub const PR_SHADOW_STACK_ENABLE: u32 = 1;
+pub const PR_SHADOW_STACK_WRITE: u32 = 2;
+pub const PR_SHADOW_STACK_PUSH: u32 = 4;
+pub const PR_LOCK_SHADOW_STACK_STATUS: u32 = 76;
+pub const PR_TIMER_CREATE_RESTORE_IDS: u32 = 77;
+pub const PR_TIMER_CREATE_RESTORE_IDS_OFF: u32 = 0;
+pub const PR_TIMER_CREATE_RESTORE_IDS_ON: u32 = 1;
+pub const PR_TIMER_CREATE_RESTORE_IDS_GET: u32 = 2;
+pub const PR_FUTEX_HASH: u32 = 78;
+pub const PR_FUTEX_HASH_SET_SLOTS: u32 = 1;
+pub const PR_FUTEX_HASH_GET_SLOTS: u32 = 2;
+pub const PR_RSEQ_SLICE_EXTENSION: u32 = 79;
+pub const PR_RSEQ_SLICE_EXTENSION_GET: u32 = 1;
+pub const PR_RSEQ_SLICE_EXTENSION_SET: u32 = 2;
+pub const PR_RSEQ_SLICE_EXT_ENABLE: u32 = 1;
+pub const PR_GET_CFI: u32 = 80;
+pub const PR_SET_CFI: u32 = 81;
+pub const PR_CFI_BRANCH_LANDING_PADS: u32 = 0;
+pub const HWCAP_FP: u32 = 1;
+pub const HWCAP_ASIMD: u32 = 2;
+pub const HWCAP_EVTSTRM: u32 = 4;
+pub const HWCAP_AES: u32 = 8;
+pub const HWCAP_PMULL: u32 = 16;
+pub const HWCAP_SHA1: u32 = 32;
+pub const HWCAP_SHA2: u32 = 64;
+pub const HWCAP_CRC32: u32 = 128;
+pub const HWCAP_ATOMICS: u32 = 256;
+pub const HWCAP_FPHP: u32 = 512;
+pub const HWCAP_ASIMDHP: u32 = 1024;
+pub const HWCAP_CPUID: u32 = 2048;
+pub const HWCAP_ASIMDRDM: u32 = 4096;
+pub const HWCAP_JSCVT: u32 = 8192;
+pub const HWCAP_FCMA: u32 = 16384;
+pub const HWCAP_LRCPC: u32 = 32768;
+pub const HWCAP_DCPOP: u32 = 65536;
+pub const HWCAP_SHA3: u32 = 131072;
+pub const HWCAP_SM3: u32 = 262144;
+pub const HWCAP_SM4: u32 = 524288;
+pub const HWCAP_ASIMDDP: u32 = 1048576;
+pub const HWCAP_SHA512: u32 = 2097152;
+pub const HWCAP_SVE: u32 = 4194304;
+pub const HWCAP_ASIMDFHM: u32 = 8388608;
+pub const HWCAP_DIT: u32 = 16777216;
+pub const HWCAP_USCAT: u32 = 33554432;
+pub const HWCAP_ILRCPC: u32 = 67108864;
+pub const HWCAP_FLAGM: u32 = 134217728;
+pub const HWCAP_SSBS: u32 = 268435456;
+pub const HWCAP_SB: u32 = 536870912;
+pub const HWCAP_PACA: u32 = 1073741824;
+pub const HWCAP_PACG: u32 = 2147483648;
+pub const HWCAP_GCS: u64 = 4294967296;
+pub const HWCAP_CMPBR: u64 = 8589934592;
+pub const HWCAP_FPRCVT: u64 = 17179869184;
+pub const HWCAP_F8MM8: u64 = 34359738368;
+pub const HWCAP_F8MM4: u64 = 68719476736;
+pub const HWCAP_SVE_F16MM: u64 = 137438953472;
+pub const HWCAP_SVE_ELTPERM: u64 = 274877906944;
+pub const HWCAP_SVE_AES2: u64 = 549755813888;
+pub const HWCAP_SVE_BFSCALE: u64 = 1099511627776;
+pub const HWCAP_SVE2P2: u64 = 2199023255552;
+pub const HWCAP_SME2P2: u64 = 4398046511104;
+pub const HWCAP_SME_SBITPERM: u64 = 8796093022208;
+pub const HWCAP_SME_AES: u64 = 17592186044416;
+pub const HWCAP_SME_SFEXPA: u64 = 35184372088832;
+pub const HWCAP_SME_STMOP: u64 = 70368744177664;
+pub const HWCAP_SME_SMOP4: u64 = 140737488355328;
+pub const HWCAP2_DCPODP: u32 = 1;
+pub const HWCAP2_SVE2: u32 = 2;
+pub const HWCAP2_SVEAES: u32 = 4;
+pub const HWCAP2_SVEPMULL: u32 = 8;
+pub const HWCAP2_SVEBITPERM: u32 = 16;
+pub const HWCAP2_SVESHA3: u32 = 32;
+pub const HWCAP2_SVESM4: u32 = 64;
+pub const HWCAP2_FLAGM2: u32 = 128;
+pub const HWCAP2_FRINT: u32 = 256;
+pub const HWCAP2_SVEI8MM: u32 = 512;
+pub const HWCAP2_SVEF32MM: u32 = 1024;
+pub const HWCAP2_SVEF64MM: u32 = 2048;
+pub const HWCAP2_SVEBF16: u32 = 4096;
+pub const HWCAP2_I8MM: u32 = 8192;
+pub const HWCAP2_BF16: u32 = 16384;
+pub const HWCAP2_DGH: u32 = 32768;
+pub const HWCAP2_RNG: u32 = 65536;
+pub const HWCAP2_BTI: u32 = 131072;
+pub const HWCAP2_MTE: u32 = 262144;
+pub const HWCAP2_ECV: u32 = 524288;
+pub const HWCAP2_AFP: u32 = 1048576;
+pub const HWCAP2_RPRES: u32 = 2097152;
+pub const HWCAP2_MTE3: u32 = 4194304;
+pub const HWCAP2_SME: u32 = 8388608;
+pub const HWCAP2_SME_I16I64: u32 = 16777216;
+pub const HWCAP2_SME_F64F64: u32 = 33554432;
+pub const HWCAP2_SME_I8I32: u32 = 67108864;
+pub const HWCAP2_SME_F16F32: u32 = 134217728;
+pub const HWCAP2_SME_B16F32: u32 = 268435456;
+pub const HWCAP2_SME_F32F32: u32 = 536870912;
+pub const HWCAP2_SME_FA64: u32 = 1073741824;
+pub const HWCAP2_WFXT: u32 = 2147483648;
+pub const HWCAP2_EBF16: u64 = 4294967296;
+pub const HWCAP2_SVE_EBF16: u64 = 8589934592;
+pub const HWCAP2_CSSC: u64 = 17179869184;
+pub const HWCAP2_RPRFM: u64 = 34359738368;
+pub const HWCAP2_SVE2P1: u64 = 68719476736;
+pub const HWCAP2_SME2: u64 = 137438953472;
+pub const HWCAP2_SME2P1: u64 = 274877906944;
+pub const HWCAP2_SME_I16I32: u64 = 549755813888;
+pub const HWCAP2_SME_BI32I32: u64 = 1099511627776;
+pub const HWCAP2_SME_B16B16: u64 = 2199023255552;
+pub const HWCAP2_SME_F16F16: u64 = 4398046511104;
+pub const HWCAP2_MOPS: u64 = 8796093022208;
+pub const HWCAP2_HBC: u64 = 17592186044416;
+pub const HWCAP2_SVE_B16B16: u64 = 35184372088832;
+pub const HWCAP2_LRCPC3: u64 = 70368744177664;
+pub const HWCAP2_LSE128: u64 = 140737488355328;
+pub const HWCAP2_FPMR: u64 = 281474976710656;
+pub const HWCAP2_LUT: u64 = 562949953421312;
+pub const HWCAP2_FAMINMAX: u64 = 1125899906842624;
+pub const HWCAP2_F8CVT: u64 = 2251799813685248;
+pub const HWCAP2_F8FMA: u64 = 4503599627370496;
+pub const HWCAP2_F8DP4: u64 = 9007199254740992;
+pub const HWCAP2_F8DP2: u64 = 18014398509481984;
+pub const HWCAP2_F8E4M3: u64 = 36028797018963968;
+pub const HWCAP2_F8E5M2: u64 = 72057594037927936;
+pub const HWCAP2_SME_LUTV2: u64 = 144115188075855872;
+pub const HWCAP2_SME_F8F16: u64 = 288230376151711744;
+pub const HWCAP2_SME_F8F32: u64 = 576460752303423488;
+pub const HWCAP2_SME_SF8FMA: u64 = 1152921504606846976;
+pub const HWCAP2_SME_SF8DP4: u64 = 2305843009213693952;
+pub const HWCAP2_SME_SF8DP2: u64 = 4611686018427387904;
+pub const HWCAP2_POE: i64 = -9223372036854775808;
+pub const IOPRIO_CLASS_SHIFT: u32 = 13;
+pub const IOPRIO_NR_CLASSES: u32 = 8;
+pub const IOPRIO_CLASS_MASK: u32 = 7;
+pub const IOPRIO_PRIO_MASK: u32 = 8191;
+pub const IOPRIO_LEVEL_NR_BITS: u32 = 3;
+pub const IOPRIO_NR_LEVELS: u32 = 8;
+pub const IOPRIO_LEVEL_MASK: u32 = 7;
+pub const IOPRIO_BE_NR: u32 = 8;
+pub const IOPRIO_NORM: u32 = 4;
+pub const IOPRIO_BE_NORM: u32 = 4;
+pub const IOPRIO_HINT_SHIFT: u32 = 3;
+pub const IOPRIO_HINT_NR_BITS: u32 = 10;
+pub const IOPRIO_NR_HINTS: u32 = 1024;
+pub const IOPRIO_HINT_MASK: u32 = 1023;
+pub const SCHED_NORMAL: u32 = 0;
+pub const SCHED_FIFO: u32 = 1;
+pub const SCHED_RR: u32 = 2;
+pub const SCHED_BATCH: u32 = 3;
+pub const SCHED_IDLE: u32 = 5;
+pub const SCHED_DEADLINE: u32 = 6;
+pub const SCHED_EXT: u32 = 7;
+pub const SCHED_RESET_ON_FORK: u32 = 1073741824;
+pub const SCHED_FLAG_RESET_ON_FORK: u32 = 1;
+pub const SCHED_FLAG_RECLAIM: u32 = 2;
+pub const SCHED_FLAG_DL_OVERRUN: u32 = 4;
+pub const SCHED_FLAG_KEEP_POLICY: u32 = 8;
+pub const SCHED_FLAG_KEEP_PARAMS: u32 = 16;
+pub const SCHED_FLAG_UTIL_CLAMP_MIN: u32 = 32;
+pub const SCHED_FLAG_UTIL_CLAMP_MAX: u32 = 64;
+pub const SCHED_FLAG_KEEP_ALL: u32 = 24;
+pub const SCHED_FLAG_UTIL_CLAMP: u32 = 96;
+pub const SCHED_FLAG_ALL: u32 = 127;
+pub const SCHED_GETATTR_FLAG_DL_DYNAMIC: u32 = 1;
+pub const SCHED_ATTR_SIZE_VER0: u32 = 48;
+pub const SCHED_ATTR_SIZE_VER1: u32 = 56;
+pub const PIDFD_NONBLOCK: u32 = 2048;
+pub const PIDFD_THREAD: u32 = 128;
+pub const PIDFD_SIGNAL_THREAD: u32 = 1;
+pub const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
+pub const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
+pub const PIDFD_INFO_PID: u32 = 1;
+pub const PIDFD_INFO_CREDS: u32 = 2;
+pub const PIDFD_INFO_CGROUPID: u32 = 4;
+pub const PIDFD_INFO_EXIT: u32 = 8;
+pub const PIDFD_INFO_COREDUMP: u32 = 16;
+pub const PIDFD_INFO_SUPPORTED_MASK: u32 = 32;
+pub const PIDFD_INFO_COREDUMP_SIGNAL: u32 = 64;
+pub const PIDFD_INFO_COREDUMP_CODE: u32 = 128;
+pub const PIDFD_INFO_SIZE_VER0: u32 = 64;
+pub const PIDFD_INFO_SIZE_VER1: u32 = 72;
+pub const PIDFD_INFO_SIZE_VER2: u32 = 80;
+pub const PIDFD_INFO_SIZE_VER3: u32 = 88;
+pub const PIDFD_COREDUMPED: u32 = 1;
+pub const PIDFD_COREDUMP_SKIP: u32 = 2;
+pub const PIDFD_COREDUMP_USER: u32 = 4;
+pub const PIDFD_COREDUMP_ROOT: u32 = 8;
+pub const PIDFD_SELF: i32 = -10000;
+pub const PIDFD_SELF_PROCESS: i32 = -10001;
 pub type __u8 = ::core::ffi::c_uchar;
+pub type __u16 = ::core::ffi::c_ushort;
 pub type __s32 = ::core::ffi::c_int;
 pub type __u32 = ::core::ffi::c_uint;
 pub type __u64 = ::core::ffi::c_ulonglong;
@@ -114,6 +720,7 @@ pub type __kernel_ulong_t = ::core::ffi::c_ulong;
 pub type __kernel_pid_t = ::core::ffi::c_int;
 pub type __kernel_suseconds_t = __kernel_long_t;
 pub type __kernel_uid32_t = ::core::ffi::c_uint;
+pub type __kernel_gid32_t = ::core::ffi::c_uint;
 pub type __kernel_size_t = __kernel_ulong_t;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -131,8 +738,16 @@ pub type __kernel_old_time_t = __kernel_long_t;
 pub type __kernel_time_t = __kernel_long_t;
 pub type __kernel_clock_t = __kernel_long_t;
 pub type __kernel_timer_t = ::core::ffi::c_int;
+pub type __gid_t = __kernel_gid32_t;
+pub type gid_t = __gid_t;
+pub type __uid_t = __kernel_uid32_t;
+pub type uid_t = __uid_t;
+pub type __pid_t = __kernel_pid_t;
+pub type pid_t = __pid_t;
 pub type __time_t = __kernel_time_t;
 pub type time_t = __time_t;
+pub type __socklen_t = u32;
+pub type socklen_t = __socklen_t;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct stat {
@@ -285,6 +900,32 @@ const _: () = {
         [::core::mem::offset_of!(rusage, ru_nsignals) - 120usize];
     ["Offset of field: rusage::ru_nvcsw"][::core::mem::offset_of!(rusage, ru_nvcsw) - 128usize];
     ["Offset of field: rusage::ru_nivcsw"][::core::mem::offset_of!(rusage, ru_nivcsw) - 136usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct rlimit {
+    pub rlim_cur: __kernel_ulong_t,
+    pub rlim_max: __kernel_ulong_t,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of rlimit"][::core::mem::size_of::<rlimit>() - 16usize];
+    ["Alignment of rlimit"][::core::mem::align_of::<rlimit>() - 8usize];
+    ["Offset of field: rlimit::rlim_cur"][::core::mem::offset_of!(rlimit, rlim_cur) - 0usize];
+    ["Offset of field: rlimit::rlim_max"][::core::mem::offset_of!(rlimit, rlim_max) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct rlimit64 {
+    pub rlim_cur: __u64,
+    pub rlim_max: __u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of rlimit64"][::core::mem::size_of::<rlimit64>() - 16usize];
+    ["Alignment of rlimit64"][::core::mem::align_of::<rlimit64>() - 8usize];
+    ["Offset of field: rlimit64::rlim_cur"][::core::mem::offset_of!(rlimit64, rlim_cur) - 0usize];
+    ["Offset of field: rlimit64::rlim_max"][::core::mem::offset_of!(rlimit64, rlim_max) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1234,6 +1875,260 @@ const _: () = {
     ["Offset of field: binder_handle_cookie::cookie"]
         [::core::mem::offset_of!(binder_handle_cookie, cookie) - 4usize];
 };
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct iovec {
+    pub iov_base: *mut ::core::ffi::c_void,
+    pub iov_len: __kernel_size_t,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of iovec"][::core::mem::size_of::<iovec>() - 16usize];
+    ["Alignment of iovec"][::core::mem::align_of::<iovec>() - 8usize];
+    ["Offset of field: iovec::iov_base"][::core::mem::offset_of!(iovec, iov_base) - 0usize];
+    ["Offset of field: iovec::iov_len"][::core::mem::offset_of!(iovec, iov_len) - 8usize];
+};
+pub const SHUT_RD: _bindgen_ty_4 = 0;
+pub const SHUT_WR: _bindgen_ty_4 = 1;
+pub const SHUT_RDWR: _bindgen_ty_4 = 2;
+pub type _bindgen_ty_4 = ::core::ffi::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct msghdr {
+    pub msg_name: *mut ::core::ffi::c_void,
+    pub msg_namelen: socklen_t,
+    pub msg_iov: *mut iovec,
+    pub msg_iovlen: usize,
+    pub msg_control: *mut ::core::ffi::c_void,
+    pub msg_controllen: usize,
+    pub msg_flags: ::core::ffi::c_int,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of msghdr"][::core::mem::size_of::<msghdr>() - 56usize];
+    ["Alignment of msghdr"][::core::mem::align_of::<msghdr>() - 8usize];
+    ["Offset of field: msghdr::msg_name"][::core::mem::offset_of!(msghdr, msg_name) - 0usize];
+    ["Offset of field: msghdr::msg_namelen"][::core::mem::offset_of!(msghdr, msg_namelen) - 8usize];
+    ["Offset of field: msghdr::msg_iov"][::core::mem::offset_of!(msghdr, msg_iov) - 16usize];
+    ["Offset of field: msghdr::msg_iovlen"][::core::mem::offset_of!(msghdr, msg_iovlen) - 24usize];
+    ["Offset of field: msghdr::msg_control"]
+        [::core::mem::offset_of!(msghdr, msg_control) - 32usize];
+    ["Offset of field: msghdr::msg_controllen"]
+        [::core::mem::offset_of!(msghdr, msg_controllen) - 40usize];
+    ["Offset of field: msghdr::msg_flags"][::core::mem::offset_of!(msghdr, msg_flags) - 48usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cmsghdr {
+    pub cmsg_len: usize,
+    pub cmsg_level: ::core::ffi::c_int,
+    pub cmsg_type: ::core::ffi::c_int,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cmsghdr"][::core::mem::size_of::<cmsghdr>() - 16usize];
+    ["Alignment of cmsghdr"][::core::mem::align_of::<cmsghdr>() - 8usize];
+    ["Offset of field: cmsghdr::cmsg_len"][::core::mem::offset_of!(cmsghdr, cmsg_len) - 0usize];
+    ["Offset of field: cmsghdr::cmsg_level"][::core::mem::offset_of!(cmsghdr, cmsg_level) - 8usize];
+    ["Offset of field: cmsghdr::cmsg_type"][::core::mem::offset_of!(cmsghdr, cmsg_type) - 12usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ucred {
+    pub pid: pid_t,
+    pub uid: uid_t,
+    pub gid: gid_t,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ucred"][::core::mem::size_of::<ucred>() - 12usize];
+    ["Alignment of ucred"][::core::mem::align_of::<ucred>() - 4usize];
+    ["Offset of field: ucred::pid"][::core::mem::offset_of!(ucred, pid) - 0usize];
+    ["Offset of field: ucred::uid"][::core::mem::offset_of!(ucred, uid) - 4usize];
+    ["Offset of field: ucred::gid"][::core::mem::offset_of!(ucred, gid) - 8usize];
+};
+pub type __kernel_sa_family_t = ::core::ffi::c_ushort;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sockaddr_un {
+    pub sun_family: __kernel_sa_family_t,
+    pub sun_path: [::core::ffi::c_char; 108usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of sockaddr_un"][::core::mem::size_of::<sockaddr_un>() - 110usize];
+    ["Alignment of sockaddr_un"][::core::mem::align_of::<sockaddr_un>() - 2usize];
+    ["Offset of field: sockaddr_un::sun_family"]
+        [::core::mem::offset_of!(sockaddr_un, sun_family) - 0usize];
+    ["Offset of field: sockaddr_un::sun_path"]
+        [::core::mem::offset_of!(sockaddr_un, sun_path) - 2usize];
+};
+#[repr(C)]
+#[derive(Debug)]
+pub struct inotify_event {
+    pub wd: __s32,
+    pub mask: __u32,
+    pub cookie: __u32,
+    pub len: __u32,
+    pub name: __IncompleteArrayField<::core::ffi::c_char>,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of inotify_event"][::core::mem::size_of::<inotify_event>() - 16usize];
+    ["Alignment of inotify_event"][::core::mem::align_of::<inotify_event>() - 4usize];
+    ["Offset of field: inotify_event::wd"][::core::mem::offset_of!(inotify_event, wd) - 0usize];
+    ["Offset of field: inotify_event::mask"][::core::mem::offset_of!(inotify_event, mask) - 4usize];
+    ["Offset of field: inotify_event::cookie"]
+        [::core::mem::offset_of!(inotify_event, cookie) - 8usize];
+    ["Offset of field: inotify_event::len"][::core::mem::offset_of!(inotify_event, len) - 12usize];
+    ["Offset of field: inotify_event::name"]
+        [::core::mem::offset_of!(inotify_event, name) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct signalfd_siginfo {
+    pub ssi_signo: __u32,
+    pub ssi_errno: __s32,
+    pub ssi_code: __s32,
+    pub ssi_pid: __u32,
+    pub ssi_uid: __u32,
+    pub ssi_fd: __s32,
+    pub ssi_tid: __u32,
+    pub ssi_band: __u32,
+    pub ssi_overrun: __u32,
+    pub ssi_trapno: __u32,
+    pub ssi_status: __s32,
+    pub ssi_int: __s32,
+    pub ssi_ptr: __u64,
+    pub ssi_utime: __u64,
+    pub ssi_stime: __u64,
+    pub ssi_addr: __u64,
+    pub ssi_addr_lsb: __u16,
+    pub __pad2: __u16,
+    pub ssi_syscall: __s32,
+    pub ssi_call_addr: __u64,
+    pub ssi_arch: __u32,
+    pub __pad: [__u8; 28usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of signalfd_siginfo"][::core::mem::size_of::<signalfd_siginfo>() - 128usize];
+    ["Alignment of signalfd_siginfo"][::core::mem::align_of::<signalfd_siginfo>() - 8usize];
+    ["Offset of field: signalfd_siginfo::ssi_signo"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_signo) - 0usize];
+    ["Offset of field: signalfd_siginfo::ssi_errno"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_errno) - 4usize];
+    ["Offset of field: signalfd_siginfo::ssi_code"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_code) - 8usize];
+    ["Offset of field: signalfd_siginfo::ssi_pid"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_pid) - 12usize];
+    ["Offset of field: signalfd_siginfo::ssi_uid"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_uid) - 16usize];
+    ["Offset of field: signalfd_siginfo::ssi_fd"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_fd) - 20usize];
+    ["Offset of field: signalfd_siginfo::ssi_tid"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_tid) - 24usize];
+    ["Offset of field: signalfd_siginfo::ssi_band"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_band) - 28usize];
+    ["Offset of field: signalfd_siginfo::ssi_overrun"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_overrun) - 32usize];
+    ["Offset of field: signalfd_siginfo::ssi_trapno"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_trapno) - 36usize];
+    ["Offset of field: signalfd_siginfo::ssi_status"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_status) - 40usize];
+    ["Offset of field: signalfd_siginfo::ssi_int"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_int) - 44usize];
+    ["Offset of field: signalfd_siginfo::ssi_ptr"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_ptr) - 48usize];
+    ["Offset of field: signalfd_siginfo::ssi_utime"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_utime) - 56usize];
+    ["Offset of field: signalfd_siginfo::ssi_stime"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_stime) - 64usize];
+    ["Offset of field: signalfd_siginfo::ssi_addr"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_addr) - 72usize];
+    ["Offset of field: signalfd_siginfo::ssi_addr_lsb"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_addr_lsb) - 80usize];
+    ["Offset of field: signalfd_siginfo::__pad2"]
+        [::core::mem::offset_of!(signalfd_siginfo, __pad2) - 82usize];
+    ["Offset of field: signalfd_siginfo::ssi_syscall"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_syscall) - 84usize];
+    ["Offset of field: signalfd_siginfo::ssi_call_addr"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_call_addr) - 88usize];
+    ["Offset of field: signalfd_siginfo::ssi_arch"]
+        [::core::mem::offset_of!(signalfd_siginfo, ssi_arch) - 96usize];
+    ["Offset of field: signalfd_siginfo::__pad"]
+        [::core::mem::offset_of!(signalfd_siginfo, __pad) - 100usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ashmem_pin {
+    pub offset: __u32,
+    pub len: __u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ashmem_pin"][::core::mem::size_of::<ashmem_pin>() - 8usize];
+    ["Alignment of ashmem_pin"][::core::mem::align_of::<ashmem_pin>() - 4usize];
+    ["Offset of field: ashmem_pin::offset"][::core::mem::offset_of!(ashmem_pin, offset) - 0usize];
+    ["Offset of field: ashmem_pin::len"][::core::mem::offset_of!(ashmem_pin, len) - 4usize];
+};
+pub const IOPRIO_CLASS_NONE: _bindgen_ty_6 = 0;
+pub const IOPRIO_CLASS_RT: _bindgen_ty_6 = 1;
+pub const IOPRIO_CLASS_BE: _bindgen_ty_6 = 2;
+pub const IOPRIO_CLASS_IDLE: _bindgen_ty_6 = 3;
+pub const IOPRIO_CLASS_INVALID: _bindgen_ty_6 = 7;
+pub type _bindgen_ty_6 = ::core::ffi::c_uint;
+pub const IOPRIO_WHO_PROCESS: _bindgen_ty_7 = 1;
+pub const IOPRIO_WHO_PGRP: _bindgen_ty_7 = 2;
+pub const IOPRIO_WHO_USER: _bindgen_ty_7 = 3;
+pub type _bindgen_ty_7 = ::core::ffi::c_uint;
+pub const IOPRIO_HINT_NONE: _bindgen_ty_8 = 0;
+pub const IOPRIO_HINT_DEV_DURATION_LIMIT_1: _bindgen_ty_8 = 1;
+pub const IOPRIO_HINT_DEV_DURATION_LIMIT_2: _bindgen_ty_8 = 2;
+pub const IOPRIO_HINT_DEV_DURATION_LIMIT_3: _bindgen_ty_8 = 3;
+pub const IOPRIO_HINT_DEV_DURATION_LIMIT_4: _bindgen_ty_8 = 4;
+pub const IOPRIO_HINT_DEV_DURATION_LIMIT_5: _bindgen_ty_8 = 5;
+pub const IOPRIO_HINT_DEV_DURATION_LIMIT_6: _bindgen_ty_8 = 6;
+pub const IOPRIO_HINT_DEV_DURATION_LIMIT_7: _bindgen_ty_8 = 7;
+pub type _bindgen_ty_8 = ::core::ffi::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sched_attr {
+    pub size: __u32,
+    pub sched_policy: __u32,
+    pub sched_flags: __u64,
+    pub sched_nice: __s32,
+    pub sched_priority: __u32,
+    pub sched_runtime: __u64,
+    pub sched_deadline: __u64,
+    pub sched_period: __u64,
+    pub sched_util_min: __u32,
+    pub sched_util_max: __u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of sched_attr"][::core::mem::size_of::<sched_attr>() - 56usize];
+    ["Alignment of sched_attr"][::core::mem::align_of::<sched_attr>() - 8usize];
+    ["Offset of field: sched_attr::size"][::core::mem::offset_of!(sched_attr, size) - 0usize];
+    ["Offset of field: sched_attr::sched_policy"]
+        [::core::mem::offset_of!(sched_attr, sched_policy) - 4usize];
+    ["Offset of field: sched_attr::sched_flags"]
+        [::core::mem::offset_of!(sched_attr, sched_flags) - 8usize];
+    ["Offset of field: sched_attr::sched_nice"]
+        [::core::mem::offset_of!(sched_attr, sched_nice) - 16usize];
+    ["Offset of field: sched_attr::sched_priority"]
+        [::core::mem::offset_of!(sched_attr, sched_priority) - 20usize];
+    ["Offset of field: sched_attr::sched_runtime"]
+        [::core::mem::offset_of!(sched_attr, sched_runtime) - 24usize];
+    ["Offset of field: sched_attr::sched_deadline"]
+        [::core::mem::offset_of!(sched_attr, sched_deadline) - 32usize];
+    ["Offset of field: sched_attr::sched_period"]
+        [::core::mem::offset_of!(sched_attr, sched_period) - 40usize];
+    ["Offset of field: sched_attr::sched_util_min"]
+        [::core::mem::offset_of!(sched_attr, sched_util_min) - 48usize];
+    ["Offset of field: sched_attr::sched_util_max"]
+        [::core::mem::offset_of!(sched_attr, sched_util_max) - 52usize];
+};
 pub type sigaction = __kernel_sigaction;
 #[repr(C)]
 #[derive(Debug)]
@@ -1337,3 +2232,14 @@ pub const EPOLLWAKEUP: u32 = 536870912;
 pub const EPOLLONESHOT: u32 = 1073741824;
 pub const EPOLLET: u32 = 2147483648;
 pub const TFD_IOC_SET_TICKS: u32 = 1074287616;
+pub const ASHMEM_SET_NAME: u32 = 1090549505;
+pub const ASHMEM_GET_NAME: u32 = 2164291330;
+pub const ASHMEM_SET_SIZE: u32 = 1074296579;
+pub const ASHMEM_GET_SIZE: u32 = 30468;
+pub const ASHMEM_SET_PROT_MASK: u32 = 1074296581;
+pub const ASHMEM_GET_PROT_MASK: u32 = 30470;
+pub const ASHMEM_PIN: u32 = 1074296583;
+pub const ASHMEM_UNPIN: u32 = 1074296584;
+pub const ASHMEM_GET_PIN_STATUS: u32 = 30473;
+pub const ASHMEM_PURGE_ALL_CACHES: u32 = 30474;
+pub const ASHMEM_GET_FILE_ID: u32 = 2148038411;
