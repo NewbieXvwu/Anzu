@@ -40,6 +40,11 @@ pub fn init(root: Root, exe: String, cwd: String) {
     *FS.lock().unwrap() = Some(Fs { root, cwd, exe });
 }
 
+/// Makes `exe` the program `/proc/self/exe` names, after `execve`.
+pub fn set_exe(exe: String) {
+    with(|fs| fs.exe = exe);
+}
+
 /// The guest path `fd` was opened at, if it has one.
 pub fn guest_path(fd: i32) -> Option<String> {
     files::get(fd).ok()?.path.clone()
@@ -57,11 +62,6 @@ pub fn resolve_cwd(path: &str) -> Result<crate::vfs::Resolved, i64> {
         Target::File(r) => Ok(r),
         _ => Err(EACCES),
     })
-}
-
-/// The guest's working directory.
-pub fn cwd() -> String {
-    with(|fs| fs.cwd.clone())
 }
 
 fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {

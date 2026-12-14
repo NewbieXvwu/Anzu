@@ -116,13 +116,11 @@ const SYNCHRONOUS: u64 =
 /// Default action is to do nothing (asm-generic: CHLD, CONT, URG, WINCH).
 const DEFAULT_IGNORED: u64 = bit(17) | bit(18) | bit(23) | bit(28);
 
-/// Sets up signal handling before the program starts: `mask` and the
-/// signals in `ignored` come from the program that called `execve`; with
-/// no `ignored`, signals the host ignores stay ignored, except `SIGPIPE`,
-/// which Rust's runtime ignores on its own account.
-pub(super) fn init(mask: u64, ignored: Option<u64>, sme: bool) -> Result<(), String> {
+/// Sets up signal handling before the program starts: signals the host
+/// ignores stay ignored, except `SIGPIPE`, which Rust's runtime ignores on
+/// its own account.
+pub(super) fn init(sme: bool) -> Result<(), String> {
     SME.store(sme, Ordering::Relaxed);
-    thread().mask = mask & !UNBLOCKABLE;
     host_altstack()?;
     // SAFETY: installs the wake-up handler.
     unsafe {
@@ -137,11 +135,7 @@ pub(super) fn init(mask: u64, ignored: Option<u64>, sme: bool) -> Result<(), Str
         if UNBLOCKABLE & bit(s) != 0 {
             continue;
         }
-        let ignore = match ignored {
-            Some(set) => set & bit(s) != 0,
-            None => s != 13 && host_ignores(d),
-        };
-        if ignore {
+        if s != 13 && host_ignores(d) {
             actions().0[s as usize - 1].handler = SIG_IGN;
         }
         install(s);
@@ -226,7 +220,7 @@ fn block_all() -> libc::sigset_t {
     }
 }
 
-fn restore_mask(old: &libc::sigset_t) {
+pub(super) fn restore_mask(old: &libc::sigset_t) {
     // SAFETY: as above.
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
 }
@@ -360,6 +354,22 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         return;
     }
     let in_guest = task.in_host.load(Ordering::SeqCst) == 0;
+    if d == WAKE && task.zap.load(Ordering::SeqCst) {
+        // Another thread's execve ends this one. Guest code is left at
+        // once, for the thread's host stack with every signal blocked;
+        // host code ends it at the system call's return, sooner for a
+        // futex wait.
+        if in_guest {
+            // SAFETY: Darwin passed a valid ucontext.
+            unsafe { (*(uc as *mut libc::ucontext_t)).uc_sigmask = !0 };
+            mc.__ss.__pc = zapped as *const () as u64;
+            mc.__ss.__sp = task.exit_stack;
+            mc.__ss.__lr = 0;
+        } else {
+            super::futex::signalled(task);
+        }
+        return;
+    }
     if d == WAKE {
         // Another thread queued a signal for this one: deliver it now in
         // guest code; in host code, the EINTR this caused is enough.
@@ -523,6 +533,9 @@ pub(super) fn syscall(frame: &mut Frame) {
             nr::CLONE => super::process::clone(frame, a),
             _ => super::syscall::dispatch(nr, a),
         };
+        if task::this().zap.load(Ordering::SeqCst) {
+            exit_thread(0);
+        }
         if matches!(
             nr,
             nr::RT_SIGACTION
@@ -800,6 +813,7 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
     // The new host thread starts with every host signal blocked, and
     // unblocks the synchronous ones once it has a task.
     let old = block_all();
+    task::starting();
     // SAFETY: plain pthread calls; thread_start takes over `start`.
     let r = unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
@@ -815,6 +829,7 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
     };
     restore_mask(&old);
     if r != 0 {
+        task::not_started();
         // SAFETY: the thread was not created, so `start` is still ours.
         drop(unsafe { Box::from_raw(start) });
         return Err(EAGAIN);
@@ -876,6 +891,21 @@ pub(super) fn exit_thread(code: i32) -> ! {
     }
 }
 
+/// Whether the guest thread pointer lives in `TPIDR2_EL0`.
+pub(super) fn sme() -> bool {
+    SME.load(Ordering::Relaxed)
+}
+
+/// Where a thread in guest code goes when another thread's `execve` ends
+/// it: on its host stack, with every host signal blocked.
+extern "C" fn zapped() -> ! {
+    if SME.load(Ordering::Relaxed) {
+        // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
+        unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
+    }
+    end_thread(0)
+}
+
 /// The rest of [`exit_thread`], on the thread's host stack: the guest
 /// may reuse its stack as soon as `clear_tid` reads zero.
 extern "C" fn end_thread(code: i32) -> ! {
@@ -897,14 +927,44 @@ extern "C" fn end_thread(code: i32) -> ! {
     }
 }
 
-/// The guest's mask and ignored signals, for the program `execve` starts.
-pub(super) fn for_exec() -> (u64, u64) {
-    let acts = actions();
-    let mut ignored = 0;
+/// Wakes `task` so that it notices it was zapped.
+pub(super) fn wake(task: &task::Task) {
+    // SAFETY: the task's host thread is alive until it leaves the task
+    // list, which happens only after it handled the zap.
+    unsafe { libc::pthread_kill(task.host as libc::pthread_t, WAKE) };
+}
+
+/// The signal side of `execve` on the one thread left: caught signals go
+/// back to their default action, the alternate stack goes, and `then`
+/// runs on the thread's host stack with every host signal blocked, given
+/// the mask to restore once the guest's old mappings are gone.
+pub(super) fn exec(then: Box<dyn FnOnce(libc::sigset_t) -> !>) -> ! {
+    let old = block_all();
+    actions().exec();
+    thread().exec();
     for s in 1..=NSIG {
-        if acts.get(s).handler == SIG_IGN {
-            ignored |= bit(s);
-        }
+        install(s);
     }
-    (thread().mask, ignored)
+    let stack = task::this().exit_stack;
+    let arg = Box::into_raw(Box::new((then, old)));
+    // SAFETY: as in `exit_thread`; nothing on the guest stack is used
+    // again, and `exec_on_host_stack` takes the box back.
+    unsafe {
+        std::arch::asm!(
+            "mov sp, {stack}",
+            "bl {f}",
+            stack = in(reg) stack,
+            f = sym exec_on_host_stack,
+            in("x0") arg,
+            options(noreturn),
+        )
+    }
+}
+
+type ExecThen = (Box<dyn FnOnce(libc::sigset_t) -> !>, libc::sigset_t);
+
+extern "C" fn exec_on_host_stack(arg: *mut ExecThen) -> ! {
+    // SAFETY: `exec` leaked this box for us.
+    let (then, old) = *unsafe { Box::from_raw(arg) };
+    then(old)
 }

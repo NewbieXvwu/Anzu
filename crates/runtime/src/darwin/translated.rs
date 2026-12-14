@@ -62,6 +62,11 @@ pub fn open(path: &Path) -> Result<Opened, String> {
 }
 
 /// Turns translated libraries on: their images live in `dir/image`.
+/// Whether a translated tree is in use.
+pub(super) fn is_set() -> bool {
+    DIR.get().is_some()
+}
+
 pub fn set_dir(dir: &Path) {
     let _ = DIR.set(dir.to_owned());
 }

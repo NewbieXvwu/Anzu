@@ -101,6 +101,16 @@ pub(super) fn maps() -> MutexGuard<'static, Maps> {
     MAPS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Unmaps every mapping of the guest, for `execve`.
+pub(super) fn unmap_all() {
+    let mut m = maps();
+    for (start, r) in m.iter() {
+        // SAFETY: the guest's own mapping; no guest code runs any more.
+        unsafe { libc::munmap(start as *mut _, (r.end - start) as usize) };
+    }
+    m.clear();
+}
+
 /// Rounds a length up to whole guest pages.
 pub(super) fn pages(len: u64) -> u64 {
     len.next_multiple_of(PAGE)

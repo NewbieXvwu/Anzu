@@ -1,33 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Processes on macOS: `clone` without shared memory is Darwin's `fork`,
-//! `execve` runs `anzu` again on the new program, and `wait4` reports
-//! children the way Linux would, and a guest thread is a host thread.
-//! iOS has no `fork`; its process model comes later.
+//! `execve` replaces the program inside the same host process, `wait4`
+//! reports children the way Linux would, and a guest thread is a host
+//! thread. iOS has no `fork`; its process model comes later.
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use anzu_abi::errno::*;
 
 use super::entry::Frame;
 use super::syscall::ret;
-use super::{fs, signal, task, translated};
-
-/// What `execve` needs to start `anzu` again.
-pub(super) struct Exec {
-    pub exe: PathBuf,
-    pub root: PathBuf,
-    pub translated: Option<PathBuf>,
-    pub strace: bool,
-}
-
-static EXEC: OnceLock<Exec> = OnceLock::new();
-
-pub(super) fn set_exec(e: Exec) {
-    let _ = EXEC.set(e);
-}
+use super::{files, fs, signal, task, translated};
 
 // linux/sched.h
 const CLONE_VM: u64 = 0x100;
@@ -234,14 +218,11 @@ pub(super) fn execve(path: u64, argv: u64, envp: u64) -> i64 {
 }
 
 fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
-    let Some(exec) = EXEC.get() else {
-        return -ENOSYS;
-    };
     let (argv, envp) = match (guest_strings(argv), guest_strings(envp)) {
         (Ok(a), Ok(e)) => (a, e),
         _ => return -EFAULT,
     };
-    if exec.translated.is_none() {
+    if !translated::is_set() {
         // Without a translated root there is nothing to run.
         return -ENOEXEC;
     }
@@ -249,48 +230,33 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return -e,
     };
-    let (mask, ignored) = signal::for_exec();
-    let mut args: Vec<CString> = Vec::new();
-    let mut push = |s: &[u8]| args.push(CString::new(s).unwrap_or_default());
-    push(exec.exe.as_os_str().as_bytes());
-    push(b"run");
-    push(b"--root");
-    push(exec.root.as_os_str().as_bytes());
-    if let Some(t) = &exec.translated {
-        push(b"--translated");
-        push(t.as_os_str().as_bytes());
+    if let Err(e) = super::can_start(&program) {
+        if super::syscall::strace() {
+            eprintln!("anzu: execve {program}: {e}");
+        }
+        return -ENOEXEC;
     }
-    push(b"--cwd");
-    push(fs::cwd().as_bytes());
-    push(b"--sigmask");
-    push(format!("{mask:x}").as_bytes());
-    push(b"--sigign");
-    push(format!("{ignored:x}").as_bytes());
-    push(b"--inherit-env");
-    let (fds, kept) = super::files::for_exec();
-    push(b"--fds");
-    push(fds.as_bytes());
-    push(b"--cred");
-    push(super::ids::for_exec().as_bytes());
-    if exec.strace {
-        push(b"--strace");
+    // The point of no return: from here a failure ends the process.
+    if !task::zap_others(signal::wake) {
+        signal::exit_thread(0);
     }
-    if let Some(a0) = argv.first() {
-        push(b"--argv0");
-        push(a0.as_bytes());
-    }
-    push(program.as_bytes());
-    for a in argv.iter().skip(1) {
-        args.push(a.clone());
-    }
-    let mut av: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
-    av.push(std::ptr::null());
-    let mut ev: Vec<*const libc::c_char> = envp.iter().map(|e| e.as_ptr()).collect();
-    ev.push(std::ptr::null());
-    // SAFETY: NULL-terminated arrays of valid C strings.
-    let r = ret(unsafe { libc::execve(av[0], av.as_ptr(), ev.as_ptr()) }.into());
-    super::files::exec_failed(&kept);
-    r
+    signal::exec(Box::new(move |mask| {
+        super::vm::unmap_all();
+        files::exec();
+        super::ids::with(|c| c.exec());
+        fs::set_exe(program.clone());
+        signal::restore_mask(&mask);
+        let argv: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
+        let envp: Vec<&[u8]> = envp.iter().map(|e| e.as_bytes()).collect();
+        let Err(e) = super::start(&program, &argv, &envp);
+        eprintln!("anzu: execve {program}: {e}");
+        // SAFETY: plain process calls; Linux kills a process whose execve
+        // fails past this point.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+            libc::_exit(127)
+        }
+    }))
 }
 
 /// `wait4(pid, status, options, rusage)`.

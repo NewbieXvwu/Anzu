@@ -127,11 +127,9 @@ executable pages from signed images.
   also sets `TPIDR2_EL0`.
 - **Processes.** `clone` without shared memory, and `vfork`'s
   `CLONE_VM | CLONE_VFORK`, are Darwin's `fork` (macOS only). `execve`
-  resolves the program in the guest root, follows `#!` lines, and runs
-  `anzu run` again with the guest's environment, working directory,
-  credentials as `execve` leaves them, signal mask, ignored signals and the
-  descriptors that are not close-on-exec. `wait4` converts statuses and
-  signal numbers.
+  resolves the program in the guest root, follows `#!` lines, and replaces
+  the program inside the same host process (`docs/processes.md`). `wait4`
+  converts statuses and signal numbers.
 - **Test.** `tests/guest/signals.c` covers handlers, masks, the alternate
   stack, `sigsuspend`, restarts, `fork` and wait statuses;
   `commands.list` runs `sh` pipelines, command substitution, `trap`,

@@ -171,8 +171,11 @@ pub(super) fn syscall(a: [u64; 6]) -> i64 {
         waiting.active.store(true, Ordering::SeqCst);
         w
     });
-    // A signal that came before the wait began would find no wait to end.
-    let r = if waits && super::signal::deliverable_pending() {
+    // A signal, or another thread's execve, that came before the wait
+    // began would find no wait to end.
+    let r = if waits
+        && (super::signal::deliverable_pending() || task::this().zap.load(Ordering::SeqCst))
+    {
         Err(EINTR)
     } else {
         // SAFETY: the guest passed these addresses for the futex words,
