@@ -942,6 +942,41 @@ mod tests {
     }
 
     #[test]
+    fn stubs_fit_in_a_gap_before_a_distant_load() {
+        let mut f = exec_with_code(&CODE);
+        f[56] = 2;
+        let mut extra = Vec::new();
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: elf::PF_R.0 | elf::PF_W.0,
+            p_offset: PAGE,
+            p_vaddr: BASE + (1 << 28),
+            p_filesz: 8,
+            p_memsz: PAGE,
+            p_align: PAGE,
+        }
+        .write(&mut extra);
+        f[120..176].copy_from_slice(&extra);
+        f.resize(PAGE as usize + 8, 0);
+        let t = translate(&f, TpMode::Stub).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let site = GUEST_OFFSET + CODE_AT + 4;
+        let dest = branch_target(site, words_at(&t.elf, CODE_AT + 4, 1)[0]);
+        let stub = image.segments.iter().find(|s| s.vmaddr == dest).unwrap();
+        assert_eq!(stub.name, "__ANZU_STUBS");
+        let back = words_at(&t.image, stub.fileoff + 20, 1)[0];
+        assert_eq!(branch_target(dest + 20, back), site + 4);
+        assert_eq!(t.info.elf_end, BASE + (1 << 28) + PAGE);
+        let headers = image.program_headers(&t.image).unwrap();
+        let loads: Vec<_> = headers
+            .iter()
+            .filter(|h| h.p_type == elf::PT_LOAD.0)
+            .collect();
+        assert!(loads.windows(2).all(|p| p[0].p_vaddr < p[1].p_vaddr));
+        assert_eq!(loads[1].p_vaddr, dest - GUEST_OFFSET + BASE);
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
