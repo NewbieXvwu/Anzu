@@ -365,6 +365,8 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         // guest code; in host code, the EINTR this caused is enough.
         if in_guest {
             deliver_pending(mc);
+        } else if thread().next(pending().load(Ordering::SeqCst)).is_some() {
+            super::futex::signalled(task);
         }
         return;
     }
@@ -395,6 +397,8 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
     if in_guest {
         deliver_pending(mc);
+    } else if thread().mask & bit(s) == 0 {
+        super::futex::signalled(task);
     }
 }
 
@@ -494,6 +498,11 @@ fn restartable(nr: u32) -> bool {
             | nr::CLOCK_NANOSLEEP
             | nr::RT_SIGTIMEDWAIT
     )
+}
+
+/// Whether a signal the calling thread would take now is pending.
+pub(super) fn deliverable_pending() -> bool {
+    thread().next(pending().load(Ordering::SeqCst)).is_some()
 }
 
 /// Answers the system call `frame` holds, then delivers what is pending.
@@ -747,6 +756,9 @@ pub(super) fn fork() -> Result<libc::pid_t, i64> {
             // Linux clears pending signals in the child.
             pending().store(0, Ordering::SeqCst);
             task::forked();
+            if let Err(e) = super::futex::init() {
+                eprintln!("anzu: {e}");
+            }
             Ok(0)
         }
         pid => Ok(pid),

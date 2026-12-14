@@ -170,27 +170,6 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
     }
 }
 
-// The guest has one thread until clone arrives: nobody else can wake a
-// waiter or be woken.
-fn futex(addr: u64, op: u64, val: u64) -> i64 {
-    const WAIT: u64 = 0;
-    const WAKE: u64 = 1;
-    const WAIT_BITSET: u64 = 9;
-    const WAKE_BITSET: u64 = 10;
-    match op & 0x7f {
-        WAKE | WAKE_BITSET => 0,
-        WAIT | WAIT_BITSET => {
-            // SAFETY: the guest passed the futex word's address.
-            if unsafe { *(addr as *const u32) } != val as u32 {
-                -EAGAIN
-            } else {
-                not_implemented(nr::FUTEX)
-            }
-        }
-        _ => -ENOSYS,
-    }
-}
-
 fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
     const MAYMOVE: u64 = 1;
     const FIXED: u64 = 2;
@@ -498,7 +477,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::MADVISE => 0,
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
-            nr::FUTEX => futex(a[0], a[1], a[2]),
+            nr::FUTEX => super::futex::syscall(a),
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::PRCTL => prctl(a[0]),

@@ -35,6 +35,7 @@ pub(super) struct Task {
     /// started the guest, which never return.
     pub exit_stack: u64,
     pub signals: TaskSignals,
+    pub futex: super::futex::Waiting,
 }
 
 impl Task {
@@ -47,6 +48,7 @@ impl Task {
             host: unsafe { libc::pthread_self() } as usize,
             exit_stack: stack_pointer() & !15,
             signals: TaskSignals::default(),
+            futex: Default::default(),
         }
     }
 
@@ -172,7 +174,8 @@ pub(super) fn forked() {
     FIRST_EXIT.store(-1, Ordering::Relaxed);
 }
 
-/// Ends the calling guest thread: clears its `clear_tid` word, then exits
+/// Ends the calling guest thread: clears its `clear_tid` word and wakes a
+/// waiter on it, then exits
 /// the process if it was the last thread, with the first thread's code if
 /// that one left earlier. Otherwise returns, and the caller ends the host
 /// thread.
@@ -182,6 +185,7 @@ pub(super) fn exit(code: i32) {
     if clear != 0 {
         // SAFETY: the guest gave this address for the thread id.
         unsafe { std::ptr::write_volatile(clear as *mut i32, 0) };
+        super::futex::wake_one(clear);
     }
     let tid = t.tid();
     let mut threads = THREADS.lock().unwrap();

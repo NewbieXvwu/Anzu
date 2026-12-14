@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `futex` on [`crate::futex::FutexTable`]. Every guest address is a host
+//! address, so one table serves every thread.
+//!
+//! A waiting thread parks on a condition variable, which a host signal
+//! does not end. The signal handler, which may take no lock, writes the
+//! thread's id to a pipe instead, and a relay thread interrupts the wait;
+//! the call then returns `EINTR`, which the system-call exit turns into
+//! delivery or a restart.
+
+use std::os::fd::RawFd;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use anzu_abi::errno::*;
+
+use super::task::{self, Task};
+use crate::futex::{
+    Deadline, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT,
+    FUTEX_WAIT_BITSET, FUTEX_WAKE_OP, FutexArg4, FutexTable, FutexWaiter, Timespec,
+};
+
+static TABLE: LazyLock<FutexTable> = LazyLock::new(FutexTable::new);
+
+/// The relay pipe's write end, for the signal handler.
+static RELAY: AtomicI32 = AtomicI32::new(-1);
+
+/// A thread's futex state, in its task.
+#[derive(Default)]
+pub(super) struct Waiting {
+    /// Set while the thread is in a futex wait; the signal handler reads it.
+    active: AtomicBool,
+    waiter: std::sync::Mutex<Option<FutexWaiter>>,
+}
+
+/// Starts the relay thread; again in a `fork` child, which has none.
+pub(super) fn init() -> Result<(), String> {
+    let mut p = [0; 2];
+    // SAFETY: p has room for two descriptors.
+    if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
+        return Err("creating the futex relay pipe failed".into());
+    }
+    // SAFETY: plain flag changes on fresh descriptors.
+    unsafe {
+        for fd in p {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        libc::fcntl(p[1], libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    let old = RELAY.swap(p[1], Ordering::SeqCst);
+    if old >= 0 {
+        // SAFETY: the previous relay's write end, which nothing else uses.
+        unsafe { libc::close(old) };
+    }
+    // The relay must never take a guest signal, so it starts with every
+    // signal blocked.
+    let mut all: libc::sigset_t = 0;
+    let mut saved: libc::sigset_t = 0;
+    // SAFETY: plain mask changes on this thread.
+    unsafe {
+        libc::sigfillset(&mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut saved);
+    }
+    let r = std::thread::Builder::new()
+        .name("anzu-futex-relay".into())
+        .stack_size(64 << 10)
+        .spawn(move || relay(p[0]));
+    // SAFETY: as above.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &saved, std::ptr::null_mut()) };
+    r.map(drop)
+        .map_err(|e| format!("starting the futex relay: {e}"))
+}
+
+fn relay(fd: RawFd) {
+    let mut tid = 0i32;
+    loop {
+        // SAFETY: tid has room for the 4 bytes read.
+        let n = unsafe { libc::read(fd, (&raw mut tid).cast(), 4) };
+        if n == 4 {
+            task::with_live(tid, |t| {
+                if let Some(w) = t.futex.waiter.lock().unwrap().as_ref() {
+                    TABLE.interrupt(w);
+                }
+            });
+        } else if n == 0 || (n < 0 && super::syscall::errno() != -EINTR) {
+            return;
+        }
+    }
+}
+
+/// In the host signal handler: ends `task`'s futex wait, if it is in one,
+/// because a signal it may take has arrived. Async-signal-safe.
+pub(super) fn signalled(task: &Task) {
+    if task.futex.active.load(Ordering::SeqCst) {
+        let tid = task.tid();
+        // SAFETY: a write of 4 bytes to a non-blocking pipe.
+        unsafe { libc::write(RELAY.load(Ordering::Relaxed), (&raw const tid).cast(), 4) };
+    }
+}
+
+/// Wakes one waiter on the word at `addr`, as a thread's exit does for its
+/// `clear_tid` word.
+pub(super) fn wake_one(addr: u64) {
+    if addr != 0 && addr.is_multiple_of(4) {
+        // SAFETY: the guest named this address for its thread id.
+        let word = unsafe { &*(addr as *const AtomicU32) };
+        TABLE.wake(word, 1);
+    }
+}
+
+fn timespec(p: u64) -> Result<Timespec, i64> {
+    if p == 0 {
+        return Err(EFAULT);
+    }
+    // SAFETY: the guest passed a struct timespec, two 64-bit words.
+    let w = unsafe { std::ptr::read_unaligned(p as *const [i64; 2]) };
+    Ok(Timespec {
+        tv_sec: w[0],
+        tv_nsec: w[1],
+    })
+}
+
+/// An absolute `CLOCK_MONOTONIC` time as an [`Instant`].
+fn monotonic(ts: Timespec) -> Result<Instant, i64> {
+    let at = ts.to_duration()?;
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is a valid out-buffer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+    let left = at.saturating_sub(now);
+    Ok(Instant::now()
+        .checked_add(left)
+        .unwrap_or_else(Instant::now))
+}
+
+/// `futex(uaddr, op, val, timeout or val2, uaddr2, val3)`.
+pub(super) fn syscall(a: [u64; 6]) -> i64 {
+    let op = a[1] as u32;
+    let cmd = op & FUTEX_CMD_MASK;
+    let arg4 = match cmd {
+        FUTEX_WAIT if a[3] != 0 => match timespec(a[3]) {
+            Ok(ts) => FutexArg4::Relative(ts),
+            Err(e) => return -e,
+        },
+        FUTEX_WAIT_BITSET if a[3] != 0 => {
+            let ts = match timespec(a[3]) {
+                Ok(ts) => ts,
+                Err(e) => return -e,
+            };
+            if op & FUTEX_CLOCK_REALTIME != 0 {
+                FutexArg4::RealtimeTimespec(ts)
+            } else {
+                match monotonic(ts) {
+                    Ok(at) => FutexArg4::Absolute(Deadline::Monotonic(at)),
+                    Err(e) => return -e,
+                }
+            }
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE | FUTEX_WAKE_OP => FutexArg4::Count(a[3] as u32),
+        _ => FutexArg4::None,
+    };
+    let waits = matches!(cmd, FUTEX_WAIT | FUTEX_WAIT_BITSET);
+    let waiting = &task::this().futex;
+    let waiter = waits.then(|| {
+        let w = FutexWaiter::new();
+        *waiting.waiter.lock().unwrap() = Some(w.clone());
+        waiting.active.store(true, Ordering::SeqCst);
+        w
+    });
+    // A signal that came before the wait began would find no wait to end.
+    let r = if waits && super::signal::deliverable_pending() {
+        Err(EINTR)
+    } else {
+        // SAFETY: the guest passed these addresses for the futex words,
+        // which the table checks for alignment and null.
+        unsafe {
+            TABLE.futex(
+                a[0] as usize,
+                op,
+                a[2] as u32,
+                arg4,
+                a[4] as usize,
+                a[5] as u32,
+                waiter.as_ref(),
+            )
+        }
+    };
+    if waits {
+        waiting.active.store(false, Ordering::SeqCst);
+        *waiting.waiter.lock().unwrap() = None;
+    }
+    match r {
+        Ok(n) => n as i64,
+        Err(e) => -e,
+    }
+}
