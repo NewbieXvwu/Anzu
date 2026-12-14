@@ -41,7 +41,10 @@ gh variable delete ANZU_MAC_RUNNER               # self-hosted runners
 
 Each runner is an Apple silicon Mac registered to this repository with the
 extra label `anzu-mac`, running as its own user. Besides the GitHub Actions
-runner it needs Xcode command line tools, `rustup`, Python 3, CMake, Ninja,
-ccache, a JDK, and the Android SDK build-tools (`d8`), with `ANDROID_HOME`
-set in the runner's `.env` file. Several runners may share one Mac; each has
-its own work directory.
+runner it needs Xcode command line tools, `rustup`, Python 3.12 or newer
+(the system `/usr/bin/python3` is too old), CMake, Ninja, ccache and the
+Android SDK build-tools (`d8`); `actions/setup-java` brings the JDK. A runner
+service does not read shell profiles, so its `.env` file sets `PATH` (with
+`~/.cargo/bin` and `/opt/homebrew/bin` before the system directories) and
+`ANDROID_HOME`; restart the service after changing it. Several runners may
+share one Mac; each has its own work directory.
