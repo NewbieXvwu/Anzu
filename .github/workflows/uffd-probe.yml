@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runs experiments/uffd-probe on arm64 macOS and, as the control, arm64 Linux.
+name: uffd probe
+
+on:
+  pull_request:
+    paths:
+      - experiments/uffd-probe/**
+      - .github/workflows/uffd-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, xcode-27, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p anzu-uffd-probe
+      - name: Probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -o pipefail
+          ./target/release/uffd-probe | tee probe.md
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f probe.md ]; then cat probe.md >> "$GITHUB_STEP_SUMMARY"; fi
