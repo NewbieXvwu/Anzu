@@ -142,6 +142,10 @@ impl PropSock {
         }
     }
 
+    pub fn is_connected(&self) -> bool {
+        !matches!(*self.state.lock().unwrap(), State::Unconnected)
+    }
+
     pub fn close(&self) {
         self.queue.close();
     }
@@ -265,6 +269,9 @@ fn read_msghdr(addr: u64) -> Result<MsgHdr, i64> {
 }
 
 fn send_iovecs(p: &PropSock, vecs: &[(u64, usize)]) -> i64 {
+    if !p.is_connected() {
+        return -ENOTCONN;
+    }
     let mut bytes = Vec::new();
     for &(base, len) in vecs {
         if len == 0 {
@@ -296,6 +303,9 @@ fn send_iovecs(p: &PropSock, vecs: &[(u64, usize)]) -> i64 {
 }
 
 fn recv_iovecs(p: &PropSock, vecs: &[(u64, usize)]) -> Result<usize, i64> {
+    if !p.is_connected() {
+        return Err(ENOTCONN);
+    }
     let mut total = 0usize;
     let mut had_nonempty = false;
     for &(base, len) in vecs {
@@ -418,13 +428,7 @@ pub(super) fn connect(a: [u64; 6]) -> i64 {
     }
 }
 
-/// `sendto(fd, buf, len, flags, dest, dest_len)`; a connected stream takes
-/// no destination.
-pub(super) fn sendto(a: [u64; 6]) -> i64 {
-    let (_f, p) = match sock(a[0]) {
-        Ok(s) => s,
-        Err(e) => return -e,
-    };
+fn sendto_sock(p: &PropSock, a: [u64; 6]) -> i64 {
     if a[4] != 0 {
         if a[5] > MAX_SOCK_ADDR as u64 {
             return -EINVAL;
@@ -439,6 +443,9 @@ pub(super) fn sendto(a: [u64; 6]) -> i64 {
     }
     if (a[2] as i64) < 0 {
         return -EINVAL;
+    }
+    if !p.is_connected() {
+        return -ENOTCONN;
     }
     if a[2] == 0 {
         return result(p.send(&[]));
@@ -455,15 +462,22 @@ pub(super) fn sendto(a: [u64; 6]) -> i64 {
     result(p.send(&tmp[..got]))
 }
 
-/// `recvfrom(fd, buf, len, flags, src, src_len)`. The peer has no name,
-/// so a source is reported as an unnamed `AF_UNIX` address.
-pub(super) fn recvfrom(a: [u64; 6]) -> i64 {
+/// `sendto(fd, buf, len, flags, dest, dest_len)`; a connected stream takes
+/// no destination.
+pub(super) fn sendto(a: [u64; 6]) -> i64 {
     let (_f, p) = match sock(a[0]) {
         Ok(s) => s,
         Err(e) => return -e,
     };
+    sendto_sock(&p, a)
+}
+
+fn recvfrom_sock(p: &PropSock, a: [u64; 6]) -> i64 {
     if (a[2] as i64) < 0 {
         return -EINVAL;
+    }
+    if !p.is_connected() {
+        return -ENOTCONN;
     }
     let written = if a[2] > 0 {
         let max = match guest::io_len(a[1], a[2], true) {
@@ -498,13 +512,18 @@ pub(super) fn recvfrom(a: [u64; 6]) -> i64 {
     written as i64
 }
 
-/// `sendmsg(fd, msg, flags)`.
-pub(super) fn sendmsg(a: [u64; 6]) -> i64 {
+/// `recvfrom(fd, buf, len, flags, src, src_len)`. The peer has no name,
+/// so a source is reported as an unnamed `AF_UNIX` address.
+pub(super) fn recvfrom(a: [u64; 6]) -> i64 {
     let (_f, p) = match sock(a[0]) {
         Ok(s) => s,
         Err(e) => return -e,
     };
-    let hdr = match read_msghdr(a[1]) {
+    recvfrom_sock(&p, a)
+}
+
+fn sendmsg_sock(p: &PropSock, msg_addr: u64) -> i64 {
+    let hdr = match read_msghdr(msg_addr) {
         Ok(h) => h,
         Err(e) => return -e,
     };
@@ -533,16 +552,20 @@ pub(super) fn sendmsg(a: [u64; 6]) -> i64 {
     if hdr.msg_name != 0 && hdr.msg_namelen > 0 {
         return -EISCONN;
     }
-    send_iovecs(&p, &vecs)
+    send_iovecs(p, &vecs)
 }
 
-/// `recvmsg(fd, msg, flags)`.
-pub(super) fn recvmsg(a: [u64; 6]) -> i64 {
+/// `sendmsg(fd, msg, flags)`.
+pub(super) fn sendmsg(a: [u64; 6]) -> i64 {
     let (_f, p) = match sock(a[0]) {
         Ok(s) => s,
         Err(e) => return -e,
     };
-    let hdr = match read_msghdr(a[1]) {
+    sendmsg_sock(&p, a[1])
+}
+
+fn recvmsg_sock(p: &PropSock, msg_addr: u64) -> i64 {
+    let hdr = match read_msghdr(msg_addr) {
         Ok(h) => h,
         Err(e) => return -e,
     };
@@ -550,7 +573,7 @@ pub(super) fn recvmsg(a: [u64; 6]) -> i64 {
         Ok(v) => v,
         Err(e) => return -e,
     };
-    let total = match recv_iovecs(&p, &vecs) {
+    let total = match recv_iovecs(p, &vecs) {
         Ok(n) => n,
         Err(e) => return -e,
     };
@@ -559,16 +582,25 @@ pub(super) fn recvmsg(a: [u64; 6]) -> i64 {
         {
             return -EFAULT;
         }
-        if guest::write(a[1] + 8, &2u32.to_ne_bytes()) != 4 {
+        if guest::write(msg_addr + 8, &2u32.to_ne_bytes()) != 4 {
             return -EFAULT;
         }
     }
-    if guest::write(a[1] + 40, &0u64.to_ne_bytes()) != 8
-        || guest::write(a[1] + 48, &0i32.to_ne_bytes()) != 4
+    if guest::write(msg_addr + 40, &0u64.to_ne_bytes()) != 8
+        || guest::write(msg_addr + 48, &0i32.to_ne_bytes()) != 4
     {
         return -EFAULT;
     }
     total as i64
+}
+
+/// `recvmsg(fd, msg, flags)`.
+pub(super) fn recvmsg(a: [u64; 6]) -> i64 {
+    let (_f, p) = match sock(a[0]) {
+        Ok(s) => s,
+        Err(e) => return -e,
+    };
+    recvmsg_sock(&p, a[1])
 }
 
 #[cfg(test)]
@@ -634,6 +666,50 @@ mod tests {
         assert_eq!(recv_iovecs(&sock, &[(good, 4), (guard, 4)]), Ok(4));
         assert_eq!(guest::read(good, &mut out), 4);
         assert_eq!(&out, b"WXYZ");
+
+        // Connected sendto / recvfrom / sendmsg / recvmsg fault and partial checks.
+        assert_eq!(sendto_sock(&sock, [0, guard, 4, 0, 0, 0]), -EFAULT);
+        assert_eq!(sendto_sock(&sock, [0, good, 4, 0, guard, 16]), -EISCONN);
+        *sock.state.lock().unwrap() = State::Sending(Vec::new());
+        assert_eq!(sendto_sock(&sock, [0, guard, 4, 0, 0, 0]), -EFAULT);
+        assert_eq!(sendto_sock(&sock, [0, good, 4, 0, guard, 16]), -EFAULT);
+        assert_eq!(sendto_sock(&sock, [0, guard - 2, 4, 0, 0, 0]), 2);
+
+        *sock.state.lock().unwrap() = State::Answered(b"abcdefgh".to_vec());
+        assert_eq!(recvfrom_sock(&sock, [0, guard, 4, 0, 0, 0]), -EFAULT);
+        let mut sl = 16u32;
+        assert_eq!(
+            recvfrom_sock(&sock, [0, good, 4, 0, guard, (&raw mut sl) as u64]),
+            -EFAULT
+        );
+        assert_eq!(
+            recvfrom_sock(&sock, [0, good, 4, 0, good + 64, guard]),
+            -EFAULT
+        );
+
+        let mut msg = [0u8; 56];
+        let mut iov = [[good, 4], [guard, 4]];
+        msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+        msg[24..32].copy_from_slice(&2u64.to_ne_bytes());
+        *sock.state.lock().unwrap() = State::Sending(Vec::new());
+        assert_eq!(sendmsg_sock(&sock, guard), -EFAULT);
+        assert_eq!(sendmsg_sock(&sock, msg.as_ptr() as u64), 4);
+        msg[0..8].copy_from_slice(&guard.to_ne_bytes());
+        msg[8..12].copy_from_slice(&16u32.to_ne_bytes());
+        assert_eq!(sendmsg_sock(&sock, msg.as_ptr() as u64), -EFAULT);
+        msg[0..12].fill(0);
+        msg[32..40].copy_from_slice(&guard.to_ne_bytes());
+        msg[40..48].copy_from_slice(&16u64.to_ne_bytes());
+        assert_eq!(sendmsg_sock(&sock, msg.as_ptr() as u64), -EFAULT);
+
+        msg[32..48].fill(0);
+        *sock.state.lock().unwrap() = State::Answered(b"12345678".to_vec());
+        assert_eq!(recvmsg_sock(&sock, msg.as_ptr() as u64), 4);
+        assert_eq!(guest::read(good, &mut out), 4);
+        assert_eq!(&out, b"1234");
+        iov[0][0] = guard;
+        msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+        assert_eq!(recvmsg_sock(&sock, msg.as_ptr() as u64), -EFAULT);
 
         // SAFETY: release our two pages.
         unsafe { libc::munmap(base, 2 * page) };

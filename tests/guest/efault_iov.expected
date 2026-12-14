@@ -31,10 +31,8 @@ pwritev good then bad: ok
 pwritev split page: ok
 file contents: ok
 connect bad addr: ok
-sendto bad buf: ok
+sendto unconnected bad buf: ok
 sendto bad dest: ok
-recvfrom bad buf: ok
-recvfrom ro buf: ok
 sendmsg bad msg: ok
 recvmsg bad msg: ok
 sendmsg iovlen=1025: ok
@@ -45,6 +43,4 @@ sendmsg len overflow: ok
 recvmsg len overflow: ok
 sendmsg bad msg_name: ok
 sendmsg bad msg_control: ok
-sendmsg bad iov_base: ok
-recvmsg bad iov_base: ok
-recvmsg ro iov_base: ok
+sendmsg unconnected bad iov_base: ok

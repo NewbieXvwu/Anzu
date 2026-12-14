@@ -107,10 +107,8 @@ int main(void) {
     if (s < 0) return 2;
 
     check("connect bad addr", ERR(connect(s, (const struct sockaddr *)bad, sizeof(struct sockaddr_un)), EFAULT));
-    check("sendto bad buf", ERR(sendto(s, bad, 4, MSG_NOSIGNAL, NULL, 0), EFAULT));
+    check("sendto unconnected bad buf", ERR(sendto(s, bad, 4, MSG_NOSIGNAL, NULL, 0), ENOTCONN));
     check("sendto bad dest", ERR(sendto(s, p, 4, MSG_NOSIGNAL, (const struct sockaddr *)bad, 16), EFAULT));
-    check("recvfrom bad buf", ERR(recvfrom(s, bad, 4, 0, NULL, 0), EFAULT));
-    check("recvfrom ro buf", ERR(recvfrom(s, ro, 4, 0, NULL, 0), EFAULT));
 
     check("sendmsg bad msg", ERR(sendmsg(s, (const struct msghdr *)bad, MSG_NOSIGNAL), EFAULT));
     check("recvmsg bad msg", ERR(recvmsg(s, (struct msghdr *)bad, 0), EFAULT));
@@ -146,13 +144,7 @@ int main(void) {
     struct iovec sb = { bad, 4 };
     m.msg_iov = &sb;
     m.msg_iovlen = 1;
-    check("sendmsg bad iov_base", ERR(sendmsg(s, &m, MSG_NOSIGNAL), EFAULT));
-    check("recvmsg bad iov_base", ERR(recvmsg(s, &m, 0), EFAULT));
-
-    struct iovec sr = { ro, 4 };
-    m.msg_iov = &sr;
-    m.msg_iovlen = 1;
-    check("recvmsg ro iov_base", ERR(recvmsg(s, &m, 0), EFAULT));
+    check("sendmsg unconnected bad iov_base", ERR(sendmsg(s, &m, MSG_NOSIGNAL), ENOTCONN));
 
     close(s);
     return failures != 0;
