@@ -1,0 +1,20 @@
+[package]
+name = "anzu-imagefs"
+description = "Read-only ext4 and EROFS partition image backends exposing files, metadata and xattrs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anzu-abi.workspace = true
+erofs-rs.workspace = true
+ext4-view.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -66,6 +66,7 @@ interpreter.
 | `crates/abi` (`anzu-abi`) | The arm64 Linux user ABI: syscall numbers now, structures as the runtime needs them. Host-neutral. |
 | `crates/elf` (`anzu-elf`) | Reads Android ELF files and finds what the translator must rewrite. Host-neutral. |
 | `crates/image` (`anzu-image`) | Writes and reads translated images, arm64 Mach-O bundles ([loader](loader.md)). Host-neutral. |
+| `crates/imagefs` (`anzu-imagefs`) | Read-only ext4 and EROFS partition image backends exposing files, metadata and xattrs. Host-neutral. |
 | `crates/binder` (`anzu-binder`) | Binder's `/dev/binder` without a kernel driver: the protocol (commands, returns, transaction objects, `ioctl`s) and a `Device` that routes it between processes over `rsbinder-broker`. Host-neutral. |
 | `crates/translate` (`anzu-translate`) | Turns an ELF executable into an image: rewrites `svc` and `tpidr_el0` access into stubs. Host-neutral. |
 | `crates/runtime` (`anzu-runtime`) | Loads an image and answers its system calls; the Darwin backend sits behind `cfg(target_vendor = "apple")`. |
