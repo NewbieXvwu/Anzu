@@ -4,8 +4,9 @@
 //! `fchdir` and `/proc/self/fd`. `/proc/self` and `/proc/thread-self` are
 //! synthetic: `exe`, `fd` and `attr/current`, the SELinux context.
 //! `/dev/kmsg` opened for writing is the runtime's standard error,
-//! `/proc/sys/kernel/random/boot_id` a UUID made for the run, and
-//! `/sys/fs/selinux` a permissive selinuxfs.
+//! `/proc/sys/kernel/random/boot_id` a UUID made for the run,
+//! `/sys/fs/selinux` a permissive selinuxfs and `/dev/__properties__` the
+//! system properties ([`super::props`]).
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -104,6 +105,8 @@ enum Target {
     Text(Vec<u8>),
     /// A binder device file.
     Device,
+    /// A file of `/dev/__properties__` ([`super::props`]), by name.
+    Prop(&'static str),
 }
 
 /// Where libselinux looks for selinuxfs.
@@ -166,6 +169,11 @@ impl Fs {
         let g = crate::vfs::normalize(&base, path);
         if super::binder::is_device(&g) {
             return Ok(Target::Device);
+        }
+        match super::props::lookup(&g) {
+            Some(Some(name)) => return Ok(Target::Prop(name)),
+            Some(None) => return Ok(Target::Dir),
+            None => {}
         }
         if g == "/proc/sys/kernel/random/boot_id" {
             return Ok(Target::Text(boot_id()));
@@ -306,6 +314,9 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::Dir) => return -EACCES,
             Ok(Target::Text(t)) => return open_text(&t, f),
             Ok(Target::Device) => return super::binder::open(&path, f),
+            Ok(Target::Prop(name)) => {
+                return super::props::open(name, f);
+            }
             Err(e) => return -e,
         };
         let host = f & !libc::O_CLOEXEC | libc::O_CLOEXEC;
@@ -443,6 +454,7 @@ pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
             s.st_nlink = 1;
             0
         }
+        Ok(Target::Prop(name)) => super::props::stat(name, &mut s),
         Err(e) => -e,
     });
     if r == 0 {
@@ -477,7 +489,9 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     }
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
-        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) => Err(EINVAL),
+        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) | Ok(Target::Prop(_)) => {
+            Err(EINVAL)
+        }
         Ok(Target::File(r)) => std::fs::read_link(&r.host)
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(|e| {

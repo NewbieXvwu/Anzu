@@ -1,2 +1,6 @@
 $ /system/bin/sh -c 'PATH=/system/bin; servicemanager & sleep 2; kill $!; wait $!; echo "servicemanager $?"'
 servicemanager 143
+$ /system/bin/getprop ro.build.version.sdk
+37
+$ /system/bin/getprop no.such.property fallback
+fallback
