@@ -72,6 +72,7 @@ pub struct Translation {
     pub elf: Vec<u8>,
     pub info: Info,
     pub stats: Stats,
+    pub scan: Scan,
 }
 
 fn page_down(v: u64) -> u64 {
@@ -236,6 +237,118 @@ fn vm_prot(flags: u32) -> u32 {
     p
 }
 
+/// Counts only words that would otherwise have been rewritten.
+#[derive(Default)]
+pub struct Scan {
+    pub mapped_data: u64,
+    pub literal: u64,
+    pub unknown: u64,
+    pub max_distance: u64,
+    pub first_distance: Option<u64>,
+}
+
+fn candidate(w: u32) -> bool {
+    insn::svc(w).is_some() || a64::is_tpidr_el0_access(w)
+}
+
+/// Decode integer, sign-extending and SIMD literal loads. PRFM has no data.
+fn literal(pc: u64, w: u32) -> Option<(u64, u64)> {
+    if w & 0x3b00_0000 != 0x1800_0000 {
+        return None;
+    }
+    let size = match (w >> 30, w & (1 << 26) != 0) {
+        (0, _) | (2, false) => 4,
+        (1, _) => 8,
+        (2, true) => 16,
+        _ => return None,
+    };
+    let offset = ((w << 8) as i32 >> 11) as i64;
+    Some((pc.wrapping_add_signed(offset), size))
+}
+
+/// Split scan ranges before both the rewrite pass and its postcondition.
+fn instructions(
+    file: &ElfFile64<Endianness>,
+    guest: &mut Guest,
+    ranges: Vec<(u64, u64)>,
+    scan: &mut Scan,
+) -> Vec<(u64, u64)> {
+    use object::ObjectSymbol;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut maps = BTreeMap::new();
+    for sym in file.symbols() {
+        let (Some(index), Ok(name)) = (sym.section_index(), sym.name()) else {
+            continue;
+        };
+        let code = match name.split('.').next() {
+            Some("$x") => true,
+            Some("$d") => false,
+            _ => continue,
+        };
+        if let Ok(section) = file.section_by_index(index) {
+            maps.entry(section.address())
+                .or_insert_with(BTreeMap::new)
+                .insert(sym.address(), code);
+        }
+    }
+    let mut out = Vec::new();
+    for (start, size) in ranges {
+        let end = start + size;
+        let mut spans = Vec::new();
+        let mut cursor = start;
+        if let Some(map) = maps.get(&start) {
+            let mut state = None;
+            for (&at, &code) in map.range(start..end) {
+                spans.push((cursor, at, state));
+                state = Some(code);
+                cursor = at;
+            }
+            spans.push((cursor, end, state));
+        } else {
+            // Stripped executable sections default to code. A literal
+            // reference covers every word of the operand, even backwards.
+            let mut data = BTreeSet::new();
+            for pc in (start..end).step_by(4) {
+                if let Some((addr, len)) = guest.word(pc).and_then(|w| literal(pc, w))
+                    && addr >= start
+                    && addr < end
+                {
+                    data.extend((addr..addr.saturating_add(len).min(end)).step_by(4));
+                }
+            }
+            for addr in data {
+                spans.push((cursor, addr, Some(true)));
+                cursor = (addr + 4).min(end);
+                spans.push((addr, cursor, Some(false)));
+            }
+            spans.push((cursor, end, Some(true)));
+        }
+        for (lo, hi, state) in spans {
+            let lo = lo.next_multiple_of(4);
+            if lo >= hi {
+                continue;
+            }
+            if state == Some(true) {
+                out.push((lo, hi - lo));
+            } else {
+                let count = (lo..hi)
+                    .step_by(4)
+                    .filter(|&v| guest.word(v).is_some_and(candidate))
+                    .count() as u64;
+                if state.is_none() {
+                    scan.unknown += count;
+                } else if maps.contains_key(&start) {
+                    scan.mapped_data += count;
+                } else {
+                    scan.literal += count;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Translates the ELF file in `data`.
 pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     let file = ElfFile64::<Endianness>::parse(data)?;
@@ -358,6 +471,9 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             .to_vec();
         guest.segments.push((l, bytes));
     }
+
+    let mut scan = Scan::default();
+    let code = instructions(&file, &mut guest, code, &mut scan);
 
     // The stub segment goes after the last load segment and after the end
     // of the file, at the address its file offset implies: memory and file
@@ -597,6 +713,7 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         elf: elf_out,
         info,
         stats,
+        scan,
     })
 }
 
@@ -777,6 +894,7 @@ mod tests {
             CODE[2],     // high half looks like mrs
         ];
         let t = translate(&exec_with_code(&code), TpMode::Stub).unwrap();
+        assert_eq!(t.scan.literal, 2);
         assert_eq!(words_at(&t.elf, CODE_AT, code.len()), code);
         let image = anzu_image::read(&t.image).unwrap();
         let start = image.segments[0].fileoff + CODE_AT;
@@ -816,6 +934,7 @@ mod tests {
         f[0x156] = 1;
         f[0x180..0x189].copy_from_slice(b"\0$d.1\0$x\0");
         let t = translate(&f, TpMode::Stub).unwrap();
+        assert_eq!((t.scan.mapped_data, t.scan.unknown), (2, 1));
         assert_eq!(t.stats.svc, 1);
         assert_eq!(t.stats.tpidr_reads, 0);
         assert_eq!(words_at(&t.elf, CODE_AT, 3), [CODE[1], CODE[1], CODE[2]]);
