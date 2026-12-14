@@ -49,7 +49,7 @@ interpreter.
 - **Address space.** One host address space holds every guest process.
   Guest pointers are host pointers; isolation between guest processes is
   logical (per-process fd tables, credentials, address ranges), not enforced
-  by hardware.
+  by hardware. The process model is designed in [processes](processes.md).
 - **System calls.** The runtime implements the arm64 Linux syscall ABI with
   Linux's numbers and errno values, as bionic's UAPI headers define them
   (`crates/abi`). A translated `svc` arrives as a call with the guest's
