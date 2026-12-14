@@ -7,12 +7,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anzu_interp::sysreg::{
-    CTR_EL0, ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64MMFR2_EL1, ID_AA64PFR0_EL1, MIDR_EL1,
-    PstateImm, SVCR, TCO, TPIDR2_EL0,
+    CTR_EL0, ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64ISAR2_EL1, ID_AA64MMFR2_EL1,
+    ID_AA64PFR0_EL1, MIDR_EL1, PstateImm, SVCR, TCO, TPIDR2_EL0,
 };
 use anzu_interp::{
-    CpuState, DefaultSysRegs, Exit, Features, HostMemory, INTERP_FEATURES, INTERP_ID_REGS,
-    Interpreter, SysRegHandler,
+    AtomicSize, CacheOp, CpuState, DefaultSysRegs, Exit, Features, HostMemory, INTERP_FEATURES,
+    INTERP_ID_REGS, Interpreter, MemOrder, Memory, SysRegHandler,
 };
 
 #[repr(C, align(64))]
@@ -378,6 +378,9 @@ fn exported_features_and_id_regs_agree() {
     assert!(INTERP_FEATURES.contains(Features::USCAT));
     assert!(INTERP_FEATURES.contains(Features::I8MM));
     assert!(INTERP_FEATURES.contains(Features::BF16));
+    assert!(INTERP_FEATURES.contains(Features::CSSC));
+    assert!(INTERP_FEATURES.contains(Features::HBC));
+    assert!(INTERP_FEATURES.contains(Features::WFXT));
 
     let mut sysregs = DefaultSysRegs::default();
     assert_eq!(sysregs.read(MIDR_EL1), Some(INTERP_ID_REGS.midr_el1));
@@ -394,7 +397,278 @@ fn exported_features_and_id_regs_agree() {
         Some(INTERP_ID_REGS.id_aa64isar1_el1)
     );
     assert_eq!(
+        sysregs.read(ID_AA64ISAR2_EL1),
+        Some(INTERP_ID_REGS.id_aa64isar2_el1)
+    );
+    assert_eq!(
         sysregs.read(ID_AA64MMFR2_EL1),
         Some(INTERP_ID_REGS.id_aa64mmfr2_el1)
     );
+}
+
+#[test]
+fn cssc_unary_and_minmax_register_and_immediate() {
+    let mut mem = unsafe { HostMemory::new() };
+    let mut sysregs = DefaultSysRegs::default();
+
+    // 1-source: CTZ (0b000110), CNT (0b000111), ABS (0b001000).
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[1] = 0xFFFF_FFFF_8000_0000; // low 32 bits = i32::MIN
+    assert_eq!(cpu.step_insn(0x5AC0_2020, &mut mem, &mut sysregs), None); // abs w0, w1
+    assert_eq!(cpu.x()[0], 0x8000_0000); // zero-extended i32::MIN
+
+    cpu.x_mut()[1] = i64::MIN as u64;
+    assert_eq!(cpu.step_insn(0xDAC0_2020, &mut mem, &mut sysregs), None); // abs x0, x1
+    assert_eq!(cpu.x()[0], i64::MIN as u64);
+
+    cpu.x_mut()[1] = (-42i64) as u64;
+    assert_eq!(cpu.step_insn(0xDAC0_2020, &mut mem, &mut sysregs), None); // abs x0, x1
+    assert_eq!(cpu.x()[0], 42);
+
+    cpu.x_mut()[1] = 0xFFFF_FFFF_0000_00F0; // low 32 bits popcnt = 4
+    assert_eq!(cpu.step_insn(0x5AC0_1C20, &mut mem, &mut sysregs), None); // cnt w0, w1
+    assert_eq!(cpu.x()[0], 4);
+    assert_eq!(cpu.step_insn(0xDAC0_1C20, &mut mem, &mut sysregs), None); // cnt x0, x1
+    assert_eq!(cpu.x()[0], 36);
+
+    cpu.x_mut()[1] = 0x0001_0000_0000_0000; // low 32 bits == 0 -> ctz32 = 32, ctz64 = 48
+    assert_eq!(cpu.step_insn(0x5AC0_1820, &mut mem, &mut sysregs), None); // ctz w0, w1
+    assert_eq!(cpu.x()[0], 32);
+    assert_eq!(cpu.step_insn(0xDAC0_1820, &mut mem, &mut sysregs), None); // ctz x0, x1
+    assert_eq!(cpu.x()[0], 48);
+    assert_eq!(cpu.step_insn(0xDAC0_1BE0, &mut mem, &mut sysregs), None); // ctz x0, xzr
+    assert_eq!(cpu.x()[0], 64);
+
+    // 2-source register: SMAX, UMAX, SMIN, UMIN (32- and 64-bit).
+    cpu.x_mut()[1] = 0xFFFF_FFFF_FFFF_FF9C; // -100 as i64 and i32
+    cpu.x_mut()[2] = 5;
+    assert_eq!(cpu.step_insn(0x1AC2_6020, &mut mem, &mut sysregs), None); // smax w0, w1, w2
+    assert_eq!(cpu.x()[0], 5);
+    assert_eq!(cpu.step_insn(0x1AC2_6420, &mut mem, &mut sysregs), None); // umax w0, w1, w2
+    assert_eq!(cpu.x()[0], 0xFFFF_FF9C);
+    assert_eq!(cpu.step_insn(0x9AC2_6820, &mut mem, &mut sysregs), None); // smin x0, x1, x2
+    assert_eq!(cpu.x()[0], (-100i64) as u64);
+    assert_eq!(cpu.step_insn(0x9AC2_6C20, &mut mem, &mut sysregs), None); // umin x0, x1, x2
+    assert_eq!(cpu.x()[0], 5);
+
+    // Immediate: SMAX/SMIN signed imm8 (-128..=127), UMAX/UMIN unsigned imm8 (0..=255).
+    cpu.x_mut()[1] = 0xDEAD_BEEF_FFFF_FF00; // low 32 = -256
+    assert_eq!(cpu.step_insn(0x11C2_0020, &mut mem, &mut sysregs), None); // smax w0, w1, #-128
+    assert_eq!(cpu.x()[0], (-128i32 as u32) as u64);
+    cpu.x_mut()[1] = (-200i64) as u64;
+    assert_eq!(cpu.step_insn(0x91C3_FC20, &mut mem, &mut sysregs), None); // smax x0, x1, #-1
+    assert_eq!(cpu.x()[0], (-1i64) as u64);
+    cpu.x_mut()[1] = 10;
+    assert_eq!(cpu.step_insn(0x91C7_FC20, &mut mem, &mut sysregs), None); // umax x0, x1, #255
+    assert_eq!(cpu.x()[0], 255);
+    cpu.x_mut()[1] = 500;
+    assert_eq!(cpu.step_insn(0x11C9_FC20, &mut mem, &mut sysregs), None); // smin w0, w1, #127
+    assert_eq!(cpu.x()[0], 127);
+    assert_eq!(cpu.step_insn(0x91CF_FC20, &mut mem, &mut sysregs), None); // umin x0, x1, #255
+    assert_eq!(cpu.x()[0], 255);
+
+    // Reserved encodings in DP-imm 0b011 (ADDG/SUBG MTE, bit22=0 or bit20=1) stay Undefined.
+    for bad in [0x9180_0020u32, 0xD180_0020, 0x91D0_0020] {
+        let mut c = Interpreter::new(0x1000, 0x2000);
+        assert_eq!(
+            c.step_insn(bad, &mut mem, &mut sysregs),
+            Some(Exit::Undefined {
+                pc: 0x1000,
+                insn: bad
+            })
+        );
+    }
+}
+
+#[test]
+fn hbc_bc_cond_and_wfxt_instructions() {
+    let mut mem = unsafe { HostMemory::new() };
+    let mut sysregs = DefaultSysRegs::default();
+
+    // BC.EQ #16 (0x5400_0090) and BC.NE #16 (0x5400_0091)
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.set_nzcv(0x4000_0000); // Z = 1
+    assert_eq!(cpu.step_insn(0x5400_0090, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.pc(), 0x1010);
+    assert_eq!(cpu.step_insn(0x5400_0091, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.pc(), 0x1014);
+
+    // WFET XZR / WFET X0 / WFIT XZR / WFIT X1 advance PC without touching state.
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[0] = u64::MAX;
+    cpu.x_mut()[1] = 12345;
+    cpu.set_nzcv(0xF000_0000);
+    let before = cpu.state();
+    for (idx, insn) in [0xD503_101Fu32, 0xD503_1000, 0xD503_103F, 0xD503_1021]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(cpu.step_insn(insn, &mut mem, &mut sysregs), None);
+        assert_eq!(cpu.pc(), 0x1000 + 4 * (idx as u64 + 1));
+        assert_eq!(cpu.x(), &before.x);
+        assert_eq!(cpu.nzcv(), before.nzcv);
+    }
+}
+
+#[test]
+fn dpb_and_dpb2_invoke_host_cache_maintenance_and_fault_on_null() {
+    struct LogMem(std::cell::RefCell<Vec<(u64, CacheOp)>>);
+    impl Memory for LogMem {
+        fn read(&self, _addr: u64, _buf: &mut [u8]) -> Result<(), u64> {
+            Ok(())
+        }
+        fn write(&mut self, _addr: u64, _data: &[u8]) -> Result<(), u64> {
+            Ok(())
+        }
+        fn cache_op(&self, addr: u64, op: CacheOp) -> Result<(), u64> {
+            self.0.borrow_mut().push((addr, op));
+            Ok(())
+        }
+    }
+    let mut rec = LogMem(std::cell::RefCell::new(Vec::new()));
+    let mut sysregs = DefaultSysRegs::default();
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[0] = 0x1234_5000;
+    assert_eq!(cpu.step_insn(0xD50B_7C20, &mut rec, &mut sysregs), None); // dc cvap, x0
+    assert_eq!(cpu.step_insn(0xD50B_7D20, &mut rec, &mut sysregs), None); // dc cvadp, x0
+    assert_eq!(
+        *rec.0.borrow(),
+        vec![
+            (0x1234_5000, CacheOp::DataCleanPop),
+            (0x1234_5000, CacheOp::DataCleanPodp),
+        ]
+    );
+
+    // HostMemory executes valid cache-line ops cleanly and rejects NULL.
+    let mut buf = AlignedBuf::new();
+    let mut host = unsafe { HostMemory::new() };
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[0] = std::ptr::from_mut(buf.as_mut()) as u64;
+    assert_eq!(cpu.step_insn(0xD50B_7C20, &mut host, &mut sysregs), None);
+    assert_eq!(cpu.step_insn(0xD50B_7D20, &mut host, &mut sysregs), None);
+    cpu.x_mut()[0] = 0;
+    assert_eq!(
+        cpu.step_insn(0xD50B_7C20, &mut host, &mut sysregs),
+        Some(Exit::Fault {
+            addr: 0,
+            write: false,
+            misaligned: false,
+        })
+    );
+}
+
+#[test]
+fn lse2_aligned_ldp_stp_single_copy_atomic_uses_host_atomics_without_tearing() {
+    // 1. Verify Memory::atomic_load / atomic_store (AtomicSize::U128) is invoked
+    //    when LDP/STP hits a 16-byte-aligned address.
+    #[repr(C, align(16))]
+    struct PairMem {
+        buf: [u8; 32],
+        loads: std::cell::Cell<usize>,
+        stores: usize,
+    }
+    impl Memory for PairMem {
+        fn read(&self, _addr: u64, _buf: &mut [u8]) -> Result<(), u64> {
+            panic!("expected 16-byte atomic_load, got non-atomic read");
+        }
+        fn write(&mut self, _addr: u64, _data: &[u8]) -> Result<(), u64> {
+            panic!("expected 16-byte atomic_store, got non-atomic write");
+        }
+        fn atomic_load(&self, addr: u64, size: AtomicSize, _order: MemOrder) -> Result<u128, u64> {
+            assert_eq!(size, AtomicSize::U128);
+            assert_eq!(addr, 0x2000);
+            self.loads.set(self.loads.get() + 1);
+            Ok(u128::from_le_bytes(self.buf[..16].try_into().unwrap()))
+        }
+        fn atomic_store(
+            &mut self,
+            addr: u64,
+            size: AtomicSize,
+            value: u128,
+            _order: MemOrder,
+        ) -> Result<(), u64> {
+            assert_eq!(size, AtomicSize::U128);
+            assert_eq!(addr, 0x2000);
+            self.stores += 1;
+            self.buf[..16].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+    }
+
+    let mut mem = PairMem {
+        buf: [0; 32],
+        loads: std::cell::Cell::new(0),
+        stores: 0,
+    };
+    let mut sysregs = DefaultSysRegs::default();
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[0] = 0x1111_2222_3333_4444;
+    cpu.x_mut()[1] = 0x5555_6666_7777_8888;
+    cpu.x_mut()[2] = 0x2000;
+    assert_eq!(cpu.step_insn(0xA900_0440, &mut mem, &mut sysregs), None); // stp x0, x1, [x2]
+    assert_eq!(mem.stores, 1);
+    assert_eq!(cpu.step_insn(0xA940_1043, &mut mem, &mut sysregs), None); // ldp x3, x4, [x2]
+    assert_eq!(mem.loads.get(), 1);
+    assert_eq!(cpu.x()[3], 0x1111_2222_3333_4444);
+    assert_eq!(cpu.x()[4], 0x5555_6666_7777_8888);
+
+    // 2. Multi-threaded tear-freedom: a native thread alternates writing two
+    //    16-byte patterns via HostMemory::atomic_store(U128) while the
+    //    interpreter executes `stp`/`ldp` concurrently at the same 16-byte
+    //    aligned address; neither thread may ever observe a torn pair.
+    #[repr(C, align(16))]
+    struct SharedPair {
+        val: std::cell::UnsafeCell<u128>,
+    }
+    unsafe impl Sync for SharedPair {}
+    let shared = Box::new(SharedPair {
+        val: std::cell::UnsafeCell::new(0),
+    });
+    let addr = shared.val.get() as u64;
+    const PAT_A: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+    const PAT_B: u64 = 0x5555_5555_5555_5555;
+    let done = std::sync::atomic::AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut host = unsafe { HostMemory::new() };
+            for i in 0..20_000u64 {
+                let half = if i & 1 == 0 { PAT_A } else { PAT_B };
+                let both = u128::from(half) | (u128::from(half) << 64);
+                host.atomic_store(addr, AtomicSize::U128, both, MemOrder::Relaxed)
+                    .unwrap();
+                let seen = host
+                    .atomic_load(addr, AtomicSize::U128, MemOrder::Relaxed)
+                    .unwrap();
+                let lo = seen as u64;
+                let hi = (seen >> 64) as u64;
+                assert_eq!(
+                    lo, hi,
+                    "native reader saw torn 16-byte pair: {lo:#x} vs {hi:#x}"
+                );
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        let mut interp_mem = unsafe { HostMemory::new() };
+        let mut sr = DefaultSysRegs::default();
+        let mut c = Interpreter::new(0x1000, 0x2000);
+        c.x_mut()[2] = addr;
+        let mut i = 0u64;
+        while !done.load(Ordering::Acquire) {
+            let half = if i & 1 == 0 { PAT_A } else { PAT_B };
+            c.x_mut()[0] = half;
+            c.x_mut()[1] = half;
+            assert_eq!(c.step_insn(0xA900_0440, &mut interp_mem, &mut sr), None);
+            assert_eq!(c.step_insn(0xA940_1043, &mut interp_mem, &mut sr), None);
+            assert_eq!(
+                c.x()[3],
+                c.x()[4],
+                "interpreter LDP saw torn 16-byte pair: {:#x} vs {:#x}",
+                c.x()[3],
+                c.x()[4]
+            );
+            i += 1;
+        }
+    });
 }

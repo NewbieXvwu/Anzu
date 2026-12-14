@@ -18,7 +18,7 @@ pub mod sysreg;
 
 pub use dispatch::{BlockCache, Dispatcher, run_until_translated};
 pub use features::{DEFAULT_CTR_EL0, Features, INTERP_FEATURES, INTERP_ID_REGS, IdRegs};
-pub use mem::{AtomicRmwOp, AtomicSize, HostMemory, MemOrder, Memory};
+pub use mem::{AtomicRmwOp, AtomicSize, CacheOp, HostMemory, MemOrder, Memory};
 pub use state::CpuState;
 pub use sysreg::{DefaultSysRegs, PstateImm, SysRegHandler};
 

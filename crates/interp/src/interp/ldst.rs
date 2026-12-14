@@ -291,6 +291,30 @@ impl Aarch64Interp {
         mem: &mut M,
     ) -> Step {
         let nbytes = 1usize << scale;
+        if nbytes == 16 && addr.is_multiple_of(16) {
+            if is_load {
+                match mem.atomic_load(addr, AtomicSize::U128, MemOrder::Relaxed) {
+                    Ok(v) => self.v[rt] = v,
+                    Err(fault_addr) => {
+                        return Step::Fault {
+                            addr: fault_addr,
+                            write: false,
+                        };
+                    }
+                }
+            } else {
+                self.note_store();
+                if let Err(fault_addr) =
+                    mem.atomic_store(addr, AtomicSize::U128, self.v[rt], MemOrder::Relaxed)
+                {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: true,
+                    };
+                }
+            }
+            return Step::Next;
+        }
         if is_load {
             let mut buf = [0u8; 16];
             if let Err(fault_addr) = mem.read(addr, &mut buf[..nbytes]) {
@@ -365,18 +389,69 @@ impl Aarch64Interp {
         };
         let nbytes = 1usize << scale;
         if load {
-            let mut buf = [0u8; 32];
-            if let Err(fault_addr) = mem.read(addr, &mut buf[..2 * nbytes]) {
-                return Step::Fault {
-                    addr: fault_addr,
-                    write: false,
+            // FEAT_LSE2: 16-byte-aligned LDP/LDNP (8-byte halves) and Q-pair
+            // lanes are 16-byte single-copy atomic; 8-byte-aligned 32-bit
+            // pairs are 8-byte single-copy atomic.
+            let (a, b) = if nbytes == 8 && addr.is_multiple_of(16) {
+                let word = match mem.atomic_load(addr, AtomicSize::U128, MemOrder::Relaxed) {
+                    Ok(v) => v,
+                    Err(fault_addr) => {
+                        return Step::Fault {
+                            addr: fault_addr,
+                            write: false,
+                        };
+                    }
                 };
-            }
-            let mut lo = [0u8; 16];
-            let mut hi = [0u8; 16];
-            lo[..nbytes].copy_from_slice(&buf[..nbytes]);
-            hi[..nbytes].copy_from_slice(&buf[nbytes..2 * nbytes]);
-            let (a, b) = (u128::from_le_bytes(lo), u128::from_le_bytes(hi));
+                (u128::from(word as u64), u128::from((word >> 64) as u64))
+            } else if nbytes == 4 && addr.is_multiple_of(8) {
+                let word = match mem.atomic_load(addr, AtomicSize::U64, MemOrder::Relaxed) {
+                    Ok(v) => v as u64,
+                    Err(fault_addr) => {
+                        return Step::Fault {
+                            addr: fault_addr,
+                            write: false,
+                        };
+                    }
+                };
+                (u128::from(word as u32), u128::from((word >> 32) as u32))
+            } else if nbytes == 16 && addr.is_multiple_of(16) {
+                let a = match mem.atomic_load(addr, AtomicSize::U128, MemOrder::Relaxed) {
+                    Ok(v) => v,
+                    Err(fault_addr) => {
+                        return Step::Fault {
+                            addr: fault_addr,
+                            write: false,
+                        };
+                    }
+                };
+                let b = match mem.atomic_load(
+                    addr.wrapping_add(16),
+                    AtomicSize::U128,
+                    MemOrder::Relaxed,
+                ) {
+                    Ok(v) => v,
+                    Err(fault_addr) => {
+                        return Step::Fault {
+                            addr: fault_addr,
+                            write: false,
+                        };
+                    }
+                };
+                (a, b)
+            } else {
+                let mut buf = [0u8; 32];
+                if let Err(fault_addr) = mem.read(addr, &mut buf[..2 * nbytes]) {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: false,
+                    };
+                }
+                let mut lo = [0u8; 16];
+                let mut hi = [0u8; 16];
+                lo[..nbytes].copy_from_slice(&buf[..nbytes]);
+                hi[..nbytes].copy_from_slice(&buf[nbytes..2 * nbytes]);
+                (u128::from_le_bytes(lo), u128::from_le_bytes(hi))
+            };
             if vector {
                 self.v[rt] = a;
                 self.v[rt2] = b;
@@ -393,15 +468,57 @@ impl Aarch64Interp {
             } else {
                 (u128::from(self.read_x(rt)), u128::from(self.read_x(rt2)))
             };
-            let mut buf = [0u8; 32];
-            buf[..nbytes].copy_from_slice(&a.to_le_bytes()[..nbytes]);
-            buf[nbytes..2 * nbytes].copy_from_slice(&b.to_le_bytes()[..nbytes]);
             self.note_store();
-            if let Err(fault_addr) = mem.write(addr, &buf[..2 * nbytes]) {
-                return Step::Fault {
-                    addr: fault_addr,
-                    write: true,
-                };
+            if nbytes == 8 && addr.is_multiple_of(16) {
+                let pair = (a & 0xffff_ffff_ffff_ffff) | ((b & 0xffff_ffff_ffff_ffff) << 64);
+                if let Err(fault_addr) =
+                    mem.atomic_store(addr, AtomicSize::U128, pair, MemOrder::Relaxed)
+                {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: true,
+                    };
+                }
+            } else if nbytes == 4 && addr.is_multiple_of(8) {
+                let pair = (a & 0xffff_ffff) | ((b & 0xffff_ffff) << 32);
+                if let Err(fault_addr) =
+                    mem.atomic_store(addr, AtomicSize::U64, pair, MemOrder::Relaxed)
+                {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: true,
+                    };
+                }
+            } else if nbytes == 16 && addr.is_multiple_of(16) {
+                if let Err(fault_addr) =
+                    mem.atomic_store(addr, AtomicSize::U128, a, MemOrder::Relaxed)
+                {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: true,
+                    };
+                }
+                if let Err(fault_addr) = mem.atomic_store(
+                    addr.wrapping_add(16),
+                    AtomicSize::U128,
+                    b,
+                    MemOrder::Relaxed,
+                ) {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: true,
+                    };
+                }
+            } else {
+                let mut buf = [0u8; 32];
+                buf[..nbytes].copy_from_slice(&a.to_le_bytes()[..nbytes]);
+                buf[nbytes..2 * nbytes].copy_from_slice(&b.to_le_bytes()[..nbytes]);
+                if let Err(fault_addr) = mem.write(addr, &buf[..2 * nbytes]) {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: true,
+                    };
+                }
             }
         }
         match mode {
