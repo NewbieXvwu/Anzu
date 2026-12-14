@@ -18,6 +18,9 @@ mod signal;
 mod syscall;
 mod task;
 mod translated;
+// Used by the userfaultfd object once #149 lands; see #159.
+#[allow(dead_code)]
+mod uffd;
 mod vm;
 
 use std::ffi::CString;
