@@ -1240,3 +1240,35 @@ fn scatter_gather_fda_rejected_when_target_disallows_fds() {
     let huge = client.call_sg(client_handle, ECHO, 0, b"", &huge_objs, 1 << 40);
     assert_eq!(client.drain(&[huge]), [Return::FailedReply]);
 }
+
+#[test]
+fn poll_says_readable_only_when_a_read_returns_something() {
+    let World {
+        dev,
+        mut sm,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    sm.drain(&[]);
+    assert_eq!(dev.poll(sm.thread), Ok(false));
+    let call = client.call(client_handle, ECHO, TF_ONE_WAY, b"x", &[]);
+    client.drain(&[call]);
+    assert_eq!(dev.poll(sm.thread), Ok(false));
+    assert!(sm.drain(&[]).is_empty());
+}
+
+#[test]
+fn a_new_context_manager_that_polls_has_nothing_to_read() {
+    let mem: Mem = Arc::new(Mutex::new(vec![0; 8 * REGION as usize]));
+    let dev = Arc::new(Device::<String>::new());
+    let mut sm = P::new(&dev, &mem, 1);
+    let ctx = FlatBinderObject {
+        flags: FLAT_BINDER_FLAG_TXN_SECURITY_CTX,
+        ..Default::default()
+    };
+    assert_eq!(sm.ioctl(BINDER_SET_CONTEXT_MGR_EXT, &ctx.to_vec()).0, Ok(0));
+    assert_eq!(sm.talk(&[Command::EnterLooper], false, false), Ok(vec![]));
+    assert_eq!(dev.poll(sm.thread), Ok(false));
+    assert_eq!(dev.poll(sm.thread), Ok(false));
+}
