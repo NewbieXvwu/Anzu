@@ -189,7 +189,7 @@ art_enum_source(runtime_enums art/runtime art_operator_srcs)
 add_library(art_runtime_objects OBJECT ${runtime_sources} ${runtime_enums}
   "${GENERATED}/mterp/mterp_arm64ng.S" "${AOSP_ROOT}/art/odrefresh/odr_statslog_host.cc"
   # dex2oat gets this operator from the optimizing compiler instead.
-  "${DARWIN}/platform/intrinsics_names.cc")
+  "${DARWIN}/platform/intrinsics_names.cc" "${PROJECT_SOURCE_DIR}/platform/android_hooks.cc")
 add_dependencies(art_runtime_objects art_asm_header)
 # Where a host build finds llvm-addr2line for native stack dumps, which have
 # no frames here.
