@@ -29,6 +29,7 @@ pub mod signalfd;
 pub mod sigqueue;
 pub mod stack;
 pub mod timerfd;
+pub mod tmpfs;
 pub mod uffd;
 pub mod uname;
 pub mod unix;
