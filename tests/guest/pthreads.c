@@ -89,6 +89,23 @@ static void wait_started(void) {
     nanosleep(&ts, NULL);
 }
 
+static atomic_int suspended;
+static int suspend_ok;
+
+static void *wait_for_signal(void *arg) {
+    (void)arg;
+    sigset_t mask, old;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &mask, &old);
+    sigdelset(&old, SIGUSR1);
+    atomic_store(&suspended, 1);
+    int r = sigsuspend(&old);
+    pthread_sigmask(SIG_SETMASK, NULL, &mask);
+    suspend_ok = r == -1 && sigismember(&mask, SIGUSR1) && caught_by == gettid();
+    return NULL;
+}
+
 static atomic_long spins;
 static atomic_int stop_spinning;
 
@@ -174,7 +191,9 @@ int main(void) {
     // fork beside other threads: the child has only the forking thread, so
     // what the others write does not change under it, and afterwards they
     // go on as if nothing had happened.
-    pthread_t spinner, reader, waiter;
+    pthread_t spinner, reader, waiter, sleeper;
+    if (pthread_create(&sleeper, NULL, wait_for_signal, NULL) != 0) return 1;
+    while (!atomic_load(&suspended)) sched_yield();
     if (pipe(pipe_fds) != 0) return 1;
     pthread_create(&spinner, NULL, spin, NULL);
     atomic_store(&waiter_tid, 0);
@@ -195,6 +214,9 @@ int main(void) {
     check("fork beside running threads",
           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0);
+    pthread_kill(sleeper, SIGUSR1);
+    pthread_join(sleeper, NULL);
+    if (!suspend_ok) return 1;
     long seen = atomic_load(&spins);
     pause_ms(20);
     check("they run again after the child", atomic_load(&spins) > seen);

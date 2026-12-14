@@ -54,7 +54,7 @@ copy per instance, or a custom loader that maps the signed file again with
 
 | Candidate | Licence | Verdict |
 | --- | --- | --- |
-| nixvm `src/vcpu/interp*` | MIT | **borrow**. A complete Armv8.0 EL0 A64 interpreter: integer, exclusives, soft-float FP that honours FPCR, Advanced SIMD, AES/SHA/CRC and LSE. Swap `GuestMemory` for host loads and stores, then add any later extensions the image uses. |
+| nixvm `src/vcpu/interp*` | MIT | **borrowed** (`crates/interp`, revision `0d8142a7985750f0c95a5e6c56db06a7f640379f`). Complete EL0 A64 interpreter with bit-exact FPU honouring `FPCR`/`FPSR`, Advanced SIMD, exclusives, LSE/LSE2 (`USCAT`), AES/PMULL, SHA-1/SHA-256/SHA-512/SHA-3, CRC32, FP16, RDM, DotProd, FHM, FCMA, JSCVT, LRCPC/LRCPC2, DPB/DPB2, FlagM/FlagM2, FRINTTS, SB, DIT, BF16 and I8MM, adapted to direct host memory with real host atomics and a system-register callback. |
 | [rsemu-cpu-arm](https://crates.io/crates/rsemu-cpu-arm) | MIT | **study**. An A64 interpreter aimed at full systems (MMU, PAC); a reference for features nixvm lacks. |
 | Kernarium gadget engine; iSH's asbestos | GPL-2.0-or-later; GPL-3.0 | **study**. Threaded precompiled handlers that never write executable memory: the faster tier, for later. |
 | dynarmic, FEX, Box64 | 0BSD, MIT, MIT | **study**. dynarmic is JIT-only. FEX and Box64 emulate x86 guests, but their host-library thunks are the pattern for interpreter↔native calls. |

@@ -6,6 +6,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::MutexGuard;
 
 use anzu_abi::errno::*;
 
@@ -243,45 +244,75 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
 /// `wait4(pid, status, options, rusage)`, from the runtime's record of
 /// the children. A process group selects every child.
 pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
-    const WNOHANG: u64 = 1;
     if crate::signal::wait_options_to_darwin(options).is_none() {
         return -EINVAL;
     }
-    let pid = pid as i32;
     let p = task::process();
-    let selects = |c: &task::Child| pid <= 0 || c.pid == pid;
-    let mut children = p.children.lock().unwrap();
-    if !children.iter().any(selects) {
-        return -ECHILD;
+    let children = p.children.lock().unwrap();
+    let c = match wait_child(children, pid as i32, options, |children| {
+        if signal::deliverable_pending() || task::interrupted() {
+            return Err(EINTR);
+        }
+        Ok(p.child_ended
+            .wait_timeout(children, std::time::Duration::from_millis(10))
+            .unwrap()
+            .0)
+    }) {
+        Ok(Some(c)) => c,
+        Ok(None) => return 0,
+        Err(e) => return -e,
+    };
+    // SAFETY: guest pointers to an int and a struct rusage, or null.
+    unsafe {
+        if status != 0 {
+            *(status as *mut i32) = c.status.unwrap_or(0);
+        }
+        if rusage != 0 {
+            std::ptr::write_bytes(rusage as *mut libc::rusage, 0, 1);
+        }
     }
+    c.pid.into()
+}
+
+type Children<'a> = MutexGuard<'a, Vec<task::Child>>;
+
+fn wait_child<'a>(
+    mut children: Children<'a>,
+    pid: i32,
+    options: u64,
+    mut sleep: impl FnMut(Children<'a>) -> Result<Children<'a>, i64>,
+) -> Result<Option<task::Child>, i64> {
+    const WNOHANG: u64 = 1;
+    let selects = |c: &task::Child| pid <= 0 || c.pid == pid;
     loop {
+        // Another waiter may have reaped the last match while we slept.
+        if !children.iter().any(selects) {
+            return Err(ECHILD);
+        }
         if let Some(i) = children
             .iter()
             .position(|c| selects(c) && c.status.is_some())
         {
-            let c = children.remove(i);
-            // SAFETY: guest pointers to an int and a struct rusage, or null.
-            unsafe {
-                if status != 0 {
-                    *(status as *mut i32) = c.status.unwrap_or(0);
-                }
-                if rusage != 0 {
-                    std::ptr::write_bytes(rusage as *mut libc::rusage, 0, 1);
-                }
-            }
-            return c.pid.into();
+            return Ok(Some(children.remove(i)));
         }
         if options & WNOHANG != 0 {
-            return 0;
+            return Ok(None);
         }
-        if signal::deliverable_pending() || task::interrupted() {
-            return -EINTR;
-        }
-        // A host signal does not end the wait, so it looks again often.
-        children = p
-            .child_ended
-            .wait_timeout(children, std::time::Duration::from_millis(10))
-            .unwrap()
-            .0;
+        children = sleep(children)?;
     }
+}
+
+#[test]
+fn another_waiter_reaped_the_child() {
+    let list = std::sync::Mutex::new(vec![task::Child {
+        pid: 42,
+        status: None,
+    }]);
+    let result = wait_child(list.lock().unwrap(), 42, 0, |mut children| {
+        // The other waiter consumes the status while our lock is released.
+        assert_eq!(children.len(), 1, "slept again after the last child left");
+        children.clear();
+        Ok(children)
+    });
+    assert!(matches!(result, Err(ECHILD)));
 }

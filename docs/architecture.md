@@ -66,6 +66,7 @@ interpreter.
 | `crates/abi` (`anzu-abi`) | The arm64 Linux user ABI: syscall numbers now, structures as the runtime needs them. Host-neutral. |
 | `crates/elf` (`anzu-elf`) | Reads Android ELF files and finds what the translator must rewrite. Host-neutral. |
 | `crates/image` (`anzu-image`) | Writes and reads translated images, arm64 Mach-O bundles ([loader](loader.md)). Host-neutral. |
+| `crates/interp` (`anzu-interp`) | Host-neutral AArch64 EL0 interpreter (borrowed from nixvm, MIT) with direct host memory access and real host atomics. |
 | `crates/imagefs` (`anzu-imagefs`) | Read-only ext4 and EROFS partition image backends exposing files, metadata and xattrs. Host-neutral. |
 | `crates/binder` (`anzu-binder`) | Binder's `/dev/binder` without a kernel driver: the protocol (commands, returns, transaction objects, `ioctl`s) and a `Device` that routes it between processes over `rsbinder-broker`. Host-neutral. |
 | `crates/props` (`anzu-props`) | System properties: builds the `/dev/__properties__` files bionic reads (`property_info` and the property areas) from an image's `property_contexts` and `build.prop`, and changes values as `init`'s property service does, including its `setprop` socket protocol. Host-neutral. |

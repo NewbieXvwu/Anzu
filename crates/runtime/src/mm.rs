@@ -114,6 +114,9 @@ impl Maps {
     /// changes nothing, if part of the range is unmapped (Linux's
     /// `ENOMEM`).
     pub fn protect(&mut self, start: u64, len: u64, prot: u32) -> bool {
+        if len == 0 {
+            return true;
+        }
         self.update(start, start + len, |r| r.prot = prot)
     }
 
@@ -121,6 +124,9 @@ impl Maps {
     /// `PR_SET_VMA_ANON_NAME` does. Returns false, and changes nothing, if
     /// part of the range is unmapped or backed by a file.
     pub fn name(&mut self, start: u64, len: u64, name: Option<&str>) -> bool {
+        if len == 0 {
+            return true;
+        }
         let end = start + len;
         if !self.covered(start, end)
             || self
@@ -363,6 +369,15 @@ mod tests {
         assert_eq!(layout(&m), [(10, 12, PROT_READ)]);
         m.map(12 * P, P, file(PROT_READ, 5 * P));
         assert_eq!(layout(&m), [(10, 12, PROT_READ), (12, 13, PROT_READ)]);
+    }
+
+    #[test]
+    fn empty_changes_leave_a_mapping_intact() {
+        let mut m = Maps::new();
+        m.map(10 * P, 2 * P, anon(RW));
+        assert!(m.protect(11 * P, 0, PROT_READ));
+        assert!(m.name(11 * P, 0, Some("empty")));
+        assert_eq!(layout(&m), [(10, 12, RW)]);
     }
 
     #[test]

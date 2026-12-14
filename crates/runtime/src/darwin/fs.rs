@@ -175,6 +175,9 @@ impl Fs {
             Some(None) => return Ok(Target::Dir),
             None => {}
         }
+        if g == "/proc/cpuinfo" {
+            return Ok(Target::Text(super::cpu().cpuinfo().as_bytes().to_vec()));
+        }
         if g == "/proc/sys/kernel/random/boot_id" {
             return Ok(Target::Text(boot_id()));
         }
