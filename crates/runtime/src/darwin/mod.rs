@@ -5,6 +5,7 @@
 mod binder;
 mod entry;
 mod events;
+mod fault;
 mod files;
 mod fork;
 mod fs;
@@ -17,6 +18,7 @@ mod signal;
 mod syscall;
 mod task;
 mod translated;
+mod uffd;
 mod vm;
 
 use std::ffi::CString;

@@ -54,6 +54,9 @@ pub(super) struct Process {
     pub creds: Mutex<Creds>,
     pub fs: Mutex<Option<super::fs::Fs>>,
     pub maps: Mutex<Maps>,
+    /// userfaultfd registrations of this process's memory. A fork child
+    /// starts without any, as on Linux.
+    pub uffd: super::uffd::Mm,
     pub signals: super::signal::ProcessSignals,
     pub cpu: Mutex<Option<Arc<CpuModel>>>,
 }
@@ -78,6 +81,7 @@ impl Process {
             creds: Mutex::new(Creds::new(0, 0)),
             fs: Mutex::new(None),
             maps: Mutex::new(Maps::new()),
+            uffd: Default::default(),
             signals: Default::default(),
             cpu: Mutex::new(None),
         }
