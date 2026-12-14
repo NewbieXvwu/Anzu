@@ -164,8 +164,55 @@ jobs:
           python3 -I tests/guest/art-root.py work/images/dev/rootfs work/art-root
           du -sh work/art-root
 
+  art-bionic:
+    # ART built for bionic with the NDK from the same sources and patches as
+    # the Darwin build (art/bionic), to replace the image's own libart.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: work/downloads
+          key: art-downloads-${{ hashFiles('art/sources.json') }}
+          enableCrossOsArchive: true
+      - name: Fetch sources and apply patches
+        run: python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache work/downloads
+      - name: Install Ninja and ccache
+        run: sudo apt-get install -y ninja-build ccache
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-art-bionic-${{ github.sha }}
+          restore-keys: ccache-art-bionic-
+      - name: Configure
+        run: |
+          echo "NDK: $(grep Pkg.Revision "$ANDROID_NDK_LATEST_HOME/source.properties")"
+          cmake -S art/bionic -B build/art-bionic -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_shared \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build
+        env:
+          CCACHE_DIR: ~/.cache/ccache
+          CCACHE_MAXSIZE: 2G
+        run: |
+          cmake --build build/art-bionic -- -k 0
+          ccache --show-stats
+          cmake --install build/art-bionic --prefix target/art-bionic
+          ls -l target/art-bionic/lib64
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-art-bionic-${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-bionic
+          path: target/art-bionic/lib64
+
   art:
-    needs: [build, art-image]
+    needs: [build, art-image, art-bionic]
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -182,10 +229,16 @@ jobs:
           key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-bionic
+          path: target/art-bionic
       - run: cargo build -p anzu-cli
-      - name: Run the image's dalvikvm64
+      - name: Run the image's dalvikvm64 on ART for bionic
         timeout-minutes: 10
-        run: tests/guest/check-art.sh target/debug/anzu target/guest/hello.dex work/art-root
+        run: |
+          tests/guest/check-art.sh --libs target/art-bionic target/debug/anzu \
+            target/guest/hello.dex work/art-root
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -193,3 +246,40 @@ jobs:
           path: |
             target/guest/art.out
             target/guest/art.err
+
+  art-linux:
+    # The same root and libraries on a Linux arm64 kernel: the reference for
+    # the translated run in the art job.
+    needs: [build, art-image, art-bionic]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: target/guest
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-bionic
+          path: target/art-bionic
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/art-root
+          key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - run: command -v strace || sudo apt-get install -y strace
+      - name: Run the image's dalvikvm64 on ART for bionic, natively
+        timeout-minutes: 10
+        run: |
+          tests/guest/check-art.sh --libs target/art-bionic --native \
+            target/guest/hello.dex work/art-root
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: art-linux-log
+          path: |
+            target/guest/art.out
+            target/guest/art.err
+            target/guest/art.strace
