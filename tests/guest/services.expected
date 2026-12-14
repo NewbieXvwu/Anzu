@@ -14,3 +14,12 @@ true
 Found 1 services:
 0	manager: [android.os.IServiceManager]
 servicemanager 143
+$ /system/bin/sh -c 'PATH=/system/bin; servicemanager & sm=$!; sleep 2; /data/local/tmp/binderndk serve anzu.echo & sleep 1; /data/local/tmp/binderndk call anzu.echo hello; service list; kill $!; wait $!; echo "server $?"; kill $sm; wait $sm; echo "servicemanager $?"'
+ping: 0
+associated: yes
+reply: 0 42 "echo: hello"
+Found 2 services:
+0	anzu.echo: [anzu.test.IEcho]
+1	manager: [android.os.IServiceManager]
+server 143
+servicemanager 143

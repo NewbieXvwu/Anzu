@@ -45,7 +45,8 @@ copy() {
     done
 }
 todo="$programs"
-for lib in ld-android libc libdl libdl_android libm; do
+# binderndk loads libbinder_ndk with dlopen.
+for lib in ld-android libc libdl libdl_android libm libbinder_ndk; do
     todo="$todo system/lib64/$lib.so"
 done
 seen=" "
