@@ -73,6 +73,7 @@ interpreter.
 | `crates/imagefs` (`anzu-imagefs`) | Read-only ext4 and EROFS partition image backends exposing files, metadata and xattrs. Host-neutral. |
 | `crates/binder` (`anzu-binder`) | Binder's `/dev/binder` without a kernel driver: the protocol (commands, returns, transaction objects, `ioctl`s) and a `Device` that routes it between processes over `rsbinder-broker`. Host-neutral. |
 | `crates/props` (`anzu-props`) | System properties: builds the `/dev/__properties__` files bionic reads (`property_info` and the property areas) from an image's `property_contexts` and `build.prop`, and changes values as `init`'s property service does, including its `setprop` socket protocol. Host-neutral. |
+| `crates/logd` (`anzu-logd`) | `logd` stand-in: decodes `logdw` datagrams, keeps per-buffer ring stores with monotonic sequence numbers, formats `threadtime` output and filters lines for a sink. Host-neutral. |
 | `crates/translate` (`anzu-translate`) | Turns an ELF executable into an image: rewrites `svc` and `tpidr_el0` access into stubs. Host-neutral. |
 | `crates/runtime` (`anzu-runtime`) | Loads an image and answers its system calls; the Darwin backend sits behind `cfg(target_vendor = "apple")`. |
 | `crates/cli` (`anzu`) | Developer commands: `anzu elf`, `anzu translate`, `anzu run`, `anzu props`. |
