@@ -475,19 +475,6 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     let mut scan = Scan::default();
     let code = instructions(&file, &mut guest, code, &mut scan);
 
-    // The stub segment goes after the last load segment and after the end
-    // of the file, at the address its file offset implies: memory and file
-    // offsets then agree for it as they do for the first segment, which
-    // code that finds its program headers at `base + e_phoff` relies on.
-    let delta = elf_base - page_down(loads_first_offset);
-    let stubs_off = page_up((data.len() as u64).max(elf_end - delta));
-    let stubs_vaddr = stubs_off + delta;
-    let stubs_base = guest.image_addr(stubs_vaddr);
-    let mut stubs = Stubs {
-        base: stubs_base,
-        slots: 0, // set once the stub segment's size is known
-        words: Vec::new(),
-    };
     // Generate stubs in two passes: count first, so the slots' address is
     // known before any `adrp` is encoded.
     let mut sites = Vec::new();
@@ -514,7 +501,51 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     let ph_rel = (sites.len() as u64 * 28).next_multiple_of(8);
     let ph_size = (phnum * PHENT) as u64;
     let stub_size = page_up(ph_rel + ph_size);
-    stubs.slots = stubs_base + stub_size;
+    // Keep e_phoff relative to the first load. Prefer the tail, but use
+    // whole unused pages between loads when either branch would be too far.
+    let delta = elf_base - page_down(loads_first_offset);
+    let earliest = page_up(data.len() as u64) + delta;
+    let tail = earliest.max(elf_end);
+    let fits = |base: u64| {
+        let mut pc = base;
+        for &(v, w) in &sites {
+            let len = if insn::svc(w).is_some() {
+                24
+            } else if tp_mode == TpMode::Stub && insn::mrs_tpidr_el0(w) != Some(31) {
+                28
+            } else {
+                continue;
+            };
+            if a64::b(v, pc).is_none() || a64::b(pc + len - 4, v + 4).is_none() {
+                return false;
+            }
+            pc += len;
+        }
+        true
+    };
+    let mut stubs_vaddr = tail;
+    if !fits(tail) {
+        for pair in guest.segments.windows(2) {
+            let prev = &pair[0].0;
+            let lo = page_up(prev.vaddr + prev.memsz).max(earliest);
+            let end = page_down(pair[1].0.vaddr);
+            if lo + stub_size + PAGE > end {
+                continue;
+            }
+            let hi = end - stub_size - PAGE;
+            if let Some(addr) = (lo..=hi).step_by(PAGE as usize).find(|&a| fits(a)) {
+                stubs_vaddr = addr;
+                break;
+            }
+        }
+    }
+    let stubs_off = stubs_vaddr - delta;
+    let stubs_base = guest.image_addr(stubs_vaddr);
+    let mut stubs = Stubs {
+        base: stubs_base,
+        slots: stubs_base + stub_size,
+        words: Vec::new(),
+    };
 
     let mut stats = Stats::default();
     for &(v, w) in &sites {
@@ -550,6 +581,8 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             unreachable!()
         };
         if let Some(target) = target {
+            scan.max_distance = scan.max_distance.max(site.abs_diff(target));
+            scan.first_distance.get_or_insert(site.abs_diff(stubs_base));
             guest.set_word(v, a64::b(site, target).ok_or(Error::OutOfRange(site))?);
         }
     }
@@ -637,8 +670,10 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     if !has_pt_phdr {
         new_phdr_entry.write(&mut table);
     }
-    let last_load = (0..old_phnum)
-        .rfind(|&i| u32::from_le_bytes(raw_phdr(i)[..4].try_into().unwrap()) == elf::PT_LOAD.0)
+    let insert_after = file
+        .elf_program_headers()
+        .iter()
+        .rposition(|ph| ph.p_type(endian) == elf::PT_LOAD && ph.p_vaddr(endian) < stubs_vaddr)
         .expect("a load segment");
     for i in 0..old_phnum {
         let raw = raw_phdr(i);
@@ -647,7 +682,7 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         } else {
             table.extend_from_slice(raw);
         }
-        if i == last_load {
+        if i == insert_after {
             Phdr {
                 p_type: elf::PT_LOAD.0,
                 p_flags: elf::PF_R.0 | elf::PF_X.0,
@@ -696,11 +731,12 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         data: vec![0; slot::SIZE as usize],
     });
 
+    segments.sort_by_key(|s| s.vmaddr);
     let info = Info {
         tp_mode,
         elf_type: elf_type.0,
         elf_base,
-        elf_end: slots_vaddr + PAGE,
+        elf_end: elf_end.max(slots_vaddr + PAGE),
         entry: header.e_entry(endian),
         phdr: stubs_vaddr + ph_rel,
         phnum: phnum as u16,
