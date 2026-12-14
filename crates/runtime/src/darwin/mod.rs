@@ -6,6 +6,7 @@ mod binder;
 mod entry;
 mod files;
 mod fs;
+mod futex;
 mod process;
 mod signal;
 mod syscall;
@@ -368,6 +369,7 @@ pub fn run(
     };
     translated::set_slots([entry_fn, 8 * key as u64]);
     task::init()?;
+    futex::init()?;
     signal::init(opts.sigmask, opts.sigign, sme)?;
 
     let loaded = map_image(&program)?;

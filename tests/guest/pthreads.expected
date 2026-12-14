@@ -1,0 +1,11 @@
+pthread_create: ok
+pthread_join returns the value: ok
+mutex under contention: ok
+consumer: ok
+condition variable hands over every item: ok
+FUTEX_WAIT on another value gives EAGAIN: ok
+FUTEX_WAIT times out: ok
+FUTEX_WAKE with nobody waiting: ok
+FUTEX_WAKE wakes the waiter: ok
+tgkill to a thread in FUTEX_WAIT: ok
+its wait ends with EINTR after the handler: ok

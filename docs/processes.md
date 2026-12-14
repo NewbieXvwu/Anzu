@@ -38,9 +38,9 @@ Asynchronous host signals reach only the first thread. A signal for another
 thread is queued in its `Task`, and the thread is woken with Darwin's
 `SIGINFO`, which Linux lacks.
 
-The futex table (#35) and wait queues (`crates/runtime`, #55) are shared by all processes and
-keyed by address, since every guest address means the same memory
-everywhere.
+The futex table and wait queues (`crates/runtime`) are shared by all
+processes and keyed by address, since every guest address means the same
+memory everywhere.
 
 ## Processes without `fork`
 
@@ -91,7 +91,7 @@ for the whole host process, and binder's thread ids are the runtime's tids.
 ## Order
 
 1. Per-thread state (done).
-2. Guest threads (done; the futex wake at thread exit is next).
+2. Guest threads and `futex` (done).
 3. The guest's own descriptor table (done); credentials and working
    directory per process; a record of each process's mappings.
 4. In-process `execve`, then `clone` without `CLONE_VM` and `wait4` on
