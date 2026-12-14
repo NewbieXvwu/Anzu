@@ -325,6 +325,8 @@ jobs:
             target/guest/art.strace
 
   art-boot:
+    # Host SS avoids Darwin userfaultfd compaction. The guest CMC loader
+    # checks the read-barrier key, not the writer process's collector.
     needs: [art-image, art-bionic, qemu]
     runs-on: ${{ inputs.macos || 'macos-26' }}
     timeout-minutes: 75
@@ -354,7 +356,7 @@ jobs:
           restore-keys: ccache-guest-writer-${{ runner.os }}-${{ inputs.macos }}-
       - name: Configure
         run: |
-          cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release -DART_GC_TYPE=CMC \
+          cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         env:
