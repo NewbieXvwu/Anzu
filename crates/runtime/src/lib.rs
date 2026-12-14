@@ -10,6 +10,7 @@
 //! Apple hosts.
 
 pub mod attrs;
+pub mod cgroupfs;
 pub mod cmsg;
 pub mod cpu;
 pub mod cred;
