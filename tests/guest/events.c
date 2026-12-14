@@ -153,8 +153,11 @@ int main(void) {
     pthread_join(t, NULL);
     sigset_t pending;
     sigpending(&pending);
-    check("epoll_pwait's mask holds a signal back until it returns",
-          n == 0 && (caught == 2 || (caught == 1 && sigismember(&pending, SIGUSR1))));
+    int held = n == 0 && (caught == 2 || (caught == 1 && sigismember(&pending, SIGUSR1)));
+    if (!held)
+        fprintf(stderr, "epoll_pwait gave %d (errno %d), caught %d, pending %d\n", n, errno,
+                caught, sigismember(&pending, SIGUSR1));
+    check("epoll_pwait's mask holds a signal back until it returns", held);
 
     // SIGUSR2 blocked otherwise, unblocked for the wait.
     sigaction(SIGUSR2, &sa, NULL);
