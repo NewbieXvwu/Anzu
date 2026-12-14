@@ -13,6 +13,5 @@ pipe from a child: ok
 child killed by a signal: ok
 sigsuspend: ok
 read restarted after SIGCHLD: ok
-pipe from a child: ok
 read interrupted without SA_RESTART: ok
 0 failures
