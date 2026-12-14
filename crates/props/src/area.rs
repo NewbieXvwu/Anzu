@@ -63,6 +63,11 @@ pub enum AreaError {
 }
 
 /// A property area, owned and zeroed until written.
+///
+/// Every byte lives in an atomic word, so readers on other threads may
+/// look at the area while it changes, as bionic's readers do. Writes take
+/// `&self` too, but an area has one writer at a time: [`crate::Properties`]
+/// holds a lock around them.
 pub struct Area {
     words: Box<[AtomicU32]>,
 }
@@ -86,11 +91,9 @@ impl Area {
         area
     }
 
-    /// The area as bionic maps it.
-    pub fn bytes(&self) -> &[u8] {
-        // SAFETY: the words are plain memory of AREA_SIZE bytes. Writes
-        // take `&mut self`, so none runs while this borrow lives.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast(), AREA_SIZE) }
+    /// A copy of the area as bionic maps it.
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.copy_out(0, AREA_SIZE)
     }
 
     /// How many leading bytes hold anything; the rest of the area is
@@ -110,7 +113,7 @@ impl Area {
     }
 
     /// A word at a data offset.
-    fn word(&self, off: usize) -> &AtomicU32 {
+    pub(crate) fn word(&self, off: usize) -> &AtomicU32 {
         debug_assert!(off.is_multiple_of(4));
         &self.words[(HEADER + off) / 4]
     }
@@ -123,21 +126,54 @@ impl Area {
         AREA_SIZE - HEADER
     }
 
-    fn data(&self) -> &[u8] {
-        &self.bytes()[HEADER..]
+    /// `len` bytes from the file offset `at`.
+    fn copy_out(&self, at: usize, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut pos = at;
+        while pos < at + len {
+            let word = self.words[pos / 4].load(Ordering::Relaxed).to_ne_bytes();
+            let take = (4 - pos % 4).min(at + len - pos);
+            out.extend_from_slice(&word[pos % 4..pos % 4 + take]);
+            pos += take;
+        }
+        out
     }
 
-    fn put_bytes(&mut self, off: usize, bytes: &[u8]) {
+    /// Bytes at a data offset.
+    fn get_bytes(&self, off: usize, len: usize) -> Vec<u8> {
+        assert!(off + len <= Self::data_size());
+        self.copy_out(HEADER + off, len)
+    }
+
+    /// The NUL-terminated string at a data offset, without its NUL.
+    fn get_c_str(&self, off: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for pos in HEADER + off..AREA_SIZE {
+            let b = self.words[pos / 4].load(Ordering::Relaxed).to_ne_bytes()[pos % 4];
+            if b == 0 {
+                break;
+            }
+            out.push(b);
+        }
+        out
+    }
+
+    fn put_bytes(&self, off: usize, bytes: &[u8]) {
         assert!(off + bytes.len() <= Self::data_size());
-        // SAFETY: in bounds (checked above), and `&mut self` means no
-        // borrow from `bytes()` is alive.
-        unsafe {
-            let base = self.words.as_ptr().cast::<u8>().cast_mut();
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(HEADER + off), bytes.len());
+        let mut pos = HEADER + off;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let word = &self.words[pos / 4];
+            let mut b = word.load(Ordering::Relaxed).to_ne_bytes();
+            let take = (4 - pos % 4).min(rest.len());
+            b[pos % 4..pos % 4 + take].copy_from_slice(&rest[..take]);
+            word.store(u32::from_ne_bytes(b), Ordering::Relaxed);
+            pos += take;
+            rest = &rest[take..];
         }
     }
 
-    fn allocate(&mut self, size: usize) -> Result<usize, AreaError> {
+    fn allocate(&self, size: usize) -> Result<usize, AreaError> {
         let used = self.header(H_BYTES_USED).load(Ordering::Relaxed) as usize;
         let size = align4(size);
         if used + size > Self::data_size() {
@@ -148,7 +184,7 @@ impl Area {
         Ok(used)
     }
 
-    fn new_node(&mut self, piece: &[u8]) -> Result<usize, AreaError> {
+    fn new_node(&self, piece: &[u8]) -> Result<usize, AreaError> {
         let off = self.allocate(N_NAME + piece.len() + 1)?;
         self.word(off + N_NAMELEN)
             .store(piece.len() as u32, Ordering::Relaxed);
@@ -156,14 +192,14 @@ impl Area {
         Ok(off)
     }
 
-    fn node_name(&self, node: usize) -> &[u8] {
+    fn node_name(&self, node: usize) -> Vec<u8> {
         let len = self.load(node + N_NAMELEN) as usize;
-        &self.data()[node + N_NAME..node + N_NAME + len]
+        self.get_bytes(node + N_NAME, len)
     }
 
-    /// Finds `piece` in the tree under the link at `link`, adding a node
+    /// Walks the tree under the link at `link` to `piece`, adding a node
     /// when `add` is set.
-    fn level(&mut self, link: usize, piece: &[u8], add: bool) -> Result<Option<usize>, AreaError> {
+    fn level(&self, link: usize, piece: &[u8], add: bool) -> Result<Option<usize>, AreaError> {
         let mut link = link;
         loop {
             let node = self.load(link) as usize;
@@ -176,7 +212,10 @@ impl Area {
                 return Ok(Some(new));
             }
             let name = self.node_name(node);
-            let order = piece.len().cmp(&name.len()).then_with(|| piece.cmp(name));
+            let order = piece
+                .len()
+                .cmp(&name.len())
+                .then_with(|| piece.cmp(&name[..]));
             link = match order {
                 std::cmp::Ordering::Equal => return Ok(Some(node)),
                 std::cmp::Ordering::Less => node + N_LEFT,
@@ -186,7 +225,7 @@ impl Area {
     }
 
     /// The node for a whole name, from the root node's children.
-    fn node_for(&mut self, name: &str, add: bool) -> Result<Option<usize>, AreaError> {
+    fn node_for(&self, name: &str, add: bool) -> Result<Option<usize>, AreaError> {
         let mut node = 0;
         for piece in name.split('.') {
             if piece.is_empty() {
@@ -202,34 +241,16 @@ impl Area {
 
     /// The `prop_info` offset for `name`, if the area has it.
     pub fn find(&self, name: &str) -> Option<usize> {
-        let mut node = 0;
-        for piece in name.split('.') {
-            let mut at = self.load(node + N_CHILDREN) as usize;
-            loop {
-                if at == 0 || piece.is_empty() {
-                    return None;
-                }
-                let here = self.node_name(at);
-                let order = piece
-                    .len()
-                    .cmp(&here.len())
-                    .then_with(|| piece.as_bytes().cmp(here));
-                at = match order {
-                    std::cmp::Ordering::Equal => break,
-                    std::cmp::Ordering::Less => self.load(at + N_LEFT) as usize,
-                    std::cmp::Ordering::Greater => self.load(at + N_RIGHT) as usize,
-                };
-            }
-            node = at;
-        }
+        let node = self.node_for(name, false).ok()??;
         match self.load(node + N_PROP) as usize {
             0 => None,
             info => Some(info),
         }
     }
 
-    /// Adds a property that the area does not have yet.
-    pub fn add(&mut self, name: &str, value: &str) -> Result<usize, AreaError> {
+    /// Adds a property that the area does not have yet, or gives the
+    /// offset of the one it has.
+    pub fn add(&self, name: &str, value: &str) -> Result<usize, AreaError> {
         let node = self.node_for(name, true)?.ok_or(AreaError::BadName)?;
         let existing = self.load(node + N_PROP) as usize;
         if existing != 0 {
@@ -261,7 +282,7 @@ impl Area {
     /// one more change. `wake` is called with the serial word, which
     /// readers wait on with a futex.
     pub fn update(
-        &mut self,
+        &self,
         info: usize,
         value: &str,
         wake: &mut dyn FnMut(&AtomicU32),
@@ -274,7 +295,7 @@ impl Area {
             return Err(AreaError::TooLong);
         }
         let old_len = (serial >> 24) as usize;
-        let old = self.data()[info + I_VALUE..info + I_VALUE + old_len + 1].to_vec();
+        let old = self.get_bytes(info + I_VALUE, old_len + 1);
         self.put_bytes(BACKUP, &old);
         serial |= 1;
         self.word(info + I_SERIAL).store(serial, Ordering::Release);
@@ -288,28 +309,37 @@ impl Area {
         Ok(())
     }
 
-    /// The `prop_info` at `info`: its name, value and serial.
-    pub fn read(&self, info: usize) -> (String, String, u32) {
-        read_info(self.data(), info).expect("an offset from this area")
+    /// The serial word of the `prop_info` at `info`, which readers wait on.
+    pub fn serial_of(&self, info: usize) -> &AtomicU32 {
+        self.word(info + I_SERIAL)
     }
-}
 
-/// Reads the `prop_info` at `info` in an area's data, as a reader does.
-pub(crate) fn read_info(data: &[u8], info: usize) -> Option<(String, String, u32)> {
-    let serial = u32_at(data, info + I_SERIAL)?;
-    let name = c_str(data.get(info + I_NAME..)?)?;
-    let value = if serial & LONG_FLAG != 0 {
-        let long = info.checked_add(u32_at(data, info + I_LONG_OFFSET)? as usize)?;
-        c_str(data.get(long..)?)?
-    } else {
-        let len = (serial >> 24) as usize;
-        data.get(info + I_VALUE..info + I_VALUE + len)?
-    };
-    Some((
-        String::from_utf8_lossy(name).into_owned(),
-        String::from_utf8_lossy(value).into_owned(),
-        serial,
-    ))
+    /// The `prop_info` at `info`: its name, value and serial, read as
+    /// bionic's reader does. While the serial's dirty bit is set the value
+    /// comes from the backup area, and the read is retried until the
+    /// serial holds still across it.
+    pub fn read(&self, info: usize) -> (String, String, u32) {
+        let name = String::from_utf8_lossy(&self.get_c_str(info + I_NAME)).into_owned();
+        loop {
+            let serial = self.word(info + I_SERIAL).load(Ordering::Acquire);
+            let value = if serial & LONG_FLAG != 0 {
+                let long = info + self.load(info + I_LONG_OFFSET) as usize;
+                self.get_c_str(long)
+            } else {
+                let len = (serial >> 24) as usize;
+                let from = if serial & 1 != 0 {
+                    BACKUP
+                } else {
+                    info + I_VALUE
+                };
+                self.get_bytes(from, len)
+            };
+            fence(Ordering::Acquire);
+            if self.word(info + I_SERIAL).load(Ordering::Relaxed) == serial {
+                return (name, String::from_utf8_lossy(&value).into_owned(), serial);
+            }
+        }
+    }
 }
 
 pub(crate) fn u32_at(bytes: &[u8], off: usize) -> Option<u32> {

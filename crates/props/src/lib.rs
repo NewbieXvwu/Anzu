@@ -65,11 +65,15 @@ impl std::fmt::Display for SetError {
 }
 
 /// All of `/dev/__properties__`.
+///
+/// Readers may look at the areas from other threads at any time; changes
+/// take a lock, so there is one writer at a time, as in `init`.
 pub struct Properties {
     info: Vec<u8>,
     contexts: Vec<String>,
     areas: Vec<Area>,
     serial: Area,
+    writer: std::sync::Mutex<()>,
 }
 
 impl Properties {
@@ -92,6 +96,7 @@ impl Properties {
             contexts,
             areas,
             serial: Area::new(),
+            writer: std::sync::Mutex::new(()),
         })
     }
 
@@ -112,7 +117,7 @@ impl Properties {
             entries.extend(found);
             warnings.extend(errors.into_iter().map(|e| format!("{file}: {e}")));
         }
-        let mut props =
+        let props =
             Properties::new(&entries).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         // Later files override earlier ones before anything is set, so
@@ -134,6 +139,11 @@ impl Properties {
         Ok((props, warnings))
     }
 
+    /// The `property_contexts` type of `name`.
+    pub fn kind(&self, name: &str) -> Option<&str> {
+        info::Info::new(&self.info)?.kind(name)
+    }
+
     /// The context, and so the area, that `name` belongs to.
     pub fn context(&self, name: &str) -> Option<&str> {
         info::Info::new(&self.info)?.context(name)
@@ -151,14 +161,14 @@ impl Properties {
     }
 
     /// Sets `name` as `init` does.
-    pub fn set(&mut self, name: &str, value: &str) -> Result<(), SetError> {
+    pub fn set(&self, name: &str, value: &str) -> Result<(), SetError> {
         self.set_with(name, value, &mut |_| {})
     }
 
     /// Sets `name` and calls `wake` with each serial word that changed,
     /// for readers waiting on it with a futex.
     pub fn set_with(
-        &mut self,
+        &self,
         name: &str,
         value: &str,
         wake: &mut dyn FnMut(&AtomicU32),
@@ -166,18 +176,19 @@ impl Properties {
         if !legal_name(name) {
             return Err(SetError::Name);
         }
-        let read_only = name.starts_with("ro.");
-        if value.len() >= VALUE_MAX && !read_only {
-            return Err(SetError::TooLong);
-        }
         let info = info::Info::new(&self.info).expect("a file this crate wrote");
         if let Some(kind) = info.kind(name)
             && !has_type(kind, value)
         {
             return Err(SetError::Type(kind.into()));
         }
+        let read_only = name.starts_with("ro.");
+        if value.len() >= VALUE_MAX && !read_only {
+            return Err(SetError::TooLong);
+        }
         let index = self.area_index(name).ok_or(SetError::Name)?;
-        let area = &mut self.areas[index];
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let area = &self.areas[index];
         let result = match area.find(name) {
             Some(_) if read_only => return Err(SetError::ReadOnly),
             Some(at) => area.update(at, value, wake),
@@ -200,13 +211,15 @@ impl Properties {
     /// Every file of the directory: its name, its contents and its size.
     /// Past the contents the file is zero; areas are mostly empty, so
     /// only their used part is given.
-    pub fn files(&self) -> Vec<(&str, &[u8], usize)> {
-        fn area(a: &Area) -> (&[u8], usize) {
-            (&a.bytes()[..a.used_len()], area::AREA_SIZE)
+    pub fn files(&self) -> Vec<(&str, Vec<u8>, usize)> {
+        fn area(a: &Area) -> (Vec<u8>, usize) {
+            let mut bytes = a.snapshot();
+            bytes.truncate(a.used_len());
+            (bytes, area::AREA_SIZE)
         }
         let (serial, size) = area(&self.serial);
         let mut files = vec![
-            (INFO_FILE, &self.info[..], self.info.len()),
+            (INFO_FILE, self.info.clone(), self.info.len()),
             (SERIAL_FILE, serial, size),
         ];
         for (context, a) in self.contexts.iter().zip(&self.areas) {
@@ -214,6 +227,19 @@ impl Properties {
             files.push((context.as_str(), bytes, size));
         }
         files
+    }
+
+    /// The serial word of `name`'s `prop_info`, which a reader waits on
+    /// for that property to change.
+    pub fn serial_of(&self, name: &str) -> Option<&AtomicU32> {
+        let area = &self.areas[self.area_index(name)?];
+        Some(area.serial_of(area.find(name)?))
+    }
+
+    /// The serial word of `properties_serial`, which counts every change;
+    /// a reader waits on it for any property to change.
+    pub fn global_serial(&self) -> &AtomicU32 {
+        self.serial.serial()
     }
 
     /// Writes the directory's files into `dir`, read-only, as `init`
@@ -226,7 +252,7 @@ impl Properties {
                 std::fs::remove_file(&path)?;
             }
             let file = std::fs::File::create_new(&path)?;
-            std::io::Write::write_all(&mut &file, bytes)?;
+            std::io::Write::write_all(&mut &file, &bytes)?;
             file.set_len(size as u64)?;
             let mut perms = file.metadata()?.permissions();
             perms.set_readonly(true);
