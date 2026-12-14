@@ -3,7 +3,8 @@
 //! open file remembers its guest path ([`super::files`]), for `*at` calls,
 //! `fchdir` and `/proc/self/fd`. `/proc/self` and `/proc/thread-self` are
 //! synthetic: `exe`, `fd` and `attr/current`, the SELinux context.
-//! `/dev/kmsg` opened for writing is the runtime's standard error.
+//! `/dev/kmsg` opened for writing is the runtime's standard error, and
+//! `/proc/sys/kernel/random/boot_id` a UUID made for the run.
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -100,6 +101,31 @@ enum Target {
     Dir,
     /// A synthetic read-only file and what it holds.
     Text(Vec<u8>),
+    /// A binder device file.
+    Device,
+}
+
+/// This run's `/proc/sys/kernel/random/boot_id`, a random UUID.
+fn boot_id() -> Vec<u8> {
+    static ID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let mut b = [0u8; 16];
+        // SAFETY: b has room for 16 bytes.
+        unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
+        b[6] = b[6] & 0x0f | 0x40;
+        b[8] = b[8] & 0x3f | 0x80;
+        let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        format!(
+            "{}-{}-{}-{}-{}\n",
+            &h[0..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..32]
+        )
+        .into_bytes()
+    })
+    .clone()
 }
 
 impl Fs {
@@ -114,6 +140,12 @@ impl Fs {
         let base = self.base(dirfd, path)?;
         // /proc/self is synthetic: its paths are matched lexically.
         let g = crate::vfs::normalize(&base, path);
+        if super::binder::is_device(&g) {
+            return Ok(Target::Device);
+        }
+        if g == "/proc/sys/kernel/random/boot_id" {
+            return Ok(Target::Text(boot_id()));
+        }
         let pid = super::task::process().pid().to_string();
         let rest = g
             .strip_prefix("/proc/self")
@@ -246,6 +278,7 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::Link(_)) => return -ELOOP,
             Ok(Target::Dir) => return -EACCES,
             Ok(Target::Text(t)) => return open_text(&t, f),
+            Ok(Target::Device) => return super::binder::open(&path, f),
             Err(e) => return -e,
         };
         let host = f & !libc::O_CLOEXEC | libc::O_CLOEXEC;
@@ -374,6 +407,11 @@ pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
             s.st_nlink = 1;
             0
         }
+        Ok(Target::Device) => {
+            s.st_mode = libc::S_IFCHR | 0o666;
+            s.st_nlink = 1;
+            0
+        }
         Err(e) => -e,
     });
     if r == 0 {
@@ -408,7 +446,7 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     }
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
-        Ok(Target::Dir) | Ok(Target::Text(_)) => Err(EINVAL),
+        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) => Err(EINVAL),
         Ok(Target::File(r)) => std::fs::read_link(&r.host)
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(|e| {
