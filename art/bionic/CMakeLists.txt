@@ -193,7 +193,10 @@ add_library(art_runtime_objects OBJECT ${runtime_sources} ${runtime_enums}
 add_dependencies(art_runtime_objects art_asm_header)
 # Where a host build finds llvm-addr2line for native stack dumps, which have
 # no frames here.
-target_compile_definitions(art_runtime_objects PRIVATE ART_CLANG_PATH="prebuilts/clang/host")
+target_compile_definitions(art_runtime_objects PRIVATE ART_CLANG_PATH="prebuilts/clang/host"
+  BUILDING_LIBART)
+# As upstream: Clang otherwise drops a null check that ART relies on.
+target_compile_options(art_runtime_objects PRIVATE -fno-delete-null-pointer-checks)
 target_link_libraries(art_runtime_objects PRIVATE art_config artprofile artelf nativeloader)
 
 # Linked strictly, as the NDK does by default: no undefined symbols.
