@@ -11,6 +11,7 @@ name = "anzu-binder"
 version = "0.0.0"
 dependencies = [
  "anzu-abi",
+ "rsbinder-broker",
 ]
 
 [[package]]
@@ -184,6 +185,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -215,6 +222,17 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "rsbinder-broker"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05cabb5a023fc3b852edc125b4bf189989eecc901f91fe5b93a9c1a6367df152"
+dependencies = [
+ "libc",
+ "log",
+ "rustix",
+]
 
 [[package]]
 name = "rustix"
