@@ -1194,10 +1194,10 @@ impl<F: UnixFile> UnixSocket<F> {
         if !self.inner.kind.is_connection_oriented() {
             return Err(EOPNOTSUPP);
         }
-        let limit = if backlog <= 0 {
+        let limit = if backlog == 0 {
             1
         } else {
-            (backlog as usize).min(MAX_BACKLOG)
+            ((backlog as u32) as usize).min(MAX_BACKLOG)
         };
         let mut st = self.inner.state.lock().unwrap();
         if st.closed {
