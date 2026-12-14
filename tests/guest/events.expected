@@ -21,4 +21,10 @@ a write from another thread wakes epoll_wait: ok
 a signal ends epoll_wait with EINTR, SA_RESTART or not: ok
 epoll_pwait's mask holds a signal back: ok
 epoll_pwait's mask lets a blocked signal in: ok
+poll times out with nothing ready: ok
+poll sees a writable pipe: ok
+poll sees a readable pipe: ok
+a write from another thread wakes poll on an eventfd and a pipe: ok
+poll on the eventfd alone: ok
+poll on a closed descriptor gives POLLNVAL: ok
 close after epoll: ok

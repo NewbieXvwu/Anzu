@@ -4,6 +4,7 @@
 // epoll_pwait woken from another thread, and one that a signal interrupts,
 // with and without a signal mask.
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -169,6 +170,30 @@ int main(void) {
     sigprocmask(SIG_SETMASK, NULL, &now);
     check("epoll_pwait's mask lets a blocked signal in",
           n == -1 && errno == EINTR && caught2 == 1 && sigismember(&now, SIGUSR2));
+
+    // poll on runtime objects, host descriptors and both at once.
+    int pfd[2];
+    if (pipe(pfd) != 0) return 1;
+    struct pollfd pf[3] = {{.fd = e, .events = POLLIN}, {.fd = pfd[0], .events = POLLIN},
+                           {.fd = pfd[1], .events = POLLOUT}};
+    check("poll times out with nothing ready", poll(pf, 2, 50) == 0 && pf[0].revents == 0);
+    check("poll sees a writable pipe", poll(&pf[2], 1, 0) == 1 && pf[2].revents == POLLOUT);
+    if (write(pfd[1], "x", 1) != 1) return 1;
+    check("poll sees a readable pipe",
+          poll(pf, 2, -1) == 1 && pf[0].revents == 0 && pf[1].revents == POLLIN);
+    char c;
+    if (read(pfd[0], &c, 1) != 1) return 1;
+    pthread_create(&t, NULL, write_later, NULL);
+    n = poll(pf, 2, -1);
+    pthread_join(t, NULL);
+    check("a write from another thread wakes poll on an eventfd and a pipe",
+          n == 1 && pf[0].revents == POLLIN && pf[1].revents == 0);
+    check("poll on the eventfd alone",
+          poll(pf, 1, -1) == 1 && pf[0].revents == POLLIN && read(e, &v, 8) == 8);
+    struct pollfd gone = {.fd = 999, .events = POLLIN};
+    check("poll on a closed descriptor gives POLLNVAL", poll(&gone, 1, 0) == 1 && gone.revents == POLLNVAL);
+    close(pfd[0]);
+    close(pfd[1]);
 
     close(ep);
     check("close after epoll", close(e) == 0 && close(nb) == 0 && close(tf) == 0);

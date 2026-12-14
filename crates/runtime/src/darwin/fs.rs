@@ -113,7 +113,7 @@ impl Fs {
         let base = self.base(dirfd, path)?;
         // /proc/self is synthetic: its paths are matched lexically.
         let g = crate::vfs::normalize(&base, path);
-        let pid = std::process::id().to_string();
+        let pid = super::task::process().pid().to_string();
         let rest = g
             .strip_prefix("/proc/self")
             .or_else(|| g.strip_prefix("/proc/thread-self"))
