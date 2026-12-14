@@ -1,0 +1,3 @@
+fstat unmapped: ok
+fstat read-only: ok
+fstat retry: ok
