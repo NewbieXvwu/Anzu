@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Signals and child processes: handlers with siginfo, masks and pending
-// signals, the alternate stack, sigsuspend, a restarted read, fork, wait
-// statuses and SIGCHLD.
+// signals, the alternate stack, sigsuspend, a restarted read, fork with a
+// copy of memory and a pipe, wait statuses and SIGCHLD.
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +38,22 @@ static void handler(int sig, siginfo_t *info, void *uc) {
 static void on_chld(int sig) {
     (void)sig;
     chld++;
+}
+
+static int copied = 1;
+static pthread_t main_thread;
+static int pipe_w;
+
+// Sends the main thread SIGCHLD after a while; with an argument, then
+// writes a byte to pipe_w.
+static void *poke(void *arg) {
+    usleep(100000);
+    pthread_kill(main_thread, SIGCHLD);
+    if (arg) {
+        usleep(100000);
+        if (write(pipe_w, "x", 1) != 1) abort();
+    }
+    return NULL;
 }
 
 // Changes registers the interrupted code relies on; the frame must restore
@@ -102,18 +119,44 @@ int main(void) {
     raise(SIGUSR1);
     check("ignored signal", hits == 5);
 
-    // fork, exit status, and SIGCHLD.
+    // fork: the child has a copy of memory, its own id and the caller as
+    // its parent; exit status and SIGCHLD.
     struct sigaction sc;
     memset(&sc, 0, sizeof sc);
     sc.sa_handler = on_chld;
     sc.sa_flags = SA_RESTART;
     sigaction(SIGCHLD, &sc, NULL);
+    volatile int on_stack = 1;
+    pid_t parent = getpid();
     pid_t pid = fork();
-    if (pid == 0) _exit(42);
+    if (pid == 0) {
+        copied = 2;
+        on_stack = 2;
+        _exit(getppid() == parent && getpid() != parent ? 42 : 1);
+    }
     int status = 0;
     pid_t w = waitpid(pid, &status, 0);
     check("fork and exit status", w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    check("fork child has a copy of memory", copied == 1 && on_stack == 1);
     check("SIGCHLD", chld >= 1);
+
+    // A pipe carries what the child wrote, then reads end of file once
+    // the child is gone.
+    int fds[2];
+    if (pipe(fds) != 0) abort();
+    pid = fork();
+    if (pid == 0) {
+        close(fds[0]);
+        _exit(write(fds[1], "hi", 2) == 2 ? 0 : 1);
+    }
+    close(fds[1]);
+    char buf[4] = {0};
+    ssize_t n = read(fds[0], buf, sizeof buf);
+    ssize_t end = read(fds[0], buf + 2, 1);
+    w = waitpid(pid, &status, 0);
+    check("pipe from a child", n == 2 && memcmp(buf, "hi", 2) == 0 && end == 0 && w == pid &&
+                                   WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(fds[0]);
 
     // A child killed by a signal Linux and Darwin number differently.
     sigset_t usr2;
@@ -124,10 +167,10 @@ int main(void) {
     if (pid == 0) {
         signal(SIGUSR2, SIG_DFL);
         sigprocmask(SIG_UNBLOCK, &usr2, NULL);
+        kill(getpid(), SIGUSR2);
         for (;;) pause();
     }
     sigprocmask(SIG_UNBLOCK, &usr2, NULL);
-    kill(pid, SIGUSR2);
     w = waitpid(pid, &status, 0);
     check("child killed by a signal", w == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR2);
 
@@ -148,34 +191,27 @@ int main(void) {
     sigprocmask(SIG_SETMASK, &orig, NULL);
     waitpid(pid, NULL, 0);
 
-    // A read interrupted by SIGCHLD restarts under SA_RESTART.
-    int fds[2];
-    pipe(fds);
-    pid = fork();
-    if (pid == 0) {
-        usleep(100000);
-        write(fds[1], "x", 1);
-        _exit(0);
-    }
-    pid_t second = fork();
-    if (second == 0) _exit(0);
+    // A read interrupted by SIGCHLD restarts under SA_RESTART. Another
+    // thread sends it, then writes.
+    if (pipe(fds) != 0) abort();
+    main_thread = pthread_self();
+    pipe_w = fds[1];
+    before = chld;
+    pthread_t t;
+    pthread_create(&t, NULL, poke, (void *)1);
     char c = 0;
-    ssize_t n = read(fds[0], &c, 1);
-    check("read restarted after SIGCHLD", n == 1 && c == 'x');
-    waitpid(pid, NULL, 0);
-    waitpid(second, NULL, 0);
+    n = read(fds[0], &c, 1);
+    pthread_join(t, NULL);
+    check("read restarted after SIGCHLD", n == 1 && c == 'x' && chld > before);
 
     // Without SA_RESTART the read fails with EINTR.
     sc.sa_flags = 0;
     sigaction(SIGCHLD, &sc, NULL);
-    pid = fork();
-    if (pid == 0) {
-        usleep(100000);
-        _exit(0);
-    }
+    pthread_create(&t, NULL, poke, NULL);
     n = read(fds[0], &c, 1);
-    check("read interrupted without SA_RESTART", n == -1 && errno == EINTR);
-    waitpid(pid, NULL, 0);
+    int err = errno;
+    pthread_join(t, NULL);
+    check("read interrupted without SA_RESTART", n == -1 && err == EINTR);
 
     printf("%d failures\n", failures);
     return failures;

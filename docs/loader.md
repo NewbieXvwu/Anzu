@@ -126,11 +126,14 @@ executable pages from signed images.
   target registers into the context Darwin resumes. In `--tp sme` mode it
   also sets `TPIDR2_EL0`.
 - **Processes.** `clone` without shared memory, and `vfork`'s
-  `CLONE_VM | CLONE_VFORK`, are Darwin's `fork` (macOS only). `execve`
+  `CLONE_VM | CLONE_VFORK`, run the child inside the same host process; from
+  a process with several threads they are still Darwin's `fork`. `execve`
   resolves the program in the guest root, follows `#!` lines, and replaces
   the program inside the same host process (`docs/processes.md`). `wait4`
-  converts statuses and signal numbers.
+  reports runtime children, and converts statuses and signal numbers of
+  host ones.
 - **Test.** `tests/guest/signals.c` covers handlers, masks, the alternate
-  stack, `sigsuspend`, restarts, `fork` and wait statuses;
+  stack, `sigsuspend`, restarts, `fork` with a copy of memory and a pipe,
+  and wait statuses;
   `commands.list` runs `sh` pipelines, command substitution, `trap`,
   background jobs and a `#!` script.

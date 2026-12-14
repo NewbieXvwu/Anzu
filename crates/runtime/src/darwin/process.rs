@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Processes on macOS: `clone` without shared memory is Darwin's `fork`,
-//! `execve` replaces the program inside the same host process, `wait4`
+//! Processes on macOS: a new process runs inside the same host process
+//! ([`super::fork`]), `execve` replaces the program in place, `wait4`
 //! reports children the way Linux would, and a guest thread is a host
-//! thread. iOS has no `fork`; its process model comes later.
+//! thread.
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::Ordering;
 
 use anzu_abi::errno::*;
 
@@ -35,6 +36,10 @@ pub(super) fn clone(frame: &Frame, a: [u64; 6]) -> i64 {
     if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM || flags & CLONE_SETTLS != 0 {
         return super::syscall::not_implemented_clone(flags);
     }
+    if let Some(r) = super::fork::fork(frame, flags, a) {
+        return r;
+    }
+    // A process with other threads still forks the host process.
     match signal::fork() {
         Err(e) => -e,
         Ok(0) => {
@@ -74,6 +79,10 @@ fn thread(frame: &Frame, flags: u64, a: [u64; 6]) -> i64 {
     // CLONE_SIGHAND.
     if flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND || a[1] == 0 {
         return -EINVAL;
+    }
+    if super::fork::borrowed() {
+        // A fork child on its parent's thread cannot run threads beside it.
+        return -EAGAIN;
     }
     let tid = task::next_tid();
     let tp = if flags & CLONE_SETTLS != 0 {
@@ -242,6 +251,9 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         signal::exit_thread(0);
     }
     signal::exec(Box::new(move |mask| {
+        if super::fork::borrowed() {
+            super::fork::child_execs(program, argv, envp);
+        }
         super::vm::unmap_all();
         files::exec();
         super::ids::with(|c| c.exec());
@@ -260,16 +272,67 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
     }))
 }
 
-/// `wait4(pid, status, options, rusage)`.
+/// `wait4(pid, status, options, rusage)`: children of fork emulation from
+/// the runtime's record, host children (of a host `fork`) from the host.
+/// A process group selects every child.
 pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
+    const WNOHANG: u64 = 1;
     let Some(opts) = crate::signal::wait_options_to_darwin(options) else {
         return -EINVAL;
     };
+    let pid = pid as i32;
+    let p = task::process();
+    let selects = |c: &task::Child| pid <= 0 || c.pid == pid;
+    let mut children = p.children.lock().unwrap();
+    if !children.iter().any(selects) {
+        drop(children);
+        return host_wait4(pid, status, opts, rusage);
+    }
+    loop {
+        if let Some(i) = children
+            .iter()
+            .position(|c| selects(c) && c.status.is_some())
+        {
+            let c = children.remove(i);
+            // SAFETY: guest pointers to an int and a struct rusage, or null.
+            unsafe {
+                if status != 0 {
+                    *(status as *mut i32) = c.status.unwrap_or(0);
+                }
+                if rusage != 0 {
+                    std::ptr::write_bytes(rusage as *mut libc::rusage, 0, 1);
+                }
+            }
+            return c.pid.into();
+        }
+        if pid <= 0 {
+            drop(children);
+            let r = host_wait4(pid, status, opts | libc::WNOHANG, rusage);
+            if r > 0 {
+                return r;
+            }
+            children = p.children.lock().unwrap();
+        }
+        if options & WNOHANG != 0 {
+            return 0;
+        }
+        if signal::deliverable_pending() || task::this().zap.load(Ordering::SeqCst) {
+            return -EINTR;
+        }
+        // A host signal does not end the wait, so it looks again often.
+        children = p
+            .child_ended
+            .wait_timeout(children, std::time::Duration::from_millis(10))
+            .unwrap()
+            .0;
+    }
+}
+
+fn host_wait4(pid: i32, status: u64, opts: i32, rusage: u64) -> i64 {
     let mut st = 0;
     // struct rusage has the same layout on both.
     // SAFETY: rusage is a guest pointer or null.
-    let r =
-        ret(unsafe { libc::wait4(pid as i32, &mut st, opts, rusage as *mut libc::rusage) }.into());
+    let r = ret(unsafe { libc::wait4(pid, &mut st, opts, rusage as *mut libc::rusage) }.into());
     if r > 0 && status != 0 {
         // SAFETY: a guest pointer to an int.
         unsafe { *(status as *mut i32) = crate::signal::wait_status_to_linux(st) };

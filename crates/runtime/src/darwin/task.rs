@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 
 use super::signal::TaskSignals;
 use crate::cred::Creds;
@@ -24,9 +24,21 @@ use crate::mm::Maps;
 pub(super) struct Process {
     /// The process id: the first thread's id.
     pid: AtomicI32,
+    /// The parent's process id.
+    pub ppid: AtomicI32,
+    /// The parent, if it is a guest process of this runtime.
+    parent: Mutex<Weak<Process>>,
+    /// Children started by fork emulation, until `wait4` reaps them.
+    pub children: Mutex<Vec<Child>>,
+    /// Signalled when a child ends.
+    pub child_ended: Condvar,
+    /// Set while this process is a fork child running on its parent's
+    /// thread, with what puts the parent back.
+    pub borrow: Mutex<Option<Box<super::fork::Borrow>>>,
     /// Live guest threads, by thread id.
     threads: Mutex<HashMap<i32, usize>>,
-    /// The exit code of the first thread, if it left while others ran on.
+    /// The Linux wait status of the first thread, if it left while others
+    /// ran on.
     first_exit: AtomicI32,
     /// Host threads created for guest threads that have no task yet.
     starting: AtomicUsize,
@@ -43,6 +55,12 @@ impl Process {
     fn new(pid: i32) -> Process {
         Process {
             pid: AtomicI32::new(pid),
+            // SAFETY: a plain process query.
+            ppid: AtomicI32::new(unsafe { libc::getppid() }),
+            parent: Mutex::new(Weak::new()),
+            children: Mutex::new(Vec::new()),
+            child_ended: Condvar::new(),
+            borrow: Mutex::new(None),
             threads: Mutex::new(HashMap::new()),
             first_exit: AtomicI32::new(-1),
             starting: AtomicUsize::new(0),
@@ -58,6 +76,160 @@ impl Process {
     pub fn pid(&self) -> i32 {
         self.pid.load(Ordering::Relaxed)
     }
+
+    /// A child of `parent` with process id `pid` and copies of its state,
+    /// as `fork` leaves them.
+    pub fn forked(parent: &Arc<Process>, pid: i32) -> Arc<Process> {
+        let p = Process::new(pid);
+        p.ppid.store(parent.pid(), Ordering::Relaxed);
+        *p.parent.lock().unwrap() = Arc::downgrade(parent);
+        *p.files.lock().unwrap() = parent.files.lock().unwrap().clone();
+        *p.creds.lock().unwrap() = parent.creds.lock().unwrap().clone();
+        *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
+        *p.maps.lock().unwrap() = parent.maps.lock().unwrap().clone();
+        p.signals.copy_from(&parent.signals);
+        let p = Arc::new(p);
+        PROCESSES.lock().unwrap().insert(pid, Arc::downgrade(&p));
+        parent
+            .children
+            .lock()
+            .unwrap()
+            .push(Child { pid, status: None });
+        p
+    }
+
+    /// Whether this is the process the runtime started, whose end ends
+    /// the host process.
+    pub fn is_first(&self) -> bool {
+        FIRST
+            .get()
+            .is_some_and(|f| std::ptr::eq(Arc::as_ptr(f), self))
+    }
+
+    /// Whether the process has one thread and starts no other.
+    pub fn is_single_threaded(&self) -> bool {
+        self.threads.lock().unwrap().len() == 1 && self.starting.load(Ordering::SeqCst) == 0
+    }
+
+    /// Forgets thread `tid`, which leaves without [`exit`].
+    pub fn remove_thread(&self, tid: i32) {
+        self.threads.lock().unwrap().remove(&tid);
+    }
+
+    /// Counts a host thread about to start a guest thread here, until
+    /// [`start`].
+    pub fn add_starting(&self) {
+        self.starting.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Undoes [`Process::add_starting`] for a thread that was not created.
+    pub fn remove_starting(&self) {
+        self.starting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Calls `f` with one live thread of this process, its first if it
+    /// still runs.
+    pub fn with_thread<R>(&self, f: impl FnOnce(&Task) -> R) -> Option<R> {
+        let threads = self.threads.lock().unwrap();
+        let t = threads
+            .get(&self.pid())
+            .or_else(|| threads.values().next())?;
+        // SAFETY: a task leaves the table before it is freed, and the lock
+        // keeps it there.
+        Some(f(unsafe { &*(*t as *const Task) }))
+    }
+
+    /// Ends the process after its last thread left, with Linux wait status
+    /// `status`: unmaps its memory, closes its descriptors, and tells the
+    /// parent.
+    pub fn ended(&self, status: i32) {
+        let regions: Vec<(u64, u64)> = {
+            let mut m = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+            let r = m.iter().map(|(s, r)| (s, r.end - s)).collect();
+            m.clear();
+            r
+        };
+        for (start, len) in regions {
+            // SAFETY: this process's own mappings; none of its code runs.
+            unsafe { libc::munmap(start as *mut _, len as usize) };
+        }
+        self.release_files();
+        self.report(status);
+    }
+
+    /// Closes every descriptor, as an ending process does before its
+    /// parent hears of it.
+    pub fn release_files(&self) {
+        let old = std::mem::take(&mut *self.files.lock().unwrap());
+        drop(old);
+    }
+
+    /// Records `status` with the parent, wakes its `wait4` and sends it
+    /// `SIGCHLD`, then forgets the process.
+    pub fn report(&self, status: i32) {
+        let pid = self.pid();
+        PROCESSES.lock().unwrap().remove(&pid);
+        let Some(parent) = self.parent.lock().unwrap().upgrade() else {
+            return;
+        };
+        {
+            let mut c = parent.children.lock().unwrap();
+            if let Some(child) = c.iter_mut().find(|c| c.pid == pid) {
+                child.status = Some(status);
+            }
+        }
+        parent.child_ended.notify_all();
+        super::signal::child_ended(&parent, pid, status);
+    }
+}
+
+/// A child of a process, live or ended.
+pub(super) struct Child {
+    pub pid: i32,
+    /// The Linux wait status once it has ended.
+    pub status: Option<i32>,
+}
+
+/// The live guest processes, by process id.
+static PROCESSES: LazyLock<Mutex<HashMap<i32, Weak<Process>>>> = LazyLock::new(Default::default);
+
+/// The live guest process `pid`.
+pub(super) fn find_process(pid: i32) -> Option<Arc<Process>> {
+    let first = FIRST.get()?;
+    if first.pid() == pid {
+        return Some(first.clone());
+    }
+    PROCESSES.lock().unwrap().get(&pid)?.upgrade()
+}
+
+/// Every live guest process.
+fn all_processes() -> Vec<Arc<Process>> {
+    let mut all: Vec<Arc<Process>> = PROCESSES
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect();
+    all.extend(FIRST.get().cloned());
+    all
+}
+
+/// Runs `f` on the live guest thread `tid`, of process `tgid` if given,
+/// which stays live until `f` returns.
+pub(super) fn with_task<R>(tgid: Option<i32>, tid: i32, f: impl FnOnce(&Task) -> R) -> Option<R> {
+    let procs = match tgid {
+        Some(g) => find_process(g).into_iter().collect(),
+        None => all_processes(),
+    };
+    for p in procs {
+        let threads = p.threads.lock().unwrap();
+        if let Some(&t) = threads.get(&tid) {
+            // SAFETY: a task leaves the table before it is freed, and the
+            // lock keeps it there.
+            return Some(f(unsafe { &*(t as *const Task) }));
+        }
+    }
+    None
 }
 
 /// The first process, which the runtime starts.
@@ -179,16 +351,24 @@ fn install(task: Task) -> Result<*mut Task, String> {
     Ok(task)
 }
 
-/// A thread id for a new guest thread, unused in this process.
+/// An id for a new guest thread or process, unused by every guest process
+/// and every child not yet reaped.
 pub(super) fn next_tid() -> i32 {
-    let threads = process().threads.lock().unwrap();
+    let all = all_processes();
+    let in_use = |id: i32| {
+        all.iter().any(|p| {
+            p.pid() == id
+                || p.threads.lock().unwrap().contains_key(&id)
+                || p.children.lock().unwrap().iter().any(|c| c.pid == id)
+        })
+    };
     loop {
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
         if tid >= LAST_TID {
             NEXT_TID.store(FIRST_TID, Ordering::Relaxed);
             continue;
         }
-        if !threads.contains_key(&tid) {
+        if !in_use(tid) {
             return tid;
         }
     }
@@ -219,6 +399,39 @@ pub(super) fn start(tid: i32, clear_tid: u64, process: Arc<Process>) -> Result<(
     }
     p.starting.fetch_sub(1, Ordering::SeqCst);
     r.map(drop)
+}
+
+/// Gives the calling host thread a task for the child of an emulated
+/// `fork`, in place of the parent's, which stays allocated: the child ends
+/// on the parent's host stack.
+pub(super) fn install_forked(
+    tid: i32,
+    process: Arc<Process>,
+    exit_stack: u64,
+    clear_tid: u64,
+) -> Result<*mut Task, String> {
+    let mut task = Task::new(tid, process);
+    task.exit_stack = exit_stack;
+    task.clear_tid.store(clear_tid, Ordering::Relaxed);
+    install(task)
+}
+
+/// Makes `parent` the calling host thread's task again and frees the
+/// task it replaces, which no thread table lists any more.
+///
+/// # Safety
+/// `parent` is the task [`install_forked`] replaced, and nothing uses the
+/// current task after this.
+pub(super) unsafe fn reinstate(parent: *mut Task) {
+    let key = ANZU_TASK_KEY.load(Ordering::Relaxed) as libc::pthread_key_t;
+    // SAFETY: the slot holds the child's task, from install.
+    unsafe {
+        let child = libc::pthread_getspecific(key) as *mut Task;
+        libc::pthread_setspecific(key, parent.cast());
+        if !child.is_null() && child != parent {
+            drop(Box::from_raw(child));
+        }
+    }
 }
 
 /// For `execve`: ends every other guest thread of this process and waits
@@ -279,11 +492,6 @@ pub(super) fn with_live<R>(tid: i32, f: impl FnOnce(&Task) -> R) -> Option<R> {
     Some(f(unsafe { &*(task as *const Task) }))
 }
 
-/// Whether `tid` names a live guest thread of this process.
-pub(super) fn is_live(tid: i32) -> bool {
-    process().threads.lock().unwrap().contains_key(&tid)
-}
-
 /// After `fork`, in the child: the calling thread is the only one, and
 /// its id is the new process id.
 pub(super) fn forked() {
@@ -291,6 +499,7 @@ pub(super) fn forked() {
     let p = &t.process;
     // SAFETY: a plain process query.
     let pid = unsafe { libc::getpid() };
+    p.ppid.store(p.pid(), Ordering::Relaxed);
     p.pid.store(pid, Ordering::Relaxed);
     t.tid.store(pid, Ordering::Relaxed);
     t.clear_tid.store(0, Ordering::Relaxed);
@@ -302,12 +511,13 @@ pub(super) fn forked() {
     p.execing.store(false, Ordering::SeqCst);
 }
 
-/// Ends the calling guest thread: clears its `clear_tid` word and wakes a
-/// waiter on it, then exits
-/// the process if it was the last thread, with the first thread's code if
-/// that one left earlier. Otherwise returns, and the caller ends the host
-/// thread.
-pub(super) fn exit(code: i32) {
+/// Ends the calling guest thread with Linux wait status `status`: clears
+/// its `clear_tid` word and wakes a waiter on it. When it was the last
+/// thread, the process ends with the first thread's status if that one
+/// left earlier: the first process ends the host process, any other is
+/// [`Process::ended`]. Otherwise, and after a later process ended, it
+/// returns, and the caller ends the host thread.
+pub(super) fn exit(status: i32) {
     let t = this();
     let clear = t.clear_tid.load(Ordering::Relaxed);
     if clear != 0 {
@@ -320,13 +530,40 @@ pub(super) fn exit(code: i32) {
     let mut threads = p.threads.lock().unwrap();
     threads.remove(&tid);
     if tid == p.pid() {
-        p.first_exit.store(code, Ordering::Relaxed);
+        p.first_exit.store(status, Ordering::Relaxed);
     }
     if threads.is_empty() {
         let first = p.first_exit.load(Ordering::Relaxed);
-        // SAFETY: plain exit.
-        unsafe { libc::_exit(if first >= 0 { first } else { code }) };
+        let status = if first >= 0 { first } else { status };
+        drop(threads);
+        if p.is_first() {
+            exit_host(status);
+        }
+        p.ended(status);
     }
+}
+
+/// Ends the host process the way Linux wait status `status` says: with
+/// its exit code, or killed by its signal.
+pub(super) fn exit_host(status: i32) -> ! {
+    let s = (status & 0x7f) as u32;
+    if s != 0 {
+        if let Some(d) = crate::signal::to_darwin(s) {
+            // SAFETY: plain signal calls.
+            unsafe {
+                libc::signal(d as i32, libc::SIG_DFL);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, d as i32);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                libc::raise(d as i32);
+            }
+        }
+        // SAFETY: plain exit.
+        unsafe { libc::_exit(128 + s as i32) }
+    }
+    // SAFETY: plain exit.
+    unsafe { libc::_exit((status >> 8) & 0xff) }
 }
 
 /// Frees the calling thread's task once nothing on the thread uses it any

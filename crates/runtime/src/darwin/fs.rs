@@ -27,6 +27,7 @@ pub(super) struct Dir {
 
 /// A process's view of the file system: its root, working directory and
 /// program.
+#[derive(Clone)]
 pub(super) struct Fs {
     root: Root,
     cwd: String,

@@ -5,6 +5,7 @@
 mod binder;
 mod entry;
 mod files;
+mod fork;
 mod fs;
 mod futex;
 mod ids;
