@@ -15,8 +15,8 @@ use anzu_abi::errno::{EAGAIN, EBADF, EBUSY, EEXIST, EINTR, EINVAL, ENOENT};
 use anzu_abi::uffd::{
     _UFFDIO_COPY, _UFFDIO_WAKE, _UFFDIO_ZEROPAGE, UFFD_API, UFFD_API_IOCTLS, UFFD_FEATURE_SIGBUS,
     UFFD_MSG_SIZE, UFFD_O_CLOEXEC, UFFD_O_NONBLOCK, UFFD_USER_MODE_ONLY, UFFDIO_COPY_MODE_DONTWAKE,
-    UFFDIO_REGISTER_MODE_MISSING, UFFDIO_ZEROPAGE_MODE_DONTWAKE, uffdio_api, uffdio_copy,
-    uffdio_range, uffdio_register, uffdio_zeropage,
+    UFFDIO_COPY_MODE_WP, UFFDIO_REGISTER_MODE_MISSING, UFFDIO_ZEROPAGE_MODE_DONTWAKE, uffdio_api,
+    uffdio_copy, uffdio_range, uffdio_register, uffdio_zeropage,
 };
 
 use crate::waitq::{Pollable, PollableId, WaitCallback, WaitKey, WaitQueue, WaitResult, Waiter};
@@ -157,13 +157,13 @@ impl Userfaultfd {
         if st.closed {
             return Err(EBADF);
         }
-        if st.initialized {
-            return Err(EINVAL);
-        }
-        if req.api != UFFD_API {
-            return Err(EINVAL);
-        }
-        if req.features & !SUPPORTED_FEATURES != 0 {
+        if st.initialized || req.api != UFFD_API || (req.features & !SUPPORTED_FEATURES) != 0 {
+            // Linux zeroes the struct on err_out before copying back to userspace.
+            *req = uffdio_api {
+                api: 0,
+                features: 0,
+                ioctls: 0,
+            };
             return Err(EINVAL);
         }
         st.enabled_features = req.features;
@@ -241,8 +241,13 @@ impl Pollable for Userfaultfd {
     }
 
     fn poll_events(&self) -> u32 {
-        // In SIGBUS mode no messages are ever queued, so the fd is never readable.
-        0
+        // Linux userfaultfd_poll returns EPOLLERR until the UFFDIO_API
+        // handshake completes; in SIGBUS mode no messages are queued afterwards.
+        if self.is_initialized() {
+            0
+        } else {
+            anzu_abi::uapi::EPOLLERR
+        }
     }
 
     fn register_waiter(
@@ -315,6 +320,14 @@ impl RegistryInner {
             return Err(EINVAL);
         }
         start.checked_add(len).ok_or(EINVAL)
+    }
+
+    fn is_registered_for(&self, uffd_id: u64, start: u64, end: u64) -> bool {
+        let regions = self.regions.read().unwrap();
+        let idx = regions.partition_point(|r| r.end() <= start);
+        regions
+            .get(idx)
+            .is_some_and(|r| r.uffd_id == uffd_id && start >= r.start && end <= r.end())
     }
 
     fn state_at(&self, addr: u64) -> Page {
@@ -574,6 +587,17 @@ impl Registry {
 
         let missing_ranges = {
             let mut regions = self.inner.regions.write().unwrap();
+            for r in regions.iter() {
+                if r.end() <= start {
+                    continue;
+                }
+                if r.start >= end {
+                    break;
+                }
+                if r.uffd_id != uffd.id {
+                    return Err(EINVAL);
+                }
+            }
             remove_range(&mut regions, start, end, Some(uffd.id), ps)
         };
         self.inner.wake_waiters();
@@ -622,10 +646,45 @@ impl Registry {
         missing_ranges
     }
 
-    /// Classifies `addr` into [`Page`] without allocating or blocking on
-    /// page-install condvars (for the fault handler).
+    /// Classifies `addr` into [`Page`].
+    ///
+    /// Acquires the registry `RwLock` read lock without heap allocation or
+    /// blocking on page-install condvars (safe on the fault path because guest
+    /// code holds no runtime lock).
     pub fn state(&self, addr: u64) -> Page {
         self.inner.state_at(addr)
+    }
+
+    /// Returns coalesced `(start, len)` ranges of every registered page
+    /// overlapping `[start, start + len)` that is not [`Page::Present`] (i.e.
+    /// [`Page::Missing`] or [`Page::Installing`]).
+    ///
+    /// Platform backends use this after `mprotect`, `MADV_DONTNEED`,
+    /// `MREMAP_DONTUNMAP`, or `fork` to re-hide unpopulated pages.
+    pub fn unpopulated_ranges(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let ps = self.inner.page_size;
+        let lo = start & !(ps - 1);
+        let hi = start.saturating_add(len).saturating_add(ps - 1) & !(ps - 1);
+        if lo >= hi {
+            return Vec::new();
+        }
+        let regions = self.inner.regions.read().unwrap();
+        let mut out = Vec::new();
+        for r in regions.iter() {
+            if r.end() <= lo {
+                continue;
+            }
+            if r.start >= hi {
+                break;
+            }
+            let cut_lo = r.start.max(lo);
+            let cut_hi = r.end().min(hi);
+            collect_missing_ranges(r, cut_lo, cut_hi, ps, &mut out);
+        }
+        coalesce_addr_ranges(out)
     }
 
     /// Atomically claims consecutive [`Page::Missing`] pages starting at
@@ -644,7 +703,7 @@ impl Registry {
         if !uffd.is_initialized() {
             return Err(EINVAL);
         }
-        let _end = self.inner.validate_range(start, len)?;
+        let end = self.inner.validate_range(start, len)?;
         let ps = self.inner.page_size;
         let max_pages = len / ps;
 
@@ -655,49 +714,47 @@ impl Registry {
                 let mut claimed_pages = 0u64;
                 let mut first_err = None;
 
-                for i in 0..max_pages {
-                    let addr = start + i * ps;
-                    let idx = regions.partition_point(|r| r.end() <= addr);
-                    let Some(reg) = regions.get(idx) else {
-                        if i == 0 {
-                            first_err = Some(ENOENT);
+                // Linux validate_dst_vma requires the entire [start, end) range
+                // to be covered by this uffd's registration before copying any page.
+                let idx = regions.partition_point(|r| r.end() <= start);
+                match regions.get(idx) {
+                    Some(reg)
+                        if reg.uffd_id == uffd.id && start >= reg.start && end <= reg.end() =>
+                    {
+                        let base_page = ((start - reg.start) / ps) as usize;
+                        for i in 0..max_pages as usize {
+                            match reg.pages[base_page + i].compare_exchange(
+                                STATE_MISSING,
+                                STATE_INSTALLING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    claimed_pages += 1;
+                                }
+                                Err(STATE_PRESENT) => {
+                                    if i == 0 {
+                                        first_err = Some(EEXIST);
+                                    }
+                                    break;
+                                }
+                                Err(STATE_INSTALLING) => {
+                                    if i == 0 {
+                                        wait_first = true;
+                                    }
+                                    break;
+                                }
+                                Err(_) => {
+                                    if i == 0 {
+                                        first_err = Some(ENOENT);
+                                    }
+                                    break;
+                                }
+                            }
                         }
-                        break;
-                    };
-                    if addr < reg.start || reg.uffd_id != uffd.id {
-                        if i == 0 {
-                            first_err = Some(ENOENT);
-                        }
-                        break;
                     }
-                    let p = ((addr - reg.start) / ps) as usize;
-                    match reg.pages[p].compare_exchange(
-                        STATE_MISSING,
-                        STATE_INSTALLING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            claimed_pages += 1;
-                        }
-                        Err(STATE_PRESENT) => {
-                            if i == 0 {
-                                first_err = Some(EEXIST);
-                            }
-                            break;
-                        }
-                        Err(STATE_INSTALLING) => {
-                            if i == 0 {
-                                wait_first = true;
-                            }
-                            break;
-                        }
-                        Err(_) => {
-                            if i == 0 {
-                                first_err = Some(ENOENT);
-                            }
-                            break;
-                        }
+                    _ => {
+                        first_err = Some(ENOENT);
                     }
                 }
 
@@ -758,19 +815,30 @@ impl Registry {
         req: &mut uffdio_copy,
         mut copy_page: impl FnMut(u64, u64, u64) -> Result<(), i64>,
     ) -> Result<(), i64> {
+        // Pre-API, unknown-mode, and range/alignment errors leave req.copy untouched.
         if !uffd.is_initialized() {
-            req.copy = -EINVAL;
             return Err(EINVAL);
         }
-        if req.mode & !UFFDIO_COPY_MODE_DONTWAKE != 0 {
-            req.copy = -EINVAL;
+        if req.mode & !(UFFDIO_COPY_MODE_DONTWAKE | UFFDIO_COPY_MODE_WP) != 0 {
             return Err(EINVAL);
         }
-        if self.inner.validate_range(req.dst, req.len).is_err()
-            || req.src.checked_add(req.len).is_none()
-        {
-            req.copy = -EINVAL;
+        let Ok(end) = self.inner.validate_range(req.dst, req.len) else {
             return Err(EINVAL);
+        };
+        if req.src.checked_add(req.len).is_none() {
+            return Err(EINVAL);
+        }
+
+        // Linux checks dst registration before rejecting UFFDIO_COPY_MODE_WP on
+        // a missing-only range: unregistered dst -> ENOENT, registered -> EINVAL.
+        if req.mode & UFFDIO_COPY_MODE_WP != 0 {
+            let err = if self.inner.is_registered_for(uffd.id, req.dst, end) {
+                EINVAL
+            } else {
+                ENOENT
+            };
+            req.copy = -err;
+            return Err(err);
         }
 
         let claim = match self.claim(uffd, req.dst, req.len) {
@@ -811,12 +879,11 @@ impl Registry {
         req: &mut uffdio_zeropage,
         mut zero_page: impl FnMut(u64, u64) -> Result<(), i64>,
     ) -> Result<(), i64> {
+        // Pre-API, unknown-mode, and range/alignment errors leave req.zeropage untouched.
         if !uffd.is_initialized() {
-            req.zeropage = -EINVAL;
             return Err(EINVAL);
         }
         if req.mode & !UFFDIO_ZEROPAGE_MODE_DONTWAKE != 0 {
-            req.zeropage = -EINVAL;
             return Err(EINVAL);
         }
         if self
@@ -824,7 +891,6 @@ impl Registry {
             .validate_range(req.range.start, req.range.len)
             .is_err()
         {
-            req.zeropage = -EINVAL;
             return Err(EINVAL);
         }
 
@@ -915,9 +981,10 @@ impl Registry {
     ///   `userfaultfd` registration on `[old, old + len)` and leaves those
     ///   pages [`Page::Missing`] (while the moved pages at `new` are
     ///   unregistered).
-    /// - When `dontunmap` is `false`, registrations overlapping `[old, old + len)`
-    ///   move to `[new, new + len)` preserving their owning `userfaultfd` and
-    ///   per-page states.
+    /// - When `dontunmap` is `false`, Linux drops the `userfaultfd` context
+    ///   unless `UFFD_FEATURE_EVENT_REMAP` is enabled (unsupported here), so
+    ///   registrations overlapping `[old, old + len)` are dropped and
+    ///   `[new, new + len)` is left [`Page::Unregistered`].
     pub fn moved(&self, old: u64, new: u64, len: u64, dontunmap: bool) {
         if len == 0 {
             return;
@@ -956,31 +1023,11 @@ impl Registry {
                         slot.store(STATE_MISSING, Ordering::Release);
                     }
                 }
-            } else if new != old {
-                // Extract all registered slices within [old, old_end).
-                let mut moved_slices: Vec<Region> = Vec::new();
-                for r in regions.iter() {
-                    if r.end() <= old {
-                        continue;
-                    }
-                    if r.start >= old_end {
-                        break;
-                    }
-                    let lo = r.start.max(old);
-                    let hi = r.end().min(old_end);
-                    let mut slice = r.clone_slice(lo, hi, ps);
-                    slice.start = new + (lo - old);
-                    moved_slices.push(slice);
-                }
-
-                // Drop old range and any overwritten destination range.
+            } else {
+                // Without UFFD_FEATURE_EVENT_REMAP, Linux drops the uffd context on mremap.
                 let _ = remove_range(&mut regions, old, old_end, None, ps);
-                let _ = remove_range(&mut regions, new, new_end, None, ps);
-
-                if !moved_slices.is_empty() {
-                    regions.extend(moved_slices);
-                    regions.sort_by_key(|r| r.start);
-                    coalesce_regions(&mut regions);
+                if new != old {
+                    let _ = remove_range(&mut regions, new, new_end, None, ps);
                 }
             }
         }
@@ -1116,8 +1163,8 @@ mod tests {
 
     use anzu_abi::errno::EFAULT;
     use anzu_abi::uffd::{
-        UFFD_FEATURE_EVENT_FORK, UFFD_FEATURE_MOVE, UFFDIO_COPY_MODE_WP,
-        UFFDIO_REGISTER_MODE_MINOR, UFFDIO_REGISTER_MODE_WP,
+        UFFD_FEATURE_EVENT_FORK, UFFD_FEATURE_MOVE, UFFDIO_REGISTER_MODE_MINOR,
+        UFFDIO_REGISTER_MODE_WP,
     };
 
     const P: u64 = DEFAULT_PAGE_SIZE;
@@ -1148,7 +1195,7 @@ mod tests {
         assert!(u.is_nonblock());
         assert!(u.is_user_mode_only());
         assert!(!u.is_initialized());
-        assert_eq!(u.poll_events(), 0);
+        assert_eq!(u.poll_events(), anzu_abi::uapi::EPOLLERR);
 
         // Non-blocking read: too-small buffer -> EINVAL; full buffer -> EAGAIN.
         assert_eq!(u.read(&mut [0u8; 16], None), Err(EINVAL));
@@ -1453,18 +1500,23 @@ mod tests {
         reg.moved(base, dst, 4 * P, false);
         for i in 0..4 {
             assert_eq!(reg.state(base + i * P), Page::Unregistered);
+            assert_eq!(reg.state(dst + i * P), Page::Unregistered);
         }
-        assert_eq!(reg.state(dst), Page::Present);
-        assert_eq!(reg.state(dst + P), Page::Missing);
-        assert_eq!(reg.state(dst + 2 * P), Page::Missing);
-        assert_eq!(reg.state(dst + 3 * P), Page::Present);
 
-        // munmap drops the middle 2 pages and splits the region.
+        // Re-register dst (pages 0 and 3 present, 1 and 2 missing), verify
+        // unpopulated_ranges, and verify munmap splits the region.
+        reg.register(&u, dst, 4 * P, UFFDIO_REGISTER_MODE_MISSING, |addr| {
+            addr == dst + P || addr == dst + 2 * P
+        })
+        .unwrap();
+        assert_eq!(reg.unpopulated_ranges(dst, 4 * P), vec![(dst + P, 2 * P)]);
+
         reg.unmap(dst + P, 2 * P);
         assert_eq!(reg.state(dst), Page::Present);
         assert_eq!(reg.state(dst + P), Page::Unregistered);
         assert_eq!(reg.state(dst + 2 * P), Page::Unregistered);
         assert_eq!(reg.state(dst + 3 * P), Page::Present);
+        assert_eq!(reg.unpopulated_ranges(dst, 4 * P), Vec::new());
     }
 
     #[test]
@@ -1553,5 +1605,128 @@ mod tests {
             assert_eq!(reg.state(base), Page::Installing);
         }
         assert_eq!(reg.state(base), Page::Missing);
+    }
+
+    #[test]
+    fn review_copy_past_the_registration_is_enoent() {
+        let reg = Registry::new();
+        let u = make_api_uffd(UFFD_USER_MODE_ONLY);
+        let base = 0x2000_0000;
+        reg.register(&u, base, 2 * P, UFFDIO_REGISTER_MODE_MISSING, |_| true)
+            .unwrap();
+        let mut c = uffdio_copy {
+            dst: base,
+            src: 0x3000_0000,
+            len: 3 * P,
+            mode: 0,
+            copy: 0,
+        };
+        assert_eq!(reg.ioctl_copy(&u, &mut c, |_, _, _| Ok(())), Err(ENOENT));
+        assert_eq!(c.copy, -ENOENT);
+        assert_eq!(reg.state(base), Page::Missing);
+    }
+
+    #[test]
+    fn review_mremap_does_not_carry_the_registration() {
+        let reg = Registry::new();
+        let u = make_api_uffd(UFFD_USER_MODE_ONLY);
+        let (base, dst) = (0x4000_0000, 0x5000_0000);
+        reg.register(&u, base, 2 * P, UFFDIO_REGISTER_MODE_MISSING, |_| true)
+            .unwrap();
+        reg.moved(base, dst, 2 * P, false);
+        assert_eq!(reg.state(dst), Page::Unregistered);
+    }
+
+    #[test]
+    fn review_unregister_through_another_uffd_is_einval() {
+        let reg = Registry::new();
+        let (a, b) = (
+            make_api_uffd(UFFD_USER_MODE_ONLY),
+            make_api_uffd(UFFD_USER_MODE_ONLY),
+        );
+        let base = 0x6000_0000;
+        reg.register(&a, base, P, UFFDIO_REGISTER_MODE_MISSING, |_| true)
+            .unwrap();
+        assert_eq!(reg.unregister(&b, base, P).map(|_| ()), Err(EINVAL));
+        assert_eq!(reg.state(base), Page::Missing);
+    }
+
+    #[test]
+    fn review_argument_errors_leave_copy_alone() {
+        let reg = Registry::new();
+        let u = make_api_uffd(UFFD_USER_MODE_ONLY);
+        let mut c = uffdio_copy {
+            dst: 0x2000_0001,
+            src: 0,
+            len: P,
+            mode: 0,
+            copy: 7,
+        };
+        assert_eq!(reg.ioctl_copy(&u, &mut c, |_, _, _| Ok(())), Err(EINVAL));
+        assert_eq!(c.copy, 7);
+
+        // Pre-API ioctl_copy / ioctl_zeropage also leave the field untouched.
+        let uninit = Userfaultfd::new(UFFD_USER_MODE_ONLY).unwrap();
+        let mut z = uffdio_zeropage {
+            range: uffdio_range {
+                start: 0x2000_0000,
+                len: P,
+            },
+            mode: 0,
+            zeropage: 9,
+        };
+        assert_eq!(
+            reg.ioctl_zeropage(&uninit, &mut z, |_, _| Ok(())),
+            Err(EINVAL)
+        );
+        assert_eq!(z.zeropage, 9);
+    }
+
+    #[test]
+    fn review_copy_mode_wp_on_unregistered_dst_is_enoent() {
+        let reg = Registry::new();
+        let u = make_api_uffd(UFFD_USER_MODE_ONLY);
+        let mut c = uffdio_copy {
+            dst: 0x7000_0000,
+            src: 0,
+            len: P,
+            mode: UFFDIO_COPY_MODE_WP,
+            copy: 0,
+        };
+        assert_eq!(reg.ioctl_copy(&u, &mut c, |_, _, _| Ok(())), Err(ENOENT));
+        assert_eq!(c.copy, -ENOENT);
+    }
+
+    #[test]
+    fn review_poll_before_api_is_epollerr() {
+        let u = Userfaultfd::new(UFFD_USER_MODE_ONLY).unwrap();
+        assert_eq!(u.poll_events(), anzu_abi::uapi::EPOLLERR);
+    }
+
+    #[test]
+    fn review_failed_api_zeroes_the_struct() {
+        let u = Userfaultfd::new(UFFD_USER_MODE_ONLY).unwrap();
+        let mut api = uffdio_api {
+            api: 0xAB,
+            features: UFFD_FEATURE_SIGBUS,
+            ioctls: 5,
+        };
+        assert_eq!(u.api(&mut api), Err(EINVAL));
+        assert_eq!((api.api, api.features, api.ioctls), (0, 0, 0));
+
+        // Second handshake failure also zeroes the struct.
+        let mut ok = uffdio_api {
+            api: UFFD_API,
+            features: UFFD_FEATURE_SIGBUS,
+            ioctls: 0,
+        };
+        u.api(&mut ok).unwrap();
+        let mut second = uffdio_api {
+            api: UFFD_API,
+            features: UFFD_FEATURE_SIGBUS,
+            ioctls: 99,
+        };
+        assert_eq!(u.api(&mut second), Err(EINVAL));
+        assert_eq!((second.api, second.features, second.ioctls), (0, 0, 0));
     }
 }
