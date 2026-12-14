@@ -769,6 +769,21 @@ mod tests {
     }
 
     #[test]
+    fn literal_pool_survives_without_mapping_symbols() {
+        let code = [
+            0x5800_0040, // ldr x0, .+8
+            0xd65f_03c0, // ret
+            CODE[1],     // low half looks like svc
+            CODE[2],     // high half looks like mrs
+        ];
+        let t = translate(&exec_with_code(&code), TpMode::Stub).unwrap();
+        assert_eq!(words_at(&t.elf, CODE_AT, code.len()), code);
+        let image = anzu_image::read(&t.image).unwrap();
+        let start = image.segments[0].fileoff + CODE_AT;
+        assert_eq!(words_at(&t.image, start, code.len()), code);
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
