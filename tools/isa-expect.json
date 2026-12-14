@@ -1,0 +1,470 @@
+{
+  "comment": "Expected AArch64 extensions and system register accesses for the pinned AOSP image (docs/isa-usage.md). Policies: ungated, gated (only in listed files), never.",
+  "extensions": {
+    "PAuth (hint space)": {
+      "policy": "ungated",
+      "note": "NOPs on arm64 without PAuth keys"
+    },
+    "BTI": {
+      "policy": "ungated",
+      "note": "NOPs without PROT_BTI"
+    },
+    "LSE": {
+      "policy": "ungated",
+      "note": "Always advertised; outline-atomic helpers use it"
+    },
+    "CRC32": {
+      "policy": "ungated",
+      "note": "Always advertised; ART boot image needs it"
+    },
+    "AES": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.art/lib64/liblzma.so",
+        "apex/com.android.runtime/bin/linker64",
+        "system/bin/bootstrap/linker64",
+        "system/bin/bpftool",
+        "system/bin/init",
+        "system/bin/snapuserd",
+        "system/bin/unwind_info",
+        "system/bin/unwind_reg_info",
+        "system/bin/unwind_symbols",
+        "system/bin/update_engine",
+        "system/lib64/libcrypto.so",
+        "system/lib64/libfdtrack.so",
+        "system/lib64/liblzma.so",
+        "system/lib64/libsnapshot.so",
+        "system/lib64/libz.so",
+        "vendor/lib64/libcrypto.so",
+        "vendor/lib64/libz.so"
+      ],
+      "note": "HWCAP_AES / HWCAP_PMULL"
+    },
+    "SHA1": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.art/bin/dex2oat64",
+        "system/lib64/libcrypto.so",
+        "vendor/lib64/libcrypto.so"
+      ],
+      "note": "HWCAP_SHA1"
+    },
+    "SHA256": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.art/lib64/liblzma.so",
+        "system/bin/adevice_fingerprint",
+        "system/bin/snapshotctl",
+        "system/bin/unwind_info",
+        "system/bin/unwind_reg_info",
+        "system/bin/unwind_symbols",
+        "system/lib64/libcrypto.so",
+        "system/lib64/liblzma.so",
+        "vendor/lib64/libcrypto.so"
+      ],
+      "note": "HWCAP_SHA2"
+    },
+    "SHA512": {
+      "policy": "gated",
+      "files": [
+        "system/bin/snapshotctl",
+        "system/lib64/libcrypto.so",
+        "vendor/lib64/libcrypto.so"
+      ],
+      "note": "HWCAP_SHA512"
+    },
+    "SHA3": {
+      "policy": "gated",
+      "files": [
+        "system/lib64/libcrypto.so",
+        "vendor/lib64/libcrypto.so"
+      ],
+      "note": "HWCAP_SHA3"
+    },
+    "DotProd": {
+      "policy": "gated",
+      "files": [
+        "system/bin/virtual_camera",
+        "system/lib64/libinput.so",
+        "system/lib64/libsfplugin_ccodec_utils.so",
+        "system/lib64/libstagefright.so",
+        "system/lib64/libyuv.so",
+        "vendor/lib64/libcodec2_soft_common.so",
+        "vendor/lib64/libsfplugin_ccodec_utils.so"
+      ],
+      "note": "HWCAP_ASIMDDP"
+    },
+    "I8MM": {
+      "policy": "gated",
+      "files": [
+        "system/bin/virtual_camera",
+        "system/lib64/libsfplugin_ccodec_utils.so",
+        "system/lib64/libstagefright.so",
+        "system/lib64/libyuv.so",
+        "vendor/lib64/libcodec2_soft_common.so",
+        "vendor/lib64/libsfplugin_ccodec_utils.so"
+      ],
+      "note": "HWCAP2_I8MM"
+    },
+    "SVE": {
+      "policy": "gated",
+      "files": [
+        "system/lib64/libjxl.so"
+      ],
+      "note": "Never ungated; HWCAP_SVE / HWCAP2_SVE2"
+    },
+    "SVE2": {
+      "policy": "never",
+      "note": "Never ungated; isa-scan reports SVE/SVE2 under SVE"
+    },
+    "SME": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.runtime/bin/linker64",
+        "apex/com.android.runtime/lib64/bionic/hwasan/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+        "system/bin/adevice_fingerprint",
+        "system/bin/bootstrap/linker64",
+        "system/bin/snapuserd",
+        "system/lib64/bootstrap/hwasan/libc.so",
+        "system/lib64/bootstrap/libc.so"
+      ],
+      "note": "Never ungated; compiler-rt SME ABI routines gated by FMV"
+    },
+    "MTE": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.art/lib64/libart.so",
+        "apex/com.android.art/lib64/libunwindstack.so",
+        "apex/com.android.runtime/bin/linker64",
+        "apex/com.android.runtime/lib64/bionic/hwasan/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libclang_rt.hwasan-aarch64-android.so",
+        "apex/com.android.runtime/lib64/libc_malloc_debug.so",
+        "system/bin/adevice_fingerprint",
+        "system/bin/bootstrap/linker64",
+        "system/bin/snapuserd",
+        "system/lib64/bootstrap/hwasan/libc.so",
+        "system/lib64/bootstrap/libc.so",
+        "system/lib64/bootstrap/libclang_rt.hwasan-aarch64-android.so",
+        "system/lib64/heapprofd_client_api.so",
+        "system/lib64/libclang_rt.asan-aarch64-android.so",
+        "system/lib64/libclang_rt.ubsan_standalone-aarch64-android.so",
+        "system/lib64/libfdtrack.so",
+        "system/lib64/libmemunreachable.so",
+        "system/lib64/libunwindstack.so"
+      ],
+      "note": "Never ungated; HWCAP2_MTE and tagging mode"
+    },
+    "MOPS": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.runtime/bin/linker64",
+        "apex/com.android.runtime/lib64/bionic/hwasan/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+        "system/bin/adevice_fingerprint",
+        "system/bin/bootstrap/linker64",
+        "system/bin/snapuserd",
+        "system/lib64/bootstrap/hwasan/libc.so",
+        "system/lib64/bootstrap/libc.so"
+      ],
+      "note": "Never ungated; HWCAP2_MOPS"
+    },
+    "GCS": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.runtime/lib64/bionic/hwasan/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libclang_rt.hwasan-aarch64-android.so",
+        "system/bin/adevice_fingerprint",
+        "system/bin/snapuserd",
+        "system/lib64/bootstrap/hwasan/libc.so",
+        "system/lib64/bootstrap/libc.so",
+        "system/lib64/bootstrap/libclang_rt.hwasan-aarch64-android.so",
+        "system/lib64/libclang_rt.asan-aarch64-android.so",
+        "system/lib64/libclang_rt.ubsan_standalone-aarch64-android.so"
+      ],
+      "note": "Never ungated; gated by chkfeat"
+    },
+    "CHK": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.runtime/lib64/bionic/hwasan/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libclang_rt.hwasan-aarch64-android.so",
+        "system/bin/adevice_fingerprint",
+        "system/bin/snapuserd",
+        "system/lib64/bootstrap/hwasan/libc.so",
+        "system/lib64/bootstrap/libc.so",
+        "system/lib64/bootstrap/libclang_rt.hwasan-aarch64-android.so",
+        "system/lib64/libclang_rt.asan-aarch64-android.so",
+        "system/lib64/libclang_rt.ubsan_standalone-aarch64-android.so"
+      ],
+      "note": "Hint-space chkfeat in libunwind"
+    },
+    "PAuth_LR": {
+      "policy": "gated",
+      "files": [
+        "apex/com.android.runtime/lib64/bionic/hwasan/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+        "apex/com.android.runtime/lib64/bionic/libclang_rt.hwasan-aarch64-android.so",
+        "system/bin/adevice_fingerprint",
+        "system/bin/snapuserd",
+        "system/lib64/bootstrap/hwasan/libc.so",
+        "system/lib64/bootstrap/libc.so",
+        "system/lib64/bootstrap/libclang_rt.hwasan-aarch64-android.so",
+        "system/lib64/libclang_rt.asan-aarch64-android.so",
+        "system/lib64/libclang_rt.ubsan_standalone-aarch64-android.so"
+      ],
+      "note": "Gated in libunwind"
+    },
+    "PAuth (non-hint)": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "RDM": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "BF16": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FHM": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FP16": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "LRCPC": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "LRCPC2": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "LRCPC3": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FlagM": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FlagM2": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FRINTTS": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "JSCVT": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FCMA": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "SM3": {
+      "policy": "never",
+      "note": "Not on Apple Silicon"
+    },
+    "SM4": {
+      "policy": "never",
+      "note": "Not on Apple Silicon"
+    },
+    "WFxT": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "SB": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "LS64": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "LSE128": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "CLRBHB": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "CPA": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "RPRFM": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FAMINMAX": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "LUT": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "HBC": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "CSSC": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "D128/THE": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "DPB": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "DPB2": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "RNG": {
+      "policy": "never",
+      "note": "Not on Apple Silicon"
+    },
+    "SSBS": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "DIT": {
+      "policy": "never",
+      "note": "Not used in image"
+    },
+    "FP8": {
+      "policy": "never",
+      "note": "Not used in image"
+    }
+  },
+  "sysregs": {
+    "rewritten": {
+      "tpidr_el0": [
+        "mrs",
+        "msr"
+      ],
+      "ctr_el0": [
+        "mrs"
+      ],
+      "midr_el1": [
+        "mrs"
+      ],
+      "mpidr_el1": [
+        "mrs"
+      ],
+      "revidr_el1": [
+        "mrs"
+      ],
+      "id_aa64pfr0_el1": [
+        "mrs"
+      ],
+      "id_aa64pfr1_el1": [
+        "mrs"
+      ],
+      "id_aa64dfr0_el1": [
+        "mrs"
+      ],
+      "id_aa64dfr1_el1": [
+        "mrs"
+      ],
+      "id_aa64isar0_el1": [
+        "mrs"
+      ],
+      "id_aa64isar1_el1": [
+        "mrs"
+      ],
+      "id_aa64isar2_el1": [
+        "mrs"
+      ],
+      "id_aa64mmfr0_el1": [
+        "mrs"
+      ],
+      "id_aa64mmfr1_el1": [
+        "mrs"
+      ],
+      "id_aa64mmfr2_el1": [
+        "mrs"
+      ],
+      "id_aa64zfr0_el1": [
+        "mrs"
+      ],
+      "id_aa64smfr0_el1": [
+        "mrs"
+      ],
+      "tpidr2_el0": [
+        "mrs",
+        "msr"
+      ],
+      "svcr": [
+        "mrs",
+        "msr"
+      ],
+      "svcrsm": [
+        "msr"
+      ],
+      "svcrza": [
+        "msr"
+      ],
+      "svcrsmza": [
+        "msr"
+      ],
+      "tco": [
+        "mrs",
+        "msr"
+      ]
+    },
+    "native": {
+      "cntvct_el0": [
+        "mrs"
+      ],
+      "cntfrq_el0": [
+        "mrs"
+      ],
+      "dczid_el0": [
+        "mrs"
+      ],
+      "nzcv": [
+        "mrs",
+        "msr"
+      ],
+      "fpcr": [
+        "mrs",
+        "msr"
+      ],
+      "fpsr": [
+        "mrs",
+        "msr"
+      ]
+    },
+    "gated": {
+      "gcspr_el0": {
+        "ops": [
+          "mrs"
+        ],
+        "files": [
+          "apex/com.android.runtime/lib64/bionic/hwasan/libc.so",
+          "apex/com.android.runtime/lib64/bionic/libc.so",
+          "system/bin/snapuserd",
+          "system/lib64/bootstrap/hwasan/libc.so",
+          "system/lib64/bootstrap/libc.so",
+          "system/lib64/libclang_rt.asan-aarch64-android.so"
+        ],
+        "note": "Read only after chkfeat in libunwind"
+      }
+    }
+  }
+}
