@@ -174,6 +174,9 @@ fn map_image(path: &Path, shown: &str) -> Result<Loaded, String> {
     maps.map(base as u64, span as u64, vm::anon(0, false, None));
     for s in &image.segments {
         let at = slide + s.vmaddr;
+        if s.name == "__ANZU_STUBS" && std::env::var_os("ANZU_TRACE_STUB_SIGNALS").is_some() {
+            signal::trace_stub_range(at, s.vmsize);
+        }
         let prot = s.prot as libc::c_int;
         if s.filesize > 0 {
             // SAFETY: at lies in the reservation.

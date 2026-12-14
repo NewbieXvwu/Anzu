@@ -76,6 +76,16 @@ impl ProcessSignals {
     }
 }
 
+// Opt-in diagnostic for a single static image. Sample the interrupted
+// host PC before converting it to a guest context. No locks or I/O in
+// the handler, and no dependency on what the guest sees after recovery.
+static STUB_RANGE: std::sync::OnceLock<std::ops::Range<u64>> = std::sync::OnceLock::new();
+static STUB_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn trace_stub_range(start: u64, len: u64) {
+    let _ = STUB_RANGE.set(start..start + len);
+}
+
 static SME: AtomicBool = AtomicBool::new(false);
 /// Set once a second guest process exists: every host signal then reaches
 /// the runtime, which applies the action of the process it arrives in.
@@ -558,6 +568,11 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t
         default_action_in_handler(s, uc);
         return;
     }
+    if to_darwin(s) == Some(libc::SIGUSR1 as u32)
+        && STUB_RANGE.get().is_some_and(|r| r.contains(&mc.__ss.__pc))
+    {
+        STUB_HITS.fetch_add(1, Ordering::Relaxed);
+    }
     let ctx = from_mcontext(mc);
     let mask = thread().mask;
     let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
@@ -685,6 +700,12 @@ pub(super) fn deliverable_pending() -> bool {
 /// Answers the system call `frame` holds, then delivers what is pending.
 pub(super) fn syscall(frame: &mut Frame) {
     let nr = frame.x[8] as u32;
+    if nr == nr::EXIT_GROUP && STUB_RANGE.get().is_some() {
+        eprintln!(
+            "anzu: SIGUSR1 stub samples: {}",
+            STUB_HITS.load(Ordering::Relaxed)
+        );
+    }
     let args = [
         frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
     ];

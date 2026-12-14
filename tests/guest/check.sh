@@ -17,7 +17,19 @@ for name in hello hello-pie bionic files signals binder threads pthreads stub_si
 done
 runner=$(mktemp)
 trap 'rm -f "$runner"' EXIT
-printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --uid 0 "$p.anzu" "$@"\n' \
+printf '#!/bin/sh\np=$1; shift; case "$p" in */stub_signals) export ANZU_TRACE_STUB_SIGNALS=1;; esac; ANZU_STRACE=1 exec "%s" run --root "%s" --uid 0 "$p.anzu" "$@"\n' \
     "$anzu" "$here/root" > "$runner"
 chmod +x "$runner"
-GUEST_TESTS=${GUEST_TESTS:-$tests} "$here/run.sh" "$dir" "$runner"
+selected=${GUEST_TESTS:-$tests}
+status=0
+GUEST_TESTS="$selected" "$here/run.sh" "$dir" "$runner" || status=$?
+case " $selected " in
+    *" stub_signals:"*)
+        # The guest separately rejects a leaked stub PC. Only a raw
+        # host sample can prove coverage once delivery normalises the PC.
+        if ! grep -E '^anzu: SIGUSR1 stub samples: [1-9][0-9]*$' "$dir/stub_signals.err"; then
+            echo "stub_signals: no interrupted PC in __ANZU_STUBS" >&2
+            status=1
+        fi ;;
+esac
+exit "$status"
