@@ -7,7 +7,6 @@ use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirEntryExt, FileTypeExt};
 use std::path::Path;
-use std::sync::Mutex;
 
 use anzu_abi::errno::*;
 
@@ -26,18 +25,18 @@ pub(super) struct Dir {
     pos: usize,
 }
 
-struct Fs {
+/// A process's view of the file system: its root, working directory and
+/// program.
+pub(super) struct Fs {
     root: Root,
     cwd: String,
     exe: String,
 }
 
-static FS: Mutex<Option<Fs>> = Mutex::new(None);
-
 /// Makes `root` the guest's file system; `exe` is the program's guest path
 /// and `cwd` its working directory.
 pub fn init(root: Root, exe: String, cwd: String) {
-    *FS.lock().unwrap() = Some(Fs { root, cwd, exe });
+    *super::task::process().fs.lock().unwrap() = Some(Fs { root, cwd, exe });
 }
 
 /// Makes `exe` the program `/proc/self/exe` names, after `execve`.
@@ -65,7 +64,7 @@ pub fn resolve_cwd(path: &str) -> Result<crate::vfs::Resolved, i64> {
 }
 
 fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {
-    let mut g = FS.lock().unwrap();
+    let mut g = super::task::process().fs.lock().unwrap();
     let fs = g.get_or_insert_with(|| Fs {
         root: Root::new("/", None),
         cwd: "/".to_owned(),

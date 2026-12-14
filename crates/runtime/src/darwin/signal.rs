@@ -42,6 +42,12 @@ struct Shared<T>(UnsafeCell<T>);
 // SAFETY: see the module documentation.
 unsafe impl<T> Sync for Shared<T> {}
 
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Shared::new(T::default())
+    }
+}
+
 impl<T> Shared<T> {
     const fn new(v: T) -> Self {
         Shared(UnsafeCell::new(v))
@@ -54,7 +60,11 @@ impl<T> Shared<T> {
     }
 }
 
-static ACTIONS: Shared<Option<Actions>> = Shared::new(None);
+/// A process's signal actions.
+#[derive(Default)]
+pub(super) struct ProcessSignals {
+    actions: Shared<Actions>,
+}
 static SME: AtomicBool = AtomicBool::new(false);
 
 /// A guest thread's signal state, kept in its task.
@@ -93,7 +103,7 @@ struct Switch {
 
 fn actions() -> &'static mut Actions {
     // SAFETY: see the module documentation.
-    unsafe { ACTIONS.get().get_or_insert_with(Actions::default) }
+    unsafe { task::process().signals.actions.get() }
 }
 
 /// The calling guest thread's signal state.
@@ -797,6 +807,7 @@ struct Start {
     tid: i32,
     clear_tid: u64,
     mask: u64,
+    process: std::sync::Arc<task::Process>,
 }
 
 /// Starts a guest thread at `ctx` with thread pointer `tp` on a new host
@@ -809,6 +820,7 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
         tid,
         clear_tid,
         mask: thread().mask,
+        process: task::this().process.clone(),
     }));
     // The new host thread starts with every host signal blocked, and
     // unblocks the synchronous ones once it has a task.
@@ -840,7 +852,9 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
 extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
     // SAFETY: spawn_thread passed a boxed Start.
     let s = unsafe { Box::from_raw(p.cast::<Start>()) };
-    if let Err(e) = task::start(s.tid, s.clear_tid).and_then(|()| host_altstack()) {
+    if let Err(e) =
+        task::start(s.tid, s.clear_tid, s.process.clone()).and_then(|()| host_altstack())
+    {
         eprintln!("anzu: starting guest thread {}: {e}", s.tid);
         // SAFETY: plain exit.
         unsafe { libc::_exit(127) };
