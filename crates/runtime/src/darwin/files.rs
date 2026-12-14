@@ -215,3 +215,54 @@ pub fn exec() {
     let closed = with(|t| t.exec());
     drop(closed);
 }
+
+#[path = "../guest.rs"]
+pub(super) mod guest;
+
+/// Runtime objects operate on Rust slices. Give them local storage, never
+/// a slice made from the caller's pointer. Counters use one 64-bit word.
+fn object_io(file: &File, object: &Object, addr: u64, len: u64, read: bool) -> i64 {
+    let limit = match object {
+        Object::PropSock(_) => 65536,
+        Object::Userfaultfd(u) if read => return super::uffd::read(u, len),
+        Object::Epoll(_) | Object::Userfaultfd(_) => return -EINVAL,
+        Object::TimerFd(_) if !read => return -EINVAL,
+        _ => 8,
+    };
+    let mut buf = vec![0; len.min(limit) as usize];
+    if read {
+        let n = super::events::read(file, buf.as_mut_ptr() as u64, buf.len() as u64).unwrap();
+        if n <= 0 {
+            return n;
+        }
+        return guest::output(addr, &buf[..n as usize], n);
+    }
+    if guest::read(addr, &mut buf) != buf.len() {
+        return -EFAULT;
+    }
+    super::events::write(file, buf.as_ptr() as u64, buf.len() as u64).unwrap()
+}
+
+pub fn transfer(file: &File, addr: u64, len: u64, offset: Option<i64>, read: bool) -> i64 {
+    if offset.is_none()
+        && let Some(obj) = &file.object
+    {
+        return object_io(file, obj, addr, len, read);
+    }
+    let len = match guest::io_len(addr, len, read) {
+        Ok(n) => n,
+        Err(e) => return -e,
+    };
+    let fd = file.fd();
+    // SAFETY: the host kernel performs the actual copy, including a fresh
+    // access check if a guest thread changed the mapping since io_len.
+    let n = unsafe {
+        match (read, offset) {
+            (true, None) => libc::read(fd, addr as *mut _, len),
+            (false, None) => libc::write(fd, addr as *const _, len),
+            (true, Some(off)) => libc::pread(fd, addr as *mut _, len, off),
+            (false, Some(off)) => libc::pwrite(fd, addr as *const _, len, off),
+        }
+    };
+    super::syscall::ret(n as i64)
+}

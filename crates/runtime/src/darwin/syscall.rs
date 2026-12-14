@@ -620,15 +620,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
     // address space, used as the corresponding Linux call would use them.
     unsafe {
         match nr {
-            nr::WRITE => on_file(a[0], |f| {
-                super::events::write(f, a[1], a[2]).unwrap_or_else(|| {
-                    ret(libc::write(f.fd(), a[1] as *const _, a[2] as usize) as i64)
-                })
-            }),
-            nr::READ => on_file(a[0], |f| {
-                super::events::read(f, a[1], a[2]).unwrap_or_else(|| {
-                    ret(libc::read(f.fd(), a[1] as *mut _, a[2] as usize) as i64)
-                })
+            nr::READ | nr::WRITE => on_file(a[0], |f| {
+                files::transfer(f, a[1], a[2], None, nr == nr::READ)
             }),
             nr::WRITEV => on_file(a[0], |f| {
                 if let Some(files::Object::PropSock(p)) = &f.object {
@@ -767,11 +760,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::READLINKAT => fs::readlinkat(a[0] as i32, a[1], a[2], a[3]),
             nr::GETDENTS64 => fs::getdents64(a[0] as i32, a[1], a[2]),
             nr::LSEEK => fs::lseek(a[0] as i32, a[1], a[2]),
-            nr::PREAD64 => on_fd(a[0], |fd| {
-                ret(libc::pread(fd, a[1] as *mut _, a[2] as usize, a[3] as libc::off_t) as i64)
-            }),
-            nr::PWRITE64 => on_fd(a[0], |fd| {
-                ret(libc::pwrite(fd, a[1] as *const _, a[2] as usize, a[3] as libc::off_t) as i64)
+            nr::PREAD64 | nr::PWRITE64 => on_file(a[0], |f| {
+                files::transfer(f, a[1], a[2], Some(a[3] as i64), nr == nr::PREAD64)
             }),
             nr::FSTATFS => fs::fstatfs(a[0] as i32, a[1]),
             nr::STATFS => fs::statfs(a[0], a[1]),
