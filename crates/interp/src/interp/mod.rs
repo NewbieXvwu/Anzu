@@ -233,6 +233,36 @@ impl Aarch64Interp {
         }
     }
 
+    #[inline]
+    pub(crate) fn exec_dp_imm_op(&mut self, instr: u32) -> Step {
+        self.exec_dp_imm(instr)
+    }
+
+    #[inline]
+    pub(crate) fn exec_ldst_op<M: Memory>(&mut self, instr: u32, mem: &mut M) -> Step {
+        self.exec_ldst(instr, mem)
+    }
+
+    #[inline]
+    pub(crate) fn exec_dp_reg_op(&mut self, instr: u32) -> Step {
+        self.exec_dp_reg(instr)
+    }
+
+    #[inline]
+    pub(crate) fn exec_simd_fp_op(&mut self, instr: u32) -> Step {
+        self.exec_simd_fp(instr)
+    }
+
+    #[inline]
+    pub(crate) fn exec_system_op<M: Memory, S: SysRegHandler>(
+        &mut self,
+        instr: u32,
+        mem: &mut M,
+        sysregs: &mut S,
+    ) -> Step {
+        self.exec_system(instr, mem, sysregs)
+    }
+
     /// Execute one instruction word: dispatch on `op0` (bits 28:25).
     #[inline]
     pub(crate) fn exec<M: Memory, S: SysRegHandler>(

@@ -35,7 +35,10 @@ From the top:
    runtime, every `tpidr_el0` access is rewritten (XNU keeps the CPU number
    there, see [thread pointer](thread-pointer.md)), and so are `x18` uses
    where the host needs it. A dynamic loader maps the result at the ELF's own addresses.
-   Code that was not translated runs in an interpreter, slowly.
+   Code that was not translated runs in an interpreter, slowly; its
+   dispatcher hands control back to native code as soon as a branch target
+   reaches a translated address, passing the full `#[repr(C)]` register
+   state across the boundary.
 
 A build pipeline unpacks a system image, translates it, signs the result and
 packages one app per ROM. An image it has not translated still runs, in the
