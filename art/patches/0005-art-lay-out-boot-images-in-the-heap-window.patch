@@ -14,10 +14,12 @@ runtime's stubs in place of the oat file's trampolines.
  art/runtime/gc/heap.h               |  4 ++-
  art/runtime/gc/space/image_space.cc | 25 +++++++++------
  art/runtime/lock_word.h             | 12 ++++++++
+ art/runtime/mirror/class-inl.h      | 21 ++++++++++---
+ art/runtime/mirror/class.h          |  5 +++
  art/runtime/oat/image-inl.h         |  2 +-
  art/runtime/oat/image.cc            |  3 +-
  art/runtime/oat/image.h             | 17 ++++++++---
- 8 files changed, 99 insertions(+), 22 deletions(-)
+ 10 files changed, 121 insertions(+), 26 deletions(-)
 
 diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
 index cfd76803ac6e59a202ce73123c5126e33138bef7..56d92f633d0b9508837a22ee6c8deba61b4bccce 100644
@@ -240,6 +242,60 @@ index 351b183cb7ddcc096089bb130479bd375df30736..0e061f616c3b0945ebc3d3ab4ad84c96
    static LockWord FromHashCode(uint32_t hash_code, uint32_t gc_state) {
      CHECK_LE(hash_code, static_cast<uint32_t>(kMaxHash));
      // DCHECK_EQ(gc_bits & kGCStateMaskToggled, 0U);
+diff --git a/art/runtime/mirror/class-inl.h b/art/runtime/mirror/class-inl.h
+index 3835b58fa83e9e410d76a0b9425b2088edd0deaf..e359c03d16de4b33415beb2a296c0616e8684bc3 100644
+--- a/art/runtime/mirror/class-inl.h
++++ b/art/runtime/mirror/class-inl.h
+@@ -1264,16 +1264,29 @@ inline void Class::FixupNativePointer(
+   }
+ }
+ 
++template <typename T, VerifyObjectFlags kVerifyFlags, typename Visitor>
++inline void Class::FixupEncodedNativePointer(
++    Class* dest, const Visitor& visitor, MemberOffset member_offset) {
++  T* old_value = DecodeHeapReference<T>(
++      static_cast<uint32_t>(GetField32<kVerifyFlags>(member_offset)));
++  T* new_value = visitor(old_value);
++  if (old_value != new_value) {
++    dest->SetField32</* kTransactionActive= */ false,
++                     /* kCheckTransaction= */ true,
++                     kVerifyNone>(member_offset, EncodeHeapReference(new_value));
++  }
++}
++
+ template <VerifyObjectFlags kVerifyFlags, typename Visitor>
+ inline void Class::FixupNativePointers(Class* dest,
+                                        PointerSize pointer_size,
+                                        const Visitor& visitor) {
+   // Update the field array.
+-  FixupNativePointer<LengthPrefixedArray<ArtField>*, kVerifyFlags>(
+-      dest, PointerSize::k32, visitor, OFFSET_OF_OBJECT_MEMBER(Class, fields_));
++  FixupEncodedNativePointer<LengthPrefixedArray<ArtField>, kVerifyFlags>(
++      dest, visitor, OFFSET_OF_OBJECT_MEMBER(Class, fields_));
+   // Update method array.
+-  FixupNativePointer<LengthPrefixedArray<ArtMethod>*, kVerifyFlags>(
+-      dest, PointerSize::k32, visitor, OFFSET_OF_OBJECT_MEMBER(Class, methods_));
++  FixupEncodedNativePointer<LengthPrefixedArray<ArtMethod>, kVerifyFlags>(
++      dest, visitor, OFFSET_OF_OBJECT_MEMBER(Class, methods_));
+   // Fix up embedded tables.
+   if (!IsTemp<kVerifyNone>() && ShouldHaveEmbeddedVTable<kVerifyNone>()) {
+     for (int32_t i = 0, count = GetEmbeddedVTableLength<kVerifyFlags>(); i < count; ++i) {
+diff --git a/art/runtime/mirror/class.h b/art/runtime/mirror/class.h
+index ae7af013b6378899957dec6459590b5a83898c39..9ce39ff49a874fa323d20216bf31d6c5727a1c56 100644
+--- a/art/runtime/mirror/class.h
++++ b/art/runtime/mirror/class.h
+@@ -1473,6 +1473,11 @@ class EXPORT MANAGED Class final : public Object {
+       Class* dest, PointerSize pointer_size, const Visitor& visitor, MemberOffset member_offset)
+       REQUIRES_SHARED(Locks::mutator_lock_);
+ 
++  // For fields_ and methods_, which hold heap reference encoded pointers.
++  template <typename T, VerifyObjectFlags kVerifyFlags, typename Visitor>
++  void FixupEncodedNativePointer(Class* dest, const Visitor& visitor, MemberOffset member_offset)
++      REQUIRES_SHARED(Locks::mutator_lock_);
++
+   ALWAYS_INLINE static ArraySlice<ArtMethod> GetMethodsSliceRangeUnchecked(
+       LengthPrefixedArray<ArtMethod>* methods,
+       PointerSize pointer_size,
 diff --git a/art/runtime/oat/image-inl.h b/art/runtime/oat/image-inl.h
 index b87bcb23130a530b9814ee4f83fcbc3c4b2890b4..c44b934bd1564b098c4f449ddcd5669eb641bafc 100644
 --- a/art/runtime/oat/image-inl.h
