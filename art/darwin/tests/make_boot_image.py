@@ -54,7 +54,9 @@ def main():
                *[f"--dex-location={jar}" for jar in jars],
                "--image=" + os.path.join(isa_dir, "boot.art"),
                "--oat-file=" + os.path.join(isa_dir, "boot.oat"),
-               "--single-image", "--image-format=uncompressed",
+               # dex2oat asks for this with --single-image on a host; it matters
+               # only for compiled code, and this image has none.
+               "--single-image", "--force-allow-oj-inlines", "--image-format=uncompressed",
                "--instruction-set=arm64", "--compiler-filter=verify",
                "--base=0x70000000", "--android-root=" + os.path.join(root, "system"),
                "--avoid-storing-invocation", "-j4"]
