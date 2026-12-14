@@ -49,9 +49,11 @@ target_compile_definitions(art_config INTERFACE
   USE_D8_DESUGAR=1 _LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
 # No read barrier: leave ART_USE_READ_BARRIER undefined, since several
 # upstream paths test only whether it is defined.
+# Protected visibility, as upstream: the assembly addresses the runtime's
+# globals directly, which needs them bound within libart.
 target_compile_options(art_config INTERFACE
   "$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions;-Wno-invalid-offsetof>"
-  -fno-omit-frame-pointer)
+  "$<$<COMPILE_LANGUAGE:C,CXX>:-fvisibility=protected>" -fno-omit-frame-pointer)
 target_include_directories(art_config INTERFACE
   "${PROJECT_SOURCE_DIR}/include" "${GENERATED}" "${AOSP_ROOT}/bionic/libc/platform"
   "${AOSP_ROOT}/art" "${AOSP_ROOT}/art/runtime" "${AOSP_ROOT}/art/libartbase"
