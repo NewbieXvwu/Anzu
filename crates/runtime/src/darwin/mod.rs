@@ -260,46 +260,17 @@ pub(crate) fn cpu() -> &'static CpuModel {
     })
 }
 
-/// Slot table values for rewritten `CTR_EL0` and ID-register reads, matching
-/// `hwcap()` and the host's cache line size (`IDC` and `DIC` clear).
-///
-/// TODO(#33): take these directly from `crate::cpu::CpuModel` once #33 merges.
-fn build_slots(entry_fn: u64, tp_tsd_offset: u64, caps: u64) -> [u64; slot::COUNT] {
-    let line = sysctl_u64("hw.cachelinesize").unwrap_or(64).max(4);
-    let log2_words = u64::from((line / 4).ilog2()).min(15);
-    // CTR_EL0: RES1=1, L1Ip=PIPT(3), IminLine/DminLine/ERG/CWG from host, IDC=0, DIC=0.
-    let ctr_el0 = (1u64 << 31)
-        | (log2_words << 24)
-        | (log2_words << 20)
-        | (log2_words << 16)
-        | (3u64 << 14)
-        | log2_words;
-
-    let dit: u64 = u64::from(caps & HWCAP_DIT != 0);
-    let id_aa64pfr0 = 0x0000_0000_0011_0011 | (dit << 48);
-    let flagm: u64 = u64::from(caps & HWCAP_FLAGM != 0);
-    // AES=2, SHA1=1, SHA2=2, CRC32=1, Atomic=2, RDM=1, SHA3=1, DP=1, FHM=1, TS=flagm.
-    let id_aa64isar0 = 0x0001_1001_1021_2120 | (flagm << 52);
-    let lrcpc: u64 = if caps & HWCAP_ILRCPC != 0 { 2 } else { 1 };
-    let sb: u64 = u64::from(caps & HWCAP_SB != 0);
-    // DPB=1, JSCVT=1, FCMA=1, LRCPC=1/2, SB=0/1.
-    let id_aa64isar1 = 0x0000_0000_0001_1001 | (lrcpc << 20) | (sb << 36);
-    let uscat: u64 = u64::from(caps & HWCAP_USCAT != 0);
-    let id_aa64mmfr2 = uscat << 32;
-
-    let mut slots = [0u64; slot::COUNT];
+/// Slot table values for rewritten `CTR_EL0` and ID-register reads, taken
+/// directly from `cpu().regs()` so `AT_HWCAP`, `/proc/cpuinfo` and `mrs` reads
+/// all describe the same CPU.
+fn build_slots(
+    entry_fn: u64,
+    tp_tsd_offset: u64,
+    regs: &crate::cpu::SysRegs,
+) -> [u64; slot::COUNT] {
+    let mut slots = crate::cpu::sysreg_slots(regs);
     slots[(slot::SYSCALL_ENTRY / 8) as usize] = entry_fn;
     slots[(slot::TP_TSD_OFFSET / 8) as usize] = tp_tsd_offset;
-    slots[(slot::CTR_EL0 / 8) as usize] = ctr_el0;
-    slots[(slot::MIDR_EL1 / 8) as usize] = 0x410f_d0c0;
-    slots[(slot::MPIDR_EL1 / 8) as usize] = 1 << 31;
-    slots[(slot::REVIDR_EL1 / 8) as usize] = 0;
-    slots[(slot::ID_AA64PFR0_EL1 / 8) as usize] = id_aa64pfr0;
-    slots[(slot::ID_AA64DFR0_EL1 / 8) as usize] = 0x6;
-    slots[(slot::ID_AA64ISAR0_EL1 / 8) as usize] = id_aa64isar0;
-    slots[(slot::ID_AA64ISAR1_EL1 / 8) as usize] = id_aa64isar1;
-    slots[(slot::ID_AA64MMFR0_EL1 / 8) as usize] = 0xFF00_0000;
-    slots[(slot::ID_AA64MMFR2_EL1 / 8) as usize] = id_aa64mmfr2;
     slots
 }
 
@@ -408,7 +379,7 @@ pub fn run(
     } else {
         entry::anzu_syscall_entry as *const () as u64
     };
-    translated::set_slots(build_slots(entry_fn, 8 * key as u64, hwcap()));
+    translated::set_slots(build_slots(entry_fn, 8 * key as u64, cpu().regs()));
     task::init()?;
     futex::init()?;
     signal::init(sme)?;

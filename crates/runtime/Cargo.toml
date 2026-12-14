@@ -10,10 +10,10 @@ publish.workspace = true
 
 [dependencies]
 anzu-abi.workspace = true
+anzu-image.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 anzu-binder.workspace = true
-anzu-image.workspace = true
 anzu-props.workspace = true
 libc.workspace = true
 mach2.workspace = true

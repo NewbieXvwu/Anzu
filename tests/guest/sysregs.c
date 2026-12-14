@@ -4,7 +4,12 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/auxv.h>
 #include <unistd.h>
+
+#ifndef HWCAP_ATOMICS
+#define HWCAP_ATOMICS (1UL << 8)
+#endif
 
 static int is_pow2_line(unsigned v) {
     return v >= 16 && v <= 256 && (v & (v - 1)) == 0;
@@ -37,7 +42,10 @@ int main(void) {
     unsigned atomic = (unsigned)((isar0 >> 20) & 0xf);
     printf("midr %s\n", midr != 0 ? "ok" : "bad");
     printf("mpidr %s\n", mpidr != 0 ? "ok" : "bad");
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    int has_atomics = (hwcap & HWCAP_ATOMICS) != 0;
     printf("isar0 %s\n", (crc32 >= 1 && atomic >= 2) ? "ok" : "bad");
+    printf("hwcap atomics %s\n", (has_atomics == (atomic >= 2)) ? "ok" : "bad");
     printf("id_reads %s\n", (pfr0 | revidr | isar1) != ~0ULL ? "ok" : "bad");
     fflush(stdout);
     return 0;

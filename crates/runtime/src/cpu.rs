@@ -329,6 +329,33 @@ impl SysRegs {
     }
 }
 
+/// Fills the `__ANZU_DATA` slot table with the emulated system-register
+/// values from `regs`, leaving runtime-owned slots (`SYSCALL_ENTRY`,
+/// `TP_TSD_OFFSET`) zeroed for the caller to populate.
+#[must_use]
+pub const fn sysreg_slots(regs: &SysRegs) -> [u64; anzu_image::slot::COUNT] {
+    use anzu_image::slot;
+    let mut slots = [0u64; slot::COUNT];
+    slots[(slot::CTR_EL0 / 8) as usize] = regs.ctr_el0;
+    slots[(slot::MIDR_EL1 / 8) as usize] = regs.midr_el1;
+    slots[(slot::MPIDR_EL1 / 8) as usize] = regs.mpidr_el1;
+    slots[(slot::REVIDR_EL1 / 8) as usize] = regs.revidr_el1;
+    slots[(slot::ID_AA64PFR0_EL1 / 8) as usize] = regs.id_aa64pfr0_el1;
+    slots[(slot::ID_AA64PFR1_EL1 / 8) as usize] = regs.id_aa64pfr1_el1;
+    slots[(slot::ID_AA64PFR2_EL1 / 8) as usize] = regs.id_aa64pfr2_el1;
+    slots[(slot::ID_AA64ZFR0_EL1 / 8) as usize] = regs.id_aa64zfr0_el1;
+    slots[(slot::ID_AA64SMFR0_EL1 / 8) as usize] = regs.id_aa64smfr0_el1;
+    slots[(slot::ID_AA64DFR0_EL1 / 8) as usize] = regs.id_aa64dfr0_el1;
+    slots[(slot::ID_AA64DFR1_EL1 / 8) as usize] = regs.id_aa64dfr1_el1;
+    slots[(slot::ID_AA64ISAR0_EL1 / 8) as usize] = regs.id_aa64isar0_el1;
+    slots[(slot::ID_AA64ISAR1_EL1 / 8) as usize] = regs.id_aa64isar1_el1;
+    slots[(slot::ID_AA64ISAR2_EL1 / 8) as usize] = regs.id_aa64isar2_el1;
+    slots[(slot::ID_AA64MMFR0_EL1 / 8) as usize] = regs.id_aa64mmfr0_el1;
+    slots[(slot::ID_AA64MMFR1_EL1 / 8) as usize] = regs.id_aa64mmfr1_el1;
+    slots[(slot::ID_AA64MMFR2_EL1 / 8) as usize] = regs.id_aa64mmfr2_el1;
+    slots
+}
+
 /// Complete guest-visible CPU model computed from `host ∩ interpreter`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CpuModel {
@@ -1135,5 +1162,67 @@ mod tests {
         let m = CpuModel::from_host(h);
         // IminLine = 4 (64B), DminLine = ERG = CWG = 5 (128B), L1Ip = PIPT (3), RES1 = 1.
         assert_eq!(m.regs().ctr_el0, 0x8555_c004);
+    }
+
+    #[test]
+    fn sysreg_slots_match_sysregs_get_for_every_slot() {
+        use anzu_image::slot;
+
+        // Distinct non-zero sentinel per register so no two slots can be swapped.
+        let sentinel = SysRegs {
+            midr_el1: 0x0101,
+            mpidr_el1: 0x0202,
+            revidr_el1: 0x0303,
+            ctr_el0: 0x0404,
+            id_aa64pfr0_el1: 0x0505,
+            id_aa64pfr1_el1: 0x0606,
+            id_aa64pfr2_el1: 0x0707,
+            id_aa64zfr0_el1: 0x0808,
+            id_aa64smfr0_el1: 0x0909,
+            id_aa64isar0_el1: 0x0a0a,
+            id_aa64isar1_el1: 0x0b0b,
+            id_aa64isar2_el1: 0x0c0c,
+            id_aa64mmfr0_el1: 0x0d0d,
+            id_aa64mmfr1_el1: 0x0e0e,
+            id_aa64mmfr2_el1: 0x0f0f,
+            id_aa64dfr0_el1: 0x1010,
+            id_aa64dfr1_el1: 0x1111,
+        };
+        let model = CpuModel::from_host(host_m4());
+
+        let mapping = [
+            (slot::CTR_EL0, SYSREG_CTR_EL0),
+            (slot::MIDR_EL1, SYSREG_MIDR_EL1),
+            (slot::MPIDR_EL1, SYSREG_MPIDR_EL1),
+            (slot::REVIDR_EL1, SYSREG_REVIDR_EL1),
+            (slot::ID_AA64PFR0_EL1, SYSREG_ID_AA64PFR0_EL1),
+            (slot::ID_AA64PFR1_EL1, SYSREG_ID_AA64PFR1_EL1),
+            (slot::ID_AA64PFR2_EL1, SYSREG_ID_AA64PFR2_EL1),
+            (slot::ID_AA64ZFR0_EL1, SYSREG_ID_AA64ZFR0_EL1),
+            (slot::ID_AA64SMFR0_EL1, SYSREG_ID_AA64SMFR0_EL1),
+            (slot::ID_AA64DFR0_EL1, SYSREG_ID_AA64DFR0_EL1),
+            (slot::ID_AA64DFR1_EL1, SYSREG_ID_AA64DFR1_EL1),
+            (slot::ID_AA64ISAR0_EL1, SYSREG_ID_AA64ISAR0_EL1),
+            (slot::ID_AA64ISAR1_EL1, SYSREG_ID_AA64ISAR1_EL1),
+            (slot::ID_AA64ISAR2_EL1, SYSREG_ID_AA64ISAR2_EL1),
+            (slot::ID_AA64MMFR0_EL1, SYSREG_ID_AA64MMFR0_EL1),
+            (slot::ID_AA64MMFR1_EL1, SYSREG_ID_AA64MMFR1_EL1),
+            (slot::ID_AA64MMFR2_EL1, SYSREG_ID_AA64MMFR2_EL1),
+        ];
+        // Runtime-owned slots (SYSCALL_ENTRY, TP_TSD_OFFSET) plus all sysreg slots.
+        assert_eq!(mapping.len() + 2, slot::COUNT);
+
+        for regs in [&sentinel, model.regs()] {
+            let slots = sysreg_slots(regs);
+            assert_eq!(slots[(slot::SYSCALL_ENTRY / 8) as usize], 0);
+            assert_eq!(slots[(slot::TP_TSD_OFFSET / 8) as usize], 0);
+            for (offset, key) in mapping {
+                assert_eq!(
+                    Some(slots[(offset / 8) as usize]),
+                    regs.get(key),
+                    "slot offset {offset} disagreed with SysRegs::get({key:#x})"
+                );
+            }
+        }
     }
 }

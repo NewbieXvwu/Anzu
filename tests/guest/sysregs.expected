@@ -4,4 +4,5 @@ sysconf icache ok
 midr ok
 mpidr ok
 isar0 ok
+hwcap atomics ok
 id_reads ok
