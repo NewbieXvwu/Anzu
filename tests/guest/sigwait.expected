@@ -1,0 +1,8 @@
+no SA_RESTART
+nanosleep: ok
+clock_nanosleep relative: ok
+clock_nanosleep absolute: ok
+SA_RESTART
+nanosleep: ok
+clock_nanosleep relative: ok
+clock_nanosleep absolute: ok
