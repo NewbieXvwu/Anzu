@@ -140,7 +140,8 @@ fn lib(guest: &str) -> Option<Arc<Lib>> {
 
 /// Maps `file` at `off` the way a translated file is mapped, if it is a
 /// translated file and `off` starts one of its code or slot segments.
-/// `prot` and `flags` are Darwin values. Returns the result as `mmap` would.
+/// Returns the mmap result and whether it came from signed code,
+/// including when the caller initially maps that code without PROT_EXEC.
 pub(super) fn mmap(
     file: &super::files::File,
     addr: u64,
@@ -148,7 +149,7 @@ pub(super) fn mmap(
     prot_: i32,
     flags: i32,
     off: u64,
-) -> Option<i64> {
+) -> Option<(i64, bool)> {
     DIR.get()?;
     let guest = file.path.as_deref()?;
     let fd = file.fd();
@@ -169,13 +170,16 @@ pub(super) fn mmap(
                 seg.fileoff as libc::off_t,
             )
         };
-        return Some(if p == libc::MAP_FAILED {
-            super::syscall::errno()
-        } else {
-            p as i64
-        });
+        return Some((
+            if p == libc::MAP_FAILED {
+                super::syscall::errno()
+            } else {
+                p as i64
+            },
+            true,
+        ));
     }
-    if seg.name != "__ANZU_DATA" {
+    if seg.name != "__ANZU_DATA" || prot_ & libc::PROT_EXEC != 0 {
         return None;
     }
     // The slot segment: map it, then fill in the slots.
@@ -191,13 +195,13 @@ pub(super) fn mmap(
             off as libc::off_t,
         );
         if p == libc::MAP_FAILED {
-            return Some(super::syscall::errno());
+            return Some((super::syscall::errno(), false));
         }
         let slots = p as u64 + lib.opened.image.info.slots - seg.vmaddr;
         fill_slots(slots);
         if prot_ & libc::PROT_WRITE == 0 {
             libc::mprotect(p, len as usize, prot_);
         }
-        Some(p as i64)
+        Some((p as i64, false))
     }
 }

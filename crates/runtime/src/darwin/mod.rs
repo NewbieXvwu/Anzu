@@ -5,6 +5,7 @@
 mod binder;
 mod entry;
 mod events;
+mod fallback;
 mod fault;
 mod files;
 mod fork;
@@ -193,7 +194,10 @@ fn map_image(path: &Path, shown: &str) -> Result<Loaded, String> {
             maps.map(
                 at,
                 vm::pages(s.filesize),
-                vm::file(prot as u64, false, shown, file.as_raw_fd(), s.fileoff),
+                crate::mm::Region {
+                    native: prot & libc::PROT_EXEC != 0,
+                    ..vm::file(prot as u64, false, shown, file.as_raw_fd(), s.fileoff)
+                },
             );
         }
         if s.vmsize > s.filesize {

@@ -233,7 +233,7 @@ impl Host<'_> {
                         start: s,
                         len: r.end - s,
                         region,
-                        prot: r.prot & 7,
+                        prot: r.host_prot() & 7,
                         anon: matches!(r.backing, Backing::Anon(_)),
                     }
                 })

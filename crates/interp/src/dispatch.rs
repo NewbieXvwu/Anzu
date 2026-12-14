@@ -207,6 +207,28 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
+    /// Dispatch without retaining decoded words across instruction boundaries.
+    /// Use this for mutable guest code whose native writers cannot notify a
+    /// block cache. The fetch callback can deliver a signal, return the next
+    /// instruction, or stop at a translated address or a fetch fault.
+    /// SVC exits before advancing PC so the runtime can use its native entry.
+    pub fn run_uncached<M: Memory, S: SysRegHandler>(
+        cpu: &mut Interpreter,
+        mem: &mut M,
+        sysregs: &mut S,
+        mut fetch: impl FnMut(&Interpreter) -> Result<u32, Exit>,
+    ) -> Exit {
+        loop {
+            let word = match fetch(cpu) {
+                Ok(word) => word,
+                Err(exit) => return exit,
+            };
+            if let Some(exit) = cpu.step_insn(word, mem, sysregs) {
+                return exit;
+            }
+        }
+    }
+
     /// Creates a new dispatcher with an empty block cache.
     #[must_use]
     pub fn new() -> Self {

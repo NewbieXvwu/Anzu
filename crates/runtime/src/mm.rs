@@ -29,6 +29,9 @@ pub struct Region {
     /// `MAP_SHARED`: writes reach the backing object and other mappings
     /// of it, so fork emulation leaves the pages alone.
     pub shared: bool,
+    /// This range was loaded from a signed code segment. Guest PROT_EXEC
+    /// alone never authorises native execution.
+    pub native: bool,
     /// What backs the pages.
     pub backing: Backing,
 }
@@ -48,7 +51,21 @@ pub enum Backing {
     },
 }
 
+/// Darwin must fault on instruction fetch from untranslated guest code.
+/// The interpreter needs to read even an execute-only guest page.
+pub fn host_prot(prot: u32, native: bool) -> u32 {
+    if !native && prot & PROT_EXEC != 0 {
+        (prot & !PROT_EXEC) | PROT_READ
+    } else {
+        prot
+    }
+}
+
 impl Region {
+    pub fn host_prot(&self) -> u32 {
+        host_prot(self.prot, self.native)
+    }
+
     fn split_off(&mut self, start: u64, at: u64) -> Region {
         let mut right = self.clone();
         if let Backing::File { offset, .. } = &mut right.backing {
@@ -60,7 +77,7 @@ impl Region {
 
     /// Whether `next`, starting at `self.end`, continues this region.
     fn continues(&self, start: u64, next: &Region) -> bool {
-        if self.prot != next.prot || self.shared != next.shared {
+        if self.prot != next.prot || self.shared != next.shared || self.native != next.native {
             return false;
         }
         match (&self.backing, &next.backing) {
@@ -368,6 +385,7 @@ mod tests {
             end: 0,
             prot,
             shared: false,
+            native: false,
             backing: Backing::Anon(None),
         }
     }
@@ -377,6 +395,7 @@ mod tests {
             end: 0,
             prot,
             shared: false,
+            native: false,
             backing: Backing::File {
                 path: "/system/lib64/libc.so".into(),
                 dev: 1,
@@ -565,6 +584,30 @@ mod tests {
             layout(&m),
             [(20, 21, PROT_READ), (21, 23, RW), (23, 24, PROT_READ)]
         );
+    }
+
+    #[test]
+    fn execute_permission_does_not_grant_native_provenance() {
+        let mut m = Maps::new();
+        let rx = PROT_READ | PROT_EXEC;
+        m.map(
+            P,
+            P,
+            Region {
+                native: true,
+                ..file(rx, 0)
+            },
+        );
+        m.map(2 * P, P, file(rx, P));
+        assert_eq!(m.iter().count(), 2);
+        assert!(m.protect(P, 2 * P, RW));
+        assert!(m.protect(P, 2 * P, rx));
+        assert_eq!(m.find(P).unwrap().1.host_prot(), rx);
+        assert_eq!(m.find(2 * P).unwrap().1.host_prot(), PROT_READ);
+        assert!(m.remap(2 * P, P, 4 * P, P));
+        assert_eq!(m.find(4 * P).unwrap().1.host_prot(), PROT_READ);
+        m.map(P, P, anon(PROT_EXEC));
+        assert_eq!(m.find(P).unwrap().1.host_prot(), PROT_READ);
     }
 
     #[test]
