@@ -3,6 +3,7 @@
 //! open file remembers its guest path ([`super::files`]), for `*at` calls,
 //! `fchdir` and `/proc/self/fd`. `/proc/self` and `/proc/thread-self` are
 //! synthetic: `exe`, `fd` and `attr/current`, the SELinux context.
+//! `/dev/kmsg` opened for writing is the runtime's standard error.
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -225,6 +226,18 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
     };
     if path.starts_with('/') && super::binder::is_device(&path) {
         return super::binder::open(&path, f);
+    }
+    if path == "/dev/kmsg" {
+        // The kernel log, written to, is the runtime's standard error.
+        if f & libc::O_ACCMODE != libc::O_WRONLY {
+            return -EACCES;
+        }
+        // SAFETY: a duplicate of the runtime's own standard error.
+        let fd = unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return errno();
+        }
+        return files::install_host(fd, Some(path), f & libc::O_CLOEXEC != 0);
     }
     with(|fs| {
         let follow = f & libc::O_NOFOLLOW == 0;

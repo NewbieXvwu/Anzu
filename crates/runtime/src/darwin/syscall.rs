@@ -429,8 +429,30 @@ pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
 /// Prints one traced system call when tracing is on.
 pub(super) fn trace(nr: u32, a: [u64; 6], r: i64) {
     if STRACE.load(Ordering::Relaxed) {
+        // The path of a call that takes one, after the arguments.
+        let path = match nr {
+            nr::OPENAT
+            | nr::NEWFSTATAT
+            | nr::FACCESSAT
+            | nr::FACCESSAT2
+            | nr::READLINKAT
+            | nr::EXECVEAT
+            | nr::UNLINKAT
+            | nr::MKDIRAT
+            | nr::STATX => a[1],
+            nr::EXECVE | nr::STATFS | nr::CHDIR => a[0],
+            _ => 0,
+        };
+        let path = if path != 0 && r != -EFAULT {
+            // SAFETY: the guest passed this NUL-terminated string to the
+            // call, which did not fault on it.
+            let s = unsafe { std::ffi::CStr::from_ptr(path as *const libc::c_char) };
+            format!(" {:?}", String::from_utf8_lossy(s.to_bytes()))
+        } else {
+            String::new()
+        };
         eprintln!(
-            "anzu: {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}",
+            "anzu: {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}{path}",
             anzu_abi::syscall_name(nr).unwrap_or("?"),
             a[0],
             a[1],
