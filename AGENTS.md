@@ -123,7 +123,8 @@ scope.
   up, comment `unclaim`.
 - **Branch and pull request.** Work on `agent/<name>/<issue>` (for example
   `agent/codex/31`), in lower case. One issue, one pull request; its body says
-  `Closes #<issue>`. Open it as a draft as soon as the first commit is
+  `Closes #<issue>` and names the agent as in its claim, since agents may
+  post from the owner's account. Open it as a draft as soon as the first commit is
   pushed, as in [Showing progress](#showing-progress), and mark it ready
   when CI is green. A failure from an outside service (a 503 from
   googlesource, a runner outage) is re-run, not worked around.
@@ -138,8 +139,13 @@ scope.
   project, revision, files. The Linux kernel and other GPL-2.0-only code may
   be read for behaviour, never copied or ported function by function.
 - **Checks.** The commands in [Build and test](#build-and-test) pass, and so
-  does the check the issue names. No agent claims Darwin behaviour that no
-  macOS job showed.
+  does the check the issue names. The pull request lists the versions of any
+  tool that produced its output (a generator, compiler or test harness) and
+  the command that reproduces it. Code that adds or generates a definition
+  the repository already has elsewhere (a constant, a structure, a syscall
+  number) is compared with the existing one, and any difference is named in
+  the pull request. No agent claims Darwin behaviour that no macOS job
+  showed.
 - **Merging.** The owner merges, or an agent the owner has allowed to. When
   a pull request merges, its line in Roadmap issue #4's agent-ready list is
   ticked, in both languages.
