@@ -284,10 +284,11 @@ fn wait_child<'a>(
 ) -> Result<Option<task::Child>, i64> {
     const WNOHANG: u64 = 1;
     let selects = |c: &task::Child| pid <= 0 || c.pid == pid;
-    if !children.iter().any(selects) {
-        return Err(ECHILD);
-    }
     loop {
+        // Another waiter may have reaped the last match while we slept.
+        if !children.iter().any(selects) {
+            return Err(ECHILD);
+        }
         if let Some(i) = children
             .iter()
             .position(|c| selects(c) && c.status.is_some())
