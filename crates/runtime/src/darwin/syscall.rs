@@ -451,8 +451,11 @@ pub(super) fn trace(nr: u32, a: [u64; 6], r: i64) {
         } else {
             String::new()
         };
+        let who = super::task::current()
+            .map(|t| format!("{}/{} ", super::task::process().pid(), t.tid()))
+            .unwrap_or_default();
         eprintln!(
-            "anzu: {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}{path}",
+            "anzu: {who}{}({:#x}, {:#x}, {:#x}, {:#x}) = {r}{path}",
             anzu_abi::syscall_name(nr).unwrap_or("?"),
             a[0],
             a[1],
