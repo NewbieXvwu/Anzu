@@ -5,6 +5,7 @@ timed FUTEX_WAIT: ok
 timed FUTEX_WAIT_BITSET: ok
 wait4: ok
 waitid: ok
+masked signal during nanosleep: ok
 rt_sigsuspend masks: ok
 rt_sigtimedwait: ok
 nanosleep: ok
@@ -17,6 +18,7 @@ timed FUTEX_WAIT: ok
 timed FUTEX_WAIT_BITSET: ok
 wait4: ok
 waitid: ok
+masked signal during nanosleep: ok
 rt_sigsuspend masks: ok
 rt_sigtimedwait: ok
 nanosleep: ok

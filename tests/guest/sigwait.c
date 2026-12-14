@@ -137,6 +137,19 @@ static void test_timedwait(void) {
         ok &= hits == 1 && r == -1 && (err == EINTR || err == EAGAIN);
         interrupted += err == EINTR;
     }
+    // A signal in the wait set is consumed without running its handler.
+    sigset_t block_usr1, wanted_old;
+    sigemptyset(&block_usr1);
+    sigaddset(&block_usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &block_usr1, &wanted_old);
+    pthread_t sender = start(3);
+    struct timespec bound = {1, 0};
+    long caught = syscall(SYS_rt_sigtimedwait, &block_usr1, NULL, &bound, sizeof(uint64_t));
+    finished = 1;
+    pthread_join(sender, NULL);
+    ok &= caught == SIGUSR1 && !hits;
+    pthread_sigmask(SIG_SETMASK, &wanted_old, NULL);
+
     struct timespec zero = {0};
     siginfo_t info = {0};
     raise(SIGUSR2);
@@ -217,6 +230,26 @@ static void test_futex(int bitset, int timed, int restart, const char *name) {
     check(name, ok && (interrupted || (!timed && restart)));
 }
 
+// A blocked signal must leave the original deadline in force. Observe
+// delivery on unmasking before starting another round.
+static void test_deadline(void) {
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
+    struct timespec req = {0, 30000000};
+    struct timespec before = after_ms(0);
+    pthread_t sender = start(3);
+    long r = syscall(SYS_nanosleep, &req, NULL);
+    struct timespec end = after_ms(0);
+    finished = 1;
+    pthread_join(sender, NULL);
+    int ok = r == 0 && !hits;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    int64_t elapsed = (end.tv_sec - before.tv_sec) * 1000000000LL + end.tv_nsec - before.tv_nsec;
+    check("masked signal during nanosleep", ok && hits == 1 && elapsed >= req.tv_nsec);
+}
+
 int main(void) {
     target = pthread_self();
     for (int restart = 0; restart <= 1; restart++) {
@@ -230,6 +263,7 @@ int main(void) {
         test_futex(1, 1, restart, "timed FUTEX_WAIT_BITSET");
         test_child(0, restart);
         test_child(1, restart);
+        test_deadline();
         test_suspend();
         test_timedwait();
         test_sleep(SYS_nanosleep, 0, "nanosleep");
