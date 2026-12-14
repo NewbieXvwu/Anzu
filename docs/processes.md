@@ -77,6 +77,15 @@ threads, closes close-on-exec descriptors, resets handled signals, then loads
 the new program and its interpreter as the runtime loads the first one. The
 pid stays.
 
+## Mappings
+
+The runtime records what the guest maps (`crates/runtime/src/mm.rs`): each
+range's protection, whether it is shared, and the file or name behind it,
+split and joined as Linux splits and joins its areas. Fork emulation saves
+the private writable ranges it lists, and `execve` unmaps what it lists.
+The runtime's own memory, such as host thread stacks, is not in it. Until
+`Process` exists there is one record.
+
 ## Descriptors and binder
 
 Each `Process` maps guest descriptors to open files, so two processes can
@@ -92,8 +101,8 @@ for the whole host process, and binder's thread ids are the runtime's tids.
 
 1. Per-thread state (done).
 2. Guest threads and `futex` (done).
-3. The guest's own descriptor table (done); credentials and working
-   directory per process; a record of each process's mappings.
+3. The guest's own descriptor table and the record of mappings (done);
+   credentials and working directory per process.
 4. In-process `execve`, then `clone` without `CLONE_VM` and `wait4` on
    runtime pids; host `fork` and host `execve` leave the runtime.
 5. The image's `servicemanager` and a client in one host process, over

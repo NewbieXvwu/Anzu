@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Address-space operations Darwin has no POSIX call for.
+//! The guest's address space: the record of its mappings, and operations
+//! Darwin has no POSIX call for.
 
+use std::os::fd::RawFd;
+use std::sync::{Mutex, MutexGuard};
+
+use crate::mm::{Backing, Maps, PROT_EXEC, PROT_READ, PROT_WRITE, Region};
 use anzu_abi::errno::{EINVAL, ENOMEM};
 use mach2::traps::mach_task_self;
 use mach2::vm_statistics::{VM_FLAGS_FIXED, VM_FLAGS_OVERWRITE};
@@ -82,4 +87,52 @@ pub fn move_pages(old: u64, old_len: u64, new_len: u64, to: Option<u64>) -> i64 
     // SAFETY: the old range, now moved.
     unsafe { libc::munmap(old as *mut _, old_len as usize) };
     dest as i64
+}
+
+/// The guest page size.
+pub(super) const PAGE: u64 = 0x4000;
+
+static MAPS: Mutex<Maps> = Mutex::new(Maps::new());
+
+/// The record of the guest's mappings. Callers hold it across the host
+/// call that changes a mapping, so that the record follows the host in the
+/// same order.
+pub(super) fn maps() -> MutexGuard<'static, Maps> {
+    MAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Rounds a length up to whole guest pages.
+pub(super) fn pages(len: u64) -> u64 {
+    len.next_multiple_of(PAGE)
+}
+
+/// A region with `prot` (Linux or Darwin bits, which agree for read, write
+/// and execute) and nothing behind it.
+pub(super) fn anon(prot: u64, shared: bool, name: Option<&str>) -> Region {
+    Region {
+        end: 0,
+        prot: prot as u32 & (PROT_READ | PROT_WRITE | PROT_EXEC),
+        shared,
+        backing: Backing::Anon(name.map(Into::into)),
+    }
+}
+
+/// A region with `prot` backed by the host file `fd`, shown as `path`,
+/// from `offset`.
+pub(super) fn file(prot: u64, shared: bool, path: &str, fd: RawFd, offset: u64) -> Region {
+    // SAFETY: st is plain data that fstat fills.
+    let st = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &mut st);
+        st
+    };
+    Region {
+        backing: Backing::File {
+            path: path.into(),
+            dev: st.st_dev as u64,
+            inode: st.st_ino,
+            offset,
+        },
+        ..anon(prot, shared, None)
+    }
 }
