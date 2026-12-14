@@ -15,8 +15,8 @@
 //!   the program's guest path. The guest's environment comes from
 //!   `ANZU_GUEST_ENV` (entries separated by `:`), or is anzu's own with
 //!   `--inherit-env`. `execve` in the guest runs anzu again with
-//!   `--cwd DIR`, `--sigmask HEX`, `--sigign HEX`, `--inherit-env` and
-//!   `--argv0 NAME` to carry the process's state over.
+//!   `--cwd DIR`, `--sigmask HEX`, `--sigign HEX`, `--fds LIST`,
+//!   `--inherit-env` and `--argv0 NAME` to carry the process's state over.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -188,6 +188,7 @@ fn run(mut args: &[String]) -> String {
     let mut cwd = None;
     let mut sigmask = 0;
     let mut sigign = None;
+    let mut fds = None;
     let mut inherit_env = false;
     let mut strace = std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1");
     let mut argv0 = None;
@@ -224,6 +225,7 @@ fn run(mut args: &[String]) -> String {
             }
             "--cwd" => cwd = Some(value.clone()),
             "--argv0" => argv0 = Some(value.clone()),
+            "--fds" => fds = Some(value.clone()),
             "--sigmask" => match hex(value) {
                 Ok(v) => sigmask = v,
                 Err(e) => return e,
@@ -276,6 +278,7 @@ fn run(mut args: &[String]) -> String {
         cwd,
         sigmask,
         sigign,
+        fds,
     };
     match anzu_runtime::darwin::run(program, &argv, &env, &opts) {
         Ok(never) => match never {},

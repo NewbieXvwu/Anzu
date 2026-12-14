@@ -4,8 +4,8 @@ Every guest process and thread of one Android system lives inside one host
 process, on macOS and on iOS alike, since iOS gives an app neither `fork` nor
 a second process. Threads and per-thread state are implemented; per-process
 state, `fork` and in-process `execve` follow in the order below. Until then a
-guest `fork` on macOS is a host `fork`, and guest descriptors are host
-descriptors.
+guest `fork` on macOS is a host `fork`, and a guest `execve` starts the host
+program again, handing over the descriptors that are not close-on-exec.
 
 ## Costs
 
@@ -80,17 +80,20 @@ pid stays.
 ## Descriptors and binder
 
 Each `Process` maps guest descriptors to open files, so two processes can
-both have descriptor 3. An open file is a host descriptor or a runtime
-object (binder, eventfd, epoll, a pipe end). There is one binder `Device` per
-device file for the whole host process, and binder's thread ids are the
-runtime's tids.
+both have descriptor 3. The table is the guest's own
+(`crates/runtime/src/fdtable.rs`): the runtime's host descriptors, its
+standard streams included, never show through, `dup` shares one open file,
+and every host descriptor is close-on-exec, with the guest's flag kept in
+the table. An open file is a host descriptor or a runtime object (binder,
+eventfd, epoll, a pipe end). There is one binder `Device` per device file
+for the whole host process, and binder's thread ids are the runtime's tids.
 
 ## Order
 
 1. Per-thread state (done).
-2. Guest threads (done; the futex wake at thread exit comes with #35).
-3. Per-process descriptor table, credentials and working directory, and a
-   record of each process's mappings.
+2. Guest threads (done; the futex wake at thread exit is next).
+3. The guest's own descriptor table (done); credentials and working
+   directory per process; a record of each process's mappings.
 4. In-process `execve`, then `clone` without `CLONE_VM` and `wait4` on
    runtime pids; host `fork` and host `execve` leave the runtime.
 5. The image's `servicemanager` and a client in one host process, over

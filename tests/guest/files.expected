@@ -24,3 +24,16 @@ lseek end: ok
 unlink: ok
 rmdir: ok
 /dev/null: ok
+lowest free descriptor: ok
+O_CLOEXEC sets FD_CLOEXEC: ok
+F_SETFD clears it: ok
+F_DUPFD_CLOEXEC from 40: ok
+dup shares the offset: ok
+read through the copy: ok
+copy outlives the original: ok
+dup3 onto a chosen number: ok
+closed descriptor gives EBADF: ok
+close twice gives EBADF: ok
+pipe: ok
+pipe carries bytes: ok
+standard output survives being closed: ok
