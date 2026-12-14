@@ -1,0 +1,7 @@
+nested parent, status and memory: ok
+worker fork child is leader: ok
+vfork failed exec: ok
+distinct unreaped children: ok
+reap second first: ok
+wait any remaining child: ok
+no children left: ok
