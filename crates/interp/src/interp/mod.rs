@@ -291,7 +291,13 @@ impl Aarch64Interp {
         mem: &mut M,
         sysregs: &mut S,
     ) -> Option<Exit> {
-        match self.exec(instr, mem, sysregs) {
+        let step = self.exec(instr, mem, sysregs);
+        // A resumed guest has crossed an exception return (Arm ARM,
+        // Synchronization and semaphores). No reservation survives it.
+        if !matches!(step, Step::Next | Step::Branched) {
+            self.excl = None;
+        }
+        match step {
             Step::Next => {
                 self.pc = self.pc.wrapping_add(4);
                 None
@@ -324,6 +330,7 @@ impl Aarch64Interp {
         sysregs: &mut S,
     ) -> Option<Exit> {
         if self.pc & 3 != 0 {
+            self.excl = None;
             return Some(Exit::Fault {
                 addr: self.pc,
                 write: false,
@@ -333,6 +340,7 @@ impl Aarch64Interp {
         let instr = match mem.read_u32(self.pc) {
             Ok(w) => w,
             Err(addr) => {
+                self.excl = None;
                 return Some(Exit::Fault {
                     addr,
                     write: false,

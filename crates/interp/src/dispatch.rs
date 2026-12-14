@@ -299,6 +299,7 @@ where
     loop {
         let start_pc = cpu.inner.pc;
         if start_pc & 3 != 0 {
+            cpu.clear_exclusive();
             return Exit::Fault {
                 addr: start_pc,
                 write: false,
@@ -311,7 +312,10 @@ where
         if !hit {
             let block = match decode_block(start_pc, mem) {
                 Ok(b) => b,
-                Err(exit) => return exit,
+                Err(exit) => {
+                    cpu.clear_exclusive();
+                    return exit;
+                }
             };
             cache.insert(block);
         }
@@ -338,7 +342,11 @@ where
                     return Exit::Translated { pc: cpu.inner.pc };
                 }
             }
-            BlockOutcome::Exit(exit) => return exit,
+            BlockOutcome::Exit(exit) => {
+                // Cached instructions can bypass step_insn on faults.
+                cpu.clear_exclusive();
+                return exit;
+            }
         }
     }
 }

@@ -91,3 +91,75 @@ fn monitor_requires_same_address_and_width_and_no_clrex() {
         assert_eq!(cpu.x()[3], u64::from(case != 3));
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn native_exclusives_race_interpreted_ldadd() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicU8, AtomicU16, AtomicU32},
+    };
+    // Keep each byte trial below wraparound; many independent starts
+    // make loss visible without relying on a particular scheduling order.
+    macro_rules! race {
+        ($ty:ty, $load:literal, $store:literal, $scale:expr) => {{
+            let word = <$ty>::new(0);
+            let start = Barrier::new(2);
+            let mut cpu = Interpreter::new(0, 0);
+            cpu.x_mut()[10] = word.as_ptr() as u64;
+            cpu.x_mut()[1] = 1;
+            // SAFETY: LDADDAL touches only the aligned, live atomic word.
+            let mut mem = unsafe { HostMemory::new() };
+            for trial in 0..64 {
+                word.store(0, Ordering::Relaxed);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..100 {
+                            // SAFETY: same address and width as the guest atomic.
+                            unsafe {
+                                core::arch::asm!(
+                                    "2:", $load, "add {val}, {val}, #1", $store,
+                                    "cbnz {status:w}, 2b",
+                                    ptr = in(reg) word.as_ptr(),
+                                    val = out(reg) _, status = out(reg) _,
+                                    options(nostack),
+                                );
+                            }
+                        }
+                    });
+                    start.wait();
+                    for _ in 0..100 {
+                        let insn = 0x38e1_015f | ($scale << 30); // ldaddal x1, xzr, [x10]
+                        assert_eq!(step(&mut cpu, &mut mem, insn), None);
+                    }
+                });
+                assert_eq!(word.load(Ordering::Relaxed), 200, "trial {trial}");
+            }
+        }};
+    }
+    race!(
+        AtomicU8,
+        "ldxrb {val:w}, [{ptr}]",
+        "stxrb {status:w}, {val:w}, [{ptr}]",
+        0
+    );
+    race!(
+        AtomicU16,
+        "ldxrh {val:w}, [{ptr}]",
+        "stxrh {status:w}, {val:w}, [{ptr}]",
+        1
+    );
+    race!(
+        AtomicU32,
+        "ldxr {val:w}, [{ptr}]",
+        "stxr {status:w}, {val:w}, [{ptr}]",
+        2
+    );
+    race!(
+        AtomicU64,
+        "ldxr {val}, [{ptr}]",
+        "stxr {status:w}, {val}, [{ptr}]",
+        3
+    );
+}
