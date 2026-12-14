@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Runs the AArch64 host-vs-interpreter differential test on arm64 macOS
+# whenever the interpreter or this workflow changes.
+name: Interpreter Diff
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/interp/**
+      - .github/workflows/interp-diff.yml
+  pull_request:
+    paths:
+      - crates/interp/**
+      - .github/workflows/interp-diff.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interp-diff-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  diff:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Run differential test against host CPU
+        run: cargo test -p anzu-interp --test aarch64_diff -- --nocapture
