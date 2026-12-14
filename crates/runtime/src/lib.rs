@@ -20,6 +20,8 @@ pub mod inotify;
 pub mod mm;
 pub mod procfs;
 pub mod signal;
+pub mod signalfd;
+pub mod sigqueue;
 pub mod stack;
 pub mod timerfd;
 pub mod uname;
