@@ -266,3 +266,51 @@ pub fn transfer(file: &File, addr: u64, len: u64, offset: Option<i64>, read: boo
     };
     super::syscall::ret(n as i64)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, Write};
+
+    #[test]
+    fn file_io_stops_at_guard_page() {
+        let mut host = tempfile::tempfile().unwrap();
+        host.write_all(b"abcdefgh").unwrap();
+        host.rewind().unwrap();
+        let file = File::new(host.into(), None);
+        let page = crate::darwin::vm::PAGE as usize;
+        // SAFETY: reserve two private pages and keep the guard mapped so
+        // another test thread cannot reuse its address.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // SAFETY: the first page belongs to our allocation.
+        assert_eq!(
+            unsafe { libc::mprotect(base, page, libc::PROT_READ | libc::PROT_WRITE) },
+            0
+        );
+        let guard = base as u64 + page as u64;
+        let tail = guard - 4;
+        assert_eq!(transfer(&file, guard, 8, None, true), -EFAULT);
+        assert_eq!(transfer(&file, guard, 8, None, false), -EFAULT);
+        assert_eq!(transfer(&file, tail, 8, None, true), 4);
+        let mut data = [0; 8];
+        assert_eq!(guest::read(tail, &mut data), 4);
+        assert_eq!(&data[..4], b"abcd");
+        assert_eq!(guest::write(tail, b"12345678"), 4);
+        assert_eq!(transfer(&file, tail, 8, None, false), 4);
+        assert_eq!(transfer(&file, base as u64, 8, Some(0), true), 8);
+        assert_eq!(guest::read(base as u64, &mut data), 8);
+        assert_eq!(&data, b"abcd1234");
+        // SAFETY: release exactly our two pages.
+        unsafe { libc::munmap(base, 2 * page) };
+    }
+}
