@@ -11,6 +11,7 @@ runtime's stubs in place of the oat file's trampolines.
 ---
  art/dex2oat/linker/image_writer.cc  | 11 ++++---
  art/runtime/class_linker.cc         | 47 +++++++++++++++++++++++++++++
+ art/runtime/gc/heap.cc              |  5 +++
  art/runtime/gc/heap.h               |  4 ++-
  art/runtime/gc/space/image_space.cc | 25 +++++++++------
  art/runtime/lock_word.h             | 12 ++++++++
@@ -19,7 +20,8 @@ runtime's stubs in place of the oat file's trampolines.
  art/runtime/oat/image-inl.h         |  2 +-
  art/runtime/oat/image.cc            |  3 +-
  art/runtime/oat/image.h             | 17 ++++++++---
- 10 files changed, 121 insertions(+), 26 deletions(-)
+ art/runtime/oat/oat_file.cc         |  5 +++
+ 12 files changed, 131 insertions(+), 26 deletions(-)
 
 diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
 index cfd76803ac6e59a202ce73123c5126e33138bef7..56d92f633d0b9508837a22ee6c8deba61b4bccce 100644
@@ -129,6 +131,23 @@ index eaff8061e114ae394a7a89d31a1cad5e28b41653..f7395a93b5549a2382838d16f8d6608e
    if (kIsDebugBuild) {
      // Check that the other images use the same trampoline.
      for (size_t i = 1; i < oat_files.size(); ++i) {
+diff --git a/art/runtime/gc/heap.cc b/art/runtime/gc/heap.cc
+index 1bb16d6452ef50e7745ec7a9ad3c9d94209d5cd3..572dab9dc6c95a8aacc205f832b30160eb524365 100644
+--- a/art/runtime/gc/heap.cc
++++ b/art/runtime/gc/heap.cc
+@@ -525,7 +525,12 @@ Heap::Heap(size_t initial_size,
+                                        image_file_names,
+                                        image_instruction_set,
+                                        runtime->ShouldRelocate(),
++#ifdef __APPLE__
++                                       // Darwin runs no unsigned code; see InitFromBootImage.
++                                       /*executable=*/false,
++#else
+                                        /*executable=*/!runtime->IsAotCompiler(),
++#endif
+                                        heap_reservation_size,
+                                        runtime->AllowInMemoryCompilation(),
+                                        runtime->GetApexVersions(),
 diff --git a/art/runtime/gc/heap.h b/art/runtime/gc/heap.h
 index ca1246bcd830a8bdf8abd8b606380570869c9a12..192fb680b2eeef99821fe5f32e11024fca70fb05 100644
 --- a/art/runtime/gc/heap.h
@@ -372,3 +391,20 @@ index f70f0447e387a9aab4ba5371e5eb061c4851afd4..d98a70f97f6947484e59c5009f6c773b
    static constexpr uint8_t kImageMagic[4] = {'a', 'r', 't', '\n'};
    static constexpr uint8_t kImageVersion[4] = {'1', '2', '0', '\0'};
  
+diff --git a/art/runtime/oat/oat_file.cc b/art/runtime/oat/oat_file.cc
+index 5a8ccb92cf1d33830f75b9e1eda08caa080fe259..dfba545afe61042dc084c6c833980301d759886f 100644
+--- a/art/runtime/oat/oat_file.cc
++++ b/art/runtime/oat/oat_file.cc
+@@ -107,7 +107,12 @@ using android::base::StringAppendV;
+ using android::base::StringPrintf;
+ 
+ // Whether OatFile::Open will try dlopen. Fallback is our own ELF loader.
++#ifdef __APPLE__
++// Darwin's dlopen does not load ELF.
++static constexpr bool kUseDlopen = false;
++#else
+ static constexpr bool kUseDlopen = true;
++#endif
+ 
+ // Whether OatFile::Open will try dlopen on the host. On the host we're not linking against
+ // bionic, so cannot take advantage of the support for changed semantics (loading the same soname
