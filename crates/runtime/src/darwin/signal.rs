@@ -565,8 +565,8 @@ pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
     } else {
         (CLD_KILLED, status & 0x7f)
     };
-    // SAFETY: a plain process query.
-    let uid = unsafe { libc::getuid() };
+    // The exiting child is still installed, including on a borrowed thread.
+    let uid = super::ids::with(|c| c.uid);
     let info = siginfo_child(code, pid as u32, uid, st);
     parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
 }
@@ -829,6 +829,14 @@ fn sigsuspend(set: u64, size: u64) -> i64 {
     unsafe { *sigs().saved_mask.get() = Some(st.mask) };
     st.mask = new;
     while st.next(pending().load(Ordering::SeqCst)).is_none() {
+        // A fork wake carries no guest signal. Park with the temporary
+        // mask intact, then check pending signals again before sleeping.
+        if task::this().zap.load(Ordering::SeqCst) {
+            break;
+        }
+        if park() {
+            continue;
+        }
         // SAFETY: waits with the mask from before this call, atomically.
         unsafe { libc::sigsuspend(&old) };
     }
