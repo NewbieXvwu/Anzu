@@ -8,6 +8,8 @@
 pub mod auxv;
 pub mod errno;
 mod syscalls;
+/// Android arm64 structures, flags and Binder protocol numbers.
+pub mod uapi;
 
 pub use syscalls::{TABLE as SYSCALLS, nr};
 
@@ -22,6 +24,8 @@ pub fn syscall_name(nr: u32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::mem::{align_of, offset_of};
+    use uapi::*;
 
     #[test]
     fn table_is_sorted_and_unique() {
@@ -36,5 +40,90 @@ mod tests {
         assert_eq!(nr::MMAP, 222);
         assert_eq!(syscall_name(98), Some("futex"));
         assert_eq!(syscall_name(1000), None);
+    }
+
+    #[test]
+    fn arm64_file_and_time_layouts() {
+        assert_eq!(size_of::<stat>(), 128);
+        assert_eq!(offset_of!(stat, st_mode), 16);
+        assert_eq!(offset_of!(stat, st_size), 48);
+        assert_eq!(offset_of!(stat, st_atime), 72);
+        assert_eq!(size_of::<statfs>(), 120);
+        assert_eq!(offset_of!(statfs, f_flags), 80);
+        assert_eq!(size_of::<timespec>(), 16);
+        assert_eq!(offset_of!(timespec, tv_nsec), 8);
+        assert_eq!(size_of::<rusage>(), 144);
+        assert_eq!(offset_of!(rusage, ru_maxrss), 32);
+
+        // The first name byte precedes the end of the padded C structure.
+        assert_eq!(size_of::<linux_dirent64>(), 24);
+        assert_eq!(offset_of!(linux_dirent64, d_reclen), 16);
+        assert_eq!(offset_of!(linux_dirent64, d_name), 19);
+    }
+
+    #[test]
+    fn arm64_signal_layouts() {
+        assert_eq!(size_of::<sigaction>(), 32);
+        assert_eq!(offset_of!(sigaction, sa_mask), 24);
+        assert_eq!(size_of::<siginfo>(), 128);
+        assert_eq!(size_of::<stack_t>(), 24);
+        assert_eq!(offset_of!(stack_t, ss_size), 16);
+        assert_eq!(size_of::<sigcontext>(), 4384);
+        assert_eq!(align_of::<sigcontext>(), 16);
+        assert_eq!(offset_of!(sigcontext, pc), 264);
+        assert_eq!(offset_of!(sigcontext, __reserved), 288);
+        assert_eq!(size_of::<ucontext>(), 4560);
+        assert_eq!(offset_of!(ucontext, uc_sigmask), 40);
+        assert_eq!(offset_of!(ucontext, uc_mcontext), 176);
+    }
+
+    #[test]
+    fn arm64_events_and_futexes() {
+        assert_eq!(size_of::<epoll_event>(), 16);
+        assert_eq!(align_of::<epoll_event>(), 8);
+        assert_eq!(offset_of!(epoll_event, data), 8);
+        assert_eq!(EPOLLIN | EPOLLET, 0x8000_0001);
+        assert_eq!(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC, 0x8_0801);
+        assert_eq!(TFD_NONBLOCK | TFD_CLOEXEC, 0x8_0800);
+        assert_eq!(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, 3);
+        assert_eq!(FUTEX_WAIT_BITSET_PRIVATE, 137);
+        assert_eq!(FUTEX_CLOCK_REALTIME, 256);
+        assert_eq!(FUTEX_BITSET_MATCH_ANY, u32::MAX);
+    }
+
+    #[test]
+    fn arm64_binder_layouts() {
+        assert_eq!(size_of::<binder_write_read>(), 48);
+        assert_eq!(offset_of!(binder_write_read, read_buffer), 40);
+        assert_eq!(size_of::<binder_transaction_data>(), 64);
+        assert_eq!(offset_of!(binder_transaction_data, data), 48);
+        assert_eq!(size_of::<binder_transaction_data_sg>(), 72);
+        assert_eq!(offset_of!(binder_transaction_data_sg, buffers_size), 64);
+        assert_eq!(size_of::<flat_binder_object>(), 24);
+        assert_eq!(offset_of!(flat_binder_object, cookie), 16);
+        assert_eq!(size_of::<binder_fd_array_object>(), 32);
+        assert_eq!(size_of::<binder_buffer_object>(), 40);
+        assert_eq!(size_of::<binder_version>(), 4);
+        assert_eq!(size_of::<binder_extended_error>(), 12);
+        assert_eq!(size_of::<binder_handle_cookie>(), 12);
+        assert_eq!(offset_of!(binder_handle_cookie, cookie), 4);
+    }
+
+    #[test]
+    fn arm64_binder_numbers() {
+        assert_eq!(BINDER_CURRENT_PROTOCOL_VERSION, 8);
+        assert_eq!(BINDER_WRITE_READ, 0xc030_6201);
+        assert_eq!(BINDER_SET_MAX_THREADS, 0x4004_6205);
+        assert_eq!(BINDER_VERSION, 0xc004_6209);
+        assert_eq!(BINDER_SET_CONTEXT_MGR_EXT, 0x4018_620d);
+        assert_eq!(BINDER_GET_EXTENDED_ERROR, 0xc00c_6211);
+        assert_eq!(BC_TRANSACTION, 0x4040_6300);
+        assert_eq!(BC_TRANSACTION_SG, 0x4048_6311);
+        assert_eq!(BC_REQUEST_DEATH_NOTIFICATION, 0x400c_630e);
+        assert_eq!(BC_ENTER_LOOPER, 0x630c);
+        assert_eq!(BR_NOOP, 0x720c);
+        assert_eq!(BR_TRANSACTION, 0x8040_7202);
+        assert_eq!(BR_TRANSACTION_SEC_CTX, 0x8048_7202);
+        assert_eq!(BR_ATTEMPT_ACQUIRE, 0x8018_720b);
     }
 }
