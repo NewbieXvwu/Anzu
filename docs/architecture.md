@@ -70,6 +70,7 @@ interpreter.
 | `crates/runtime` (`anzu-runtime`) | Loads an image and answers its system calls; the Darwin backend sits behind `cfg(target_vendor = "apple")`. |
 | `crates/cli` (`anzu`) | Developer commands: `anzu elf`, `anzu translate`, `anzu run`. |
 | `experiments/tpidr-el0` (`tpidr-probe`) | Measures what the host kernel does with `TPIDR_EL0` and `TPIDR2_EL0` ([thread pointer](thread-pointer.md)). |
+| `experiments/sysreg-probe` (`sysreg-probe`) | Runs the system-register reads and extension instructions Android uses on the host ([ISA usage](isa-usage.md)). |
 
 `tests/guest` holds Linux test programs; the `guest` workflow runs them
 under qemu-user and translated on arm64 macOS.

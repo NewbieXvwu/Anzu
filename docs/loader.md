@@ -53,6 +53,10 @@ nothing else in the code moves:
   `--tp stub` (the default) they become `b` to a stub that reads or writes
   the guest thread pointer in the host thread's TSD slot whose byte offset
   is in the `tp_tsd_offset` slot.
+- Other system registers that fault on Darwin or belong to Anzu (`CTR_EL0`,
+  the ID registers, `TPIDR2_EL0`, `SVCR`, `TCO`) are to be rewritten as
+  [ISA usage](isa-usage.md#contracts) says; the translator does not do it
+  yet.
 
 The translator checks every instruction it emits and refuses to write an
 image in which a `tpidr_el0` access remains. The runtime refuses to run a
