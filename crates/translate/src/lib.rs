@@ -1108,6 +1108,58 @@ mod tests {
     }
 
     #[test]
+    fn fips_skips_decoy_bounds_before_the_real_pair() {
+        let mut f = exec_with_code(&[]);
+        f.resize(0x16000, 0);
+        f[40..48].copy_from_slice(&0x15000u64.to_le_bytes());
+        f[58] = 64;
+        f[60] = 4;
+        f[62] = 3;
+        for off in [0x60, 0x68] {
+            f[off..off + 8].copy_from_slice(&0x15000u64.to_le_bytes());
+        }
+        for (at, name, flags, offset, size) in [
+            (0x15040, 1, 6u64, 0x1000u64, 0x11000u64),
+            (0x15080, 7, 2, 0x12000, 0x3000),
+            (0x150c0, 0, 0, 0x15100, 15),
+        ] {
+            f[at] = name;
+            f[at + 4] = if name == 0 { 3 } else { 1 };
+            f[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
+            f[at + 16..at + 24].copy_from_slice(&(BASE + offset).to_le_bytes());
+            f[at + 24..at + 32].copy_from_slice(&offset.to_le_bytes());
+            f[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+        }
+        f[0x15100..0x1510f].copy_from_slice(b"\0.text\0.rodata\0");
+        f[0x12000..0x12013].copy_from_slice(b"FIPS integrity test");
+        // The first text start and first data start are decoys.
+        for (i, offset) in [0x1000, 0x2000, 0x12000, 0x13000, 0x14000, 0x14800]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 0x1000 + i * 8;
+            let page = a64::adrp(0, BASE + at as u64, BASE + offset).unwrap();
+            let add = 0x9100_0000 | ((offset as u32 & 0xfff) << 10);
+            f[at..at + 4].copy_from_slice(&page.to_le_bytes());
+            f[at + 4..at + 8].copy_from_slice(&add.to_le_bytes());
+        }
+        f[0x2000..0x2004].copy_from_slice(&CODE[1].to_le_bytes());
+        let digest = |b: &[u8]| fips::hmac(&b[0x2000..0x12000], &b[0x13000..0x14000]);
+        let original = digest(&f);
+        f[0x14800..0x14820].copy_from_slice(&original);
+        let t = translate(&f, TpMode::Stub).unwrap();
+        assert!(t.stats.fips_hash);
+        assert_ne!(digest(&t.elf), original);
+        assert_eq!(t.elf[0x14800..0x14820], digest(&t.elf));
+        assert_eq!(&t.elf[0x12000..0x14800], &f[0x12000..0x14800]);
+        let image = anzu_image::read(&t.image).unwrap();
+        assert_eq!(
+            image.bytes_at(&t.image, BASE + 0x14800, 32).unwrap(),
+            digest(&t.elf)
+        );
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
