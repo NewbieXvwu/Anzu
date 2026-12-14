@@ -27,6 +27,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anzu_abi::errno::*;
 use anzu_abi::nr;
@@ -646,6 +647,28 @@ fn restartable(nr: u32) -> bool {
 /// Whether a signal the calling thread would take now is pending.
 pub(super) fn deliverable_pending() -> bool {
     next_deliverable().is_some()
+}
+
+/// Wait until a deliverable signal arrives, returning the time left,
+/// or None on expiry. Register before testing pending signals (in
+/// interruptible), so a wake just before parking is remembered.
+pub(super) fn wait_for_signal(timeout: Option<Duration>) -> Option<Duration> {
+    let start = Instant::now();
+    loop {
+        let left = timeout.map(|d| d.saturating_sub(start.elapsed()));
+        if left == Some(Duration::ZERO) {
+            return None;
+        }
+        if deliverable_pending() || task::this().zap.load(Ordering::SeqCst) {
+            return Some(left.unwrap_or_default());
+        }
+        if park() {
+            continue;
+        }
+        super::futex::interruptible(|w| {
+            w.wait_until(timeout.and_then(|d| start.checked_add(d)));
+        });
+    }
 }
 
 /// Answers the system call `frame` holds, then delivers what is pending.

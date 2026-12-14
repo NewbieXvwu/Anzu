@@ -164,7 +164,7 @@ pub(super) fn wake_all(word: &AtomicU32) {
     TABLE.wake(word, usize::MAX);
 }
 
-fn timespec(p: u64) -> Result<Timespec, i64> {
+pub(super) fn timespec(p: u64) -> Result<Timespec, i64> {
     if p == 0 {
         return Err(EFAULT);
     }
