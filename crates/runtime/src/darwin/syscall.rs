@@ -188,6 +188,7 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
                 if arg & LINUX_O_NONBLOCK != 0 {
                     f |= libc::O_NONBLOCK;
                 }
+                super::events::set_nonblock(&file, arg & LINUX_O_NONBLOCK != 0);
                 ret(libc::fcntl(fd, libc::F_SETFL, f).into())
             }
             _ => -EINVAL,
@@ -315,6 +316,13 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
 /// The calling guest thread's id.
 /// Runs `f` on the host descriptor of guest descriptor `fd`, holding its
 /// file open meanwhile; `-EBADF` if `fd` is not open.
+fn on_file(fd: u64, f: impl FnOnce(&files::File) -> i64) -> i64 {
+    match i32::try_from(fd).map_err(|_| EBADF).and_then(files::get) {
+        Ok(file) => f(&file),
+        Err(e) => -e,
+    }
+}
+
 fn on_fd(fd: u64, f: impl FnOnce(i32) -> i64) -> i64 {
     match i32::try_from(fd).map_err(|_| EBADF).and_then(files::get) {
         Ok(file) => f(file.fd()),
@@ -440,18 +448,35 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
     // address space, used as the corresponding Linux call would use them.
     unsafe {
         match nr {
-            nr::WRITE => on_fd(a[0], |fd| {
-                ret(libc::write(fd, a[1] as *const _, a[2] as usize) as i64)
+            nr::WRITE => on_file(a[0], |f| {
+                super::events::write(f, a[1], a[2]).unwrap_or_else(|| {
+                    ret(libc::write(f.fd(), a[1] as *const _, a[2] as usize) as i64)
+                })
             }),
-            nr::READ => on_fd(a[0], |fd| {
-                ret(libc::read(fd, a[1] as *mut _, a[2] as usize) as i64)
+            nr::READ => on_file(a[0], |f| {
+                super::events::read(f, a[1], a[2]).unwrap_or_else(|| {
+                    ret(libc::read(f.fd(), a[1] as *mut _, a[2] as usize) as i64)
+                })
             }),
-            nr::WRITEV => on_fd(a[0], |fd| {
-                ret(libc::writev(fd, a[1] as *const _, a[2] as i32) as i64)
+            nr::WRITEV => on_file(a[0], |f| {
+                if f.object.is_some() {
+                    return -EINVAL;
+                }
+                ret(libc::writev(f.fd(), a[1] as *const _, a[2] as i32) as i64)
             }),
-            nr::READV => on_fd(a[0], |fd| {
-                ret(libc::readv(fd, a[1] as *const _, a[2] as i32) as i64)
+            nr::READV => on_file(a[0], |f| {
+                if f.object.is_some() {
+                    return -EINVAL;
+                }
+                ret(libc::readv(f.fd(), a[1] as *const _, a[2] as i32) as i64)
             }),
+            nr::EVENTFD2 => super::events::eventfd2(a[0], a[1]),
+            nr::TIMERFD_CREATE => super::events::timerfd_create(a[0], a[1]),
+            nr::TIMERFD_SETTIME => super::events::timerfd_settime(a[0], a[1], a[2], a[3]),
+            nr::TIMERFD_GETTIME => super::events::timerfd_gettime(a[0], a[1]),
+            nr::EPOLL_CREATE1 => super::events::epoll_create1(a[0]),
+            nr::EPOLL_CTL => super::events::epoll_ctl(a[0], a[1], a[2], a[3]),
+            nr::EPOLL_PWAIT => super::events::epoll_pwait(a),
             nr::CLOSE => files::close(a[0] as i32),
             nr::FSTAT => on_fd(a[0], |fd| {
                 let mut s: libc::stat = std::mem::zeroed();

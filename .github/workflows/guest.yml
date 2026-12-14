@@ -36,6 +36,7 @@ jobs:
             target/guest/threads
             target/guest/pthreads
             target/guest/creds
+            target/guest/events
             target/guest/dynamic
             target/guest/exec
 

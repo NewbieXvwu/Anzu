@@ -5,10 +5,11 @@
 //! writes the caller's memory directly, with faults reported as `EFAULT`.
 
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anzu_abi::errno::*;
+use anzu_abi::uapi::{EPOLLERR, EPOLLIN, EPOLLRDNORM};
 use anzu_binder::device::DEFAULT_SECURITY_CONTEXT;
 use anzu_binder::{Device, Error, Host, Proc, Thread};
 use mach2::kern_return::KERN_SUCCESS;
@@ -18,6 +19,7 @@ use mach2::vm::{mach_vm_read_overwrite, mach_vm_write};
 use super::files::{self, File};
 use super::syscall::errno;
 use super::{signal, task};
+use crate::waitq::{Pollable, PollableId, WaitCallback, WaitKey, WaitQueue};
 
 /// The device files, each with its own context manager, as on Android.
 const PATHS: [&str; 3] = ["/dev/binder", "/dev/hwbinder", "/dev/vndbinder"];
@@ -28,11 +30,63 @@ const LINUX_PROT_WRITE: u64 = 2;
 pub(super) struct Open {
     device: usize,
     proc: Proc,
+    pub poll: Arc<Poll>,
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
+        self.poll.waitq.close();
         devices()[self.device].close(self.proc);
+    }
+}
+
+/// A binder device file as `epoll` sees it: readable when the calling
+/// thread has work, as the device's `poll` says.
+pub(super) struct Poll {
+    device: usize,
+    proc: Proc,
+    waitq: WaitQueue,
+}
+
+impl Pollable for Poll {
+    fn poll_id(&self) -> PollableId {
+        self.waitq.id()
+    }
+
+    fn poll_events(&self) -> u32 {
+        let thread = Thread {
+            proc: self.proc,
+            tid: super::syscall::gettid(),
+        };
+        match devices()[self.device].poll(thread) {
+            Ok(true) => EPOLLIN | EPOLLRDNORM,
+            Ok(false) => 0,
+            Err(_) => EPOLLERR,
+        }
+    }
+
+    fn register_waiter(&self, mask: u32, exclusive: bool, cb: WaitCallback) -> Option<WaitKey> {
+        self.waitq.register(mask, exclusive, cb)
+    }
+
+    fn unregister_waiter(&self, key: WaitKey) {
+        self.waitq.unregister(key);
+    }
+}
+
+/// Every open binder file's [`Poll`].
+static POLLS: Mutex<Vec<Weak<Poll>>> = Mutex::new(Vec::new());
+
+/// From the relay, after the device woke its readers: wakes every `epoll`
+/// waiter on a binder file, which then asks the device again.
+pub(super) fn wake_pollers() {
+    let live: Vec<Arc<Poll>> = {
+        let mut polls = POLLS.lock().unwrap();
+        polls.retain(|p| p.strong_count() > 0);
+        polls.iter().filter_map(Weak::upgrade).collect()
+    };
+    for p in live {
+        p.waitq.notify(EPOLLIN | EPOLLRDNORM);
     }
 }
 
@@ -60,7 +114,13 @@ pub(super) fn interrupt(t: &task::Task) {
 
 fn devices() -> &'static [Device<OwnedFd>; 3] {
     static DEVICES: OnceLock<[Device<OwnedFd>; 3]> = OnceLock::new();
-    DEVICES.get_or_init(|| [Device::new(), Device::new(), Device::new()])
+    DEVICES.get_or_init(|| {
+        let d = [Device::new(), Device::new(), Device::new()];
+        for dev in &d {
+            dev.set_waker(super::futex::poke_binder);
+        }
+        d
+    })
 }
 
 /// Whether the absolute guest path `path` is a binder device file.
@@ -85,13 +145,19 @@ pub(super) fn open(path: &str, flags: i32) -> i64 {
     let proc = devices()[device].open(pid, euid, DEFAULT_SECURITY_CONTEXT);
     // SAFETY: fd is the descriptor just opened.
     let mut file = File::new(unsafe { OwnedFd::from_raw_fd(fd) }, Some(path.to_owned()));
-    file.binder = Some(Open { device, proc });
+    let poll = Arc::new(Poll {
+        device,
+        proc,
+        waitq: WaitQueue::new(),
+    });
+    POLLS.lock().unwrap().push(Arc::downgrade(&poll));
+    file.binder = Some(Open { device, proc, poll });
     files::install(file, flags & libc::O_CLOEXEC != 0)
 }
 
 /// `ioctl` on `file`, if it is a binder device file.
 pub(super) fn ioctl(file: &File, request: u64, arg: u64) -> Option<i64> {
-    let &Open { device, proc } = file.binder.as_ref()?;
+    let &Open { device, proc, .. } = file.binder.as_ref()?;
     // SAFETY: a plain descriptor query.
     let nonblock = unsafe { libc::fcntl(file.fd(), libc::F_GETFL) } & libc::O_NONBLOCK != 0;
     let thread = Thread {
@@ -114,7 +180,7 @@ pub(super) fn ioctl(file: &File, request: u64, arg: u64) -> Option<i64> {
 /// guest sees it read-only on Linux; here it is writable too, since the
 /// device writes it through the same pages.
 pub(super) fn mmap(file: &File, addr: u64, len: u64, prot: u64, fixed: bool) -> Option<i64> {
-    let &Open { device, proc } = file.binder.as_ref()?;
+    let &Open { device, proc, .. } = file.binder.as_ref()?;
     if prot & LINUX_PROT_WRITE != 0 {
         return Some(-EPERM);
     }

@@ -6,7 +6,10 @@
 //! does not end. The signal handler, which may take no lock, writes the
 //! thread's id to a pipe instead, and a relay thread interrupts the wait;
 //! the call then returns `EINTR`, which the system-call exit turns into
-//! delivery or a restart.
+//! delivery or a restart. Waits on the runtime's other wait queues
+//! ([`interruptible`]) and blocking binder reads are ended the same way.
+//! The relay also passes on the binder device's wake-ups to `epoll`
+//! ([`poke_binder`]), which may come with the device's lock held.
 
 use std::os::fd::RawFd;
 use std::sync::LazyLock;
@@ -20,6 +23,7 @@ use crate::futex::{
     Deadline, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT,
     FUTEX_WAIT_BITSET, FUTEX_WAKE_OP, FutexArg4, FutexTable, FutexWaiter, Timespec,
 };
+use crate::waitq::{Interrupter, Waiter};
 
 static TABLE: LazyLock<FutexTable> = LazyLock::new(FutexTable::new);
 
@@ -32,6 +36,41 @@ pub(super) struct Waiting {
     /// Set while the thread is in a futex wait; the signal handler reads it.
     active: AtomicBool,
     waiter: std::sync::Mutex<Option<FutexWaiter>>,
+    /// The waiter of a wait on another runtime wait queue.
+    other: std::sync::Mutex<Option<Interrupter>>,
+}
+
+/// Set when the binder device has woken readers since the relay last
+/// passed it on.
+static BINDER_WOKEN: AtomicBool = AtomicBool::new(false);
+
+/// Runs `f`, a wait on a runtime wait queue, with a waiter the relay ends
+/// for a signal, an `execve` or a fork, as it ends a futex wait.
+pub(super) fn interruptible<R>(f: impl FnOnce(&Waiter) -> R) -> R {
+    let t = task::this();
+    let w = Waiter::new();
+    *t.futex.other.lock().unwrap() = Some(w.interrupter());
+    t.futex.active.store(true, Ordering::SeqCst);
+    // What came before the wait began would find no wait to end.
+    if super::signal::deliverable_pending() || task::interrupted() {
+        w.interrupt();
+    }
+    let r = f(&w);
+    t.futex.active.store(false, Ordering::SeqCst);
+    *t.futex.other.lock().unwrap() = None;
+    r
+}
+
+/// The binder device's waker: has the relay wake `epoll` waiters on binder
+/// files. Takes no lock.
+pub(super) fn poke_binder() {
+    if !BINDER_WOKEN.swap(true, Ordering::SeqCst) {
+        let none = -1i32;
+        // SAFETY: a write of 4 bytes to a non-blocking pipe. If the pipe is
+        // full, the relay has entries left, and it checks the flag after
+        // each.
+        unsafe { libc::write(RELAY.load(Ordering::Relaxed), (&raw const none).cast(), 4) };
+    }
 }
 
 /// Starts the relay thread; again in a `fork` child, which has none.
@@ -82,8 +121,14 @@ fn relay(fd: RawFd) {
                 if let Some(w) = t.futex.waiter.lock().unwrap().as_ref() {
                     TABLE.interrupt(w);
                 }
+                if let Some(i) = t.futex.other.lock().unwrap().as_ref() {
+                    i.interrupt();
+                }
                 super::binder::interrupt(t);
             });
+            if BINDER_WOKEN.swap(false, Ordering::SeqCst) {
+                super::binder::wake_pollers();
+            }
         } else if n == 0 || (n < 0 && super::syscall::errno() != -EINTR) {
             return;
         }

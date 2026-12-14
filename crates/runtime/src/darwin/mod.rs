@@ -4,6 +4,7 @@
 
 mod binder;
 mod entry;
+mod events;
 mod files;
 mod fork;
 mod fs;

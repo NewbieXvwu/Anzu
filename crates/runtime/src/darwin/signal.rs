@@ -795,6 +795,28 @@ fn sigpending(set: u64, size: u64) -> i64 {
     0
 }
 
+/// Runs `f`, a wait, with the thread's mask set to `set`, as `ppoll` and
+/// `epoll_pwait` do. When the wait ends with `EINTR` the old mask comes
+/// back only after the signal is delivered; otherwise at once.
+pub(super) fn with_wait_mask<T>(set: u64, f: impl FnOnce() -> Result<T, i64>) -> Result<T, i64> {
+    let old = block_all();
+    let st = thread();
+    // SAFETY: host code alone touches the saved mask.
+    let saved = unsafe { sigs().saved_mask.get() };
+    // A call restarted after a fork keeps the mask it saved first.
+    let before = *saved.get_or_insert(st.mask);
+    st.mask = set & !UNBLOCKABLE;
+    restore_mask(&old);
+    let r = f();
+    if !matches!(r, Err(EINTR)) {
+        let old = block_all();
+        st.mask = before;
+        *saved = None;
+        restore_mask(&old);
+    }
+    r
+}
+
 fn sigsuspend(set: u64, size: u64) -> i64 {
     if size != 8 {
         return -EINVAL;
