@@ -1013,6 +1013,101 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_pointers_and_auxiliary_headers_survive() {
+        let mut f = exec_with_code(&[]);
+        f.resize(0x800, 0);
+        f[56] = 5;
+        f[0x60..0x68].copy_from_slice(&0x800u64.to_le_bytes());
+        f[0x68..0x70].copy_from_slice(&0x800u64.to_le_bytes());
+        let site = BASE + 0x200;
+        f[24..32].copy_from_slice(&site.to_le_bytes());
+        f[0x200..0x204].copy_from_slice(&CODE[1].to_le_bytes());
+        let mut aux = Vec::new();
+        for (kind, offset, size) in [
+            (elf::PT_DYNAMIC, 0x300, 0xc0),
+            (elf::PT_TLS, 0x600, 8),
+            (elf::PT_GNU_RELRO, 0x500, 0x100),
+            (elf::PT_GNU_PROPERTY, 0x700, 32),
+        ] {
+            Phdr {
+                p_type: kind.0,
+                p_flags: elf::PF_R.0,
+                p_offset: offset,
+                p_vaddr: BASE + offset,
+                p_filesz: size,
+                p_memsz: size,
+                p_align: 8,
+            }
+            .write(&mut aux);
+        }
+        f[120..120 + aux.len()].copy_from_slice(&aux);
+        // GNU_PROPERTY_AARCH64_FEATURE_1_AND with both BTI and PAC.
+        f[0x700..0x720].copy_from_slice(
+            b"\x04\0\0\0\x10\0\0\0\x05\0\0\0GNU\0\0\0\0\xc0\x04\0\0\0\x03\0\0\0\0\0\0\0",
+        );
+        let mut put = |off: usize, n: u64| f[off..off + 8].copy_from_slice(&n.to_le_bytes());
+        for (i, (tag, value)) in [
+            (elf::DT_TEXTREL, 0),
+            (elf::DT_RELA, BASE + 0x400),
+            (elf::DT_RELASZ, 48),
+            (elf::DT_RELAENT, 24),
+            (elf::DT_JMPREL, BASE + 0x430),
+            (elf::DT_PLTRELSZ, 24),
+            (elf::DT_PLTREL, elf::DT_RELA.0 as u64),
+            (elf::DT_SYMTAB, BASE + 0x480),
+            (elf::DT_SYMENT, 24),
+            (elf::DT_INIT_ARRAY, BASE + 0x500),
+            (elf::DT_INIT_ARRAYSZ, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(0x300 + 16 * i, tag.0 as u64);
+            put(0x308 + 16 * i, value);
+        }
+        put(0x400, BASE + 0x220); // text relocation into a pointer in RX
+        put(0x408, elf::R_AARCH64_RELATIVE.0 as u64);
+        put(0x410, site + 1);
+        put(0x418, BASE + 0x508);
+        put(0x420, elf::R_AARCH64_IRELATIVE.0 as u64);
+        put(0x428, site);
+        put(0x430, BASE + 0x510);
+        put(0x438, (1 << 32) | elf::R_AARCH64_JUMP_SLOT.0 as u64);
+        put(0x4a0, site); // symbol 1 st_value
+        put(0x500, site);
+        put(0x600, 0x1234);
+        let t = translate(&f, TpMode::Stub).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let headers = image.program_headers(&t.image).unwrap();
+        let mapped = image
+            .bytes_at(&t.image, t.info.phdr, headers.len() as u64 * 56)
+            .unwrap();
+        assert_eq!(&mapped[4 * PHENT..], aux);
+        assert_eq!(
+            &t.elf[(t.info.phdr - BASE) as usize..][..mapped.len()],
+            mapped
+        );
+        for ph in headers.iter().filter(|h| h.p_type == elf::PT_LOAD.0) {
+            assert_eq!(ph.p_offset % PAGE, ph.p_vaddr % PAGE);
+        }
+        assert!(
+            image
+                .segments
+                .iter()
+                .all(|s| (s.vmaddr | s.fileoff | s.vmsize) % PAGE == 0)
+        );
+        assert_eq!(&t.elf[0x204..0x800], &f[0x204..]);
+        assert_eq!(
+            image.bytes_at(&t.image, site + 4, 0x5fc).unwrap(),
+            &f[0x204..]
+        );
+        assert_eq!(
+            branch_target(site, words_at(&t.elf, 0x200, 1)[0]),
+            BASE + PAGE
+        );
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
