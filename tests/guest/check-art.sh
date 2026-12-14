@@ -140,6 +140,7 @@ else
             fi
         done
         sudo cp -a "$tmp_stage/properties" "$root/dev/__properties__"
+        sudo chown -R 0:0 "$root/dev/__properties__"
         sudo chmod 0755 "$root/dev/__properties__"
         sudo chmod 0644 "$root/dev/__properties__"/*
     else
