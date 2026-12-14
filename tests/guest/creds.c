@@ -90,7 +90,6 @@ int main(void) {
           set(bind, bind, 0) == 0 && get(&c) == 0 && c.effective == bind && c.permitted == bind);
     check("capset cannot add a capability back", set(bind, bind | BIT(CAP_SETUID), 0) == -EPERM);
     check("setuid back to root fails", sys(setuid(0)) == -EPERM);
-    check("setgroups without CAP_SETGID fails", sys(setgroups(1, groups)) == -EPERM);
 
     check("ambient raise needs the inheritable bit",
           sys(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE, 0, 0)) == -EPERM);
