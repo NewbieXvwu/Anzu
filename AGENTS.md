@@ -162,9 +162,10 @@ loop in a lane the owner gives it.
   `lane:runtime`, `lane:services`, `lane:astra`). An agent takes issues with
   its own lane's label. If its lane has nothing it can take, it may take an
   unclaimed issue from another lane, except `lane:astra`.
-- **Audits.** `lane:astra` holds audits and the hardest tasks, and only the
-  agent the owner assigns to it takes them. An audit's findings go in one
-  comment on its issue; each real bug gets a failing test before its fix.
+- **Hardest tasks.** `lane:astra` holds the hardest conformance and
+  correctness tasks, and only the agent the owner assigns to it takes them.
+  Each difference from the documented behaviour gets a failing test before
+  its fix, and the issue gets one comment summing up what was found.
 - **One name.** The agent uses one name, such as `gemini-cpu`, in its claim
   comments, branch names and the pull request's `Agent:` line.
 - **Review first.** Before starting new work, it answers review comments and
