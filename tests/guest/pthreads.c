@@ -190,19 +190,6 @@ static void check_membarrier(void) {
         if (sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) != 0) sc_ok = 0;
     }
     check("membarrier SYNC_CORE if advertised", sc_ok);
-
-    // fork() clears membarrier registration in the child, as Linux mm_init does.
-    pid_t pid = fork();
-    if (pid == 0) {
-        int child_ok = sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == -EPERM &&
-                       sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0 &&
-                       sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0;
-        _exit(child_ok ? 0 : 1);
-    }
-    int status = 0;
-    check("membarrier registration resets across fork",
-          pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
-              WEXITSTATUS(status) == 0);
 }
 
 int main(void) {

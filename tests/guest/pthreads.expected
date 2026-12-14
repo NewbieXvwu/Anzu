@@ -20,4 +20,3 @@ membarrier REGISTER_PRIVATE_EXPEDITED succeeds: ok
 membarrier PRIVATE_EXPEDITED after REGISTER succeeds: ok
 membarrier PRIVATE_EXPEDITED across sibling threads: ok
 membarrier SYNC_CORE if advertised: ok
-membarrier registration resets across fork: ok

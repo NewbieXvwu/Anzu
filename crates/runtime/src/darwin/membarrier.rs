@@ -1,80 +1,91 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Darwin backend for Linux `membarrier(2)`.
 //!
-//! Uses a dedicated private anonymous page (kept outside the guest's
-//! [`crate::mm::Maps`] so `fork` / `execve` / process exit never unmap it) and
-//! flips it `PROT_READ | PROT_WRITE` -> dirty write -> `PROT_NONE` under a
-//! mutex to force a host TLB/write-buffer barrier across the process's threads
-//! (`FlushProcessWriteBuffers` / asymmetric-fence technique).
+//! On Apple arm64, `mprotect` invalidates TLBs with broadcast `TLBI`
+//! instructions rather than IPIs, so it does not force other cores through a
+//! barrier or context-synchronizing instruction. Instead, we enumerate all
+//! host threads via `task_threads()` and call
+//! `thread_get_register_pointer_values()` on every thread except the caller,
+//! then `mach_port_deallocate` each returned port and `mach_vm_deallocate` the
+//! array. Reading a thread's registers forces a running thread off-core,
+//! providing both the memory barrier for `PRIVATE_EXPEDITED` and the context
+//! synchronization required by `PRIVATE_EXPEDITED_SYNC_CORE` (the same
+//! technique Wine uses for `NtFlushProcessWriteBuffers` on macOS).
+//!
+//! Because all guest processes live in one host process, flushing all host
+//! threads is a conservative superset of Linux's per-`mm` barrier.
 
-use std::sync::Mutex;
+use std::mem::size_of;
 use std::sync::atomic::{Ordering, fence};
 
-struct BarrierPage {
-    ptr: *mut u8,
-    len: usize,
-    seq: u8,
-}
-
-// SAFETY: `BarrierPage` is only accessed while holding `BARRIER_PAGE`, which
-// serializes all `mprotect` transitions and volatile stores to the private page.
-unsafe impl Send for BarrierPage {}
-
-static BARRIER_PAGE: Mutex<Option<BarrierPage>> = Mutex::new(None);
-
-fn host_page_size() -> usize {
-    // SAFETY: plain POSIX query.
-    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if sz > 0 { sz as usize } else { 0x4000 }
-}
+use anzu_abi::errno::{EIO, ENOMEM};
+use mach2::kern_return::{KERN_RESOURCE_SHORTAGE, KERN_SUCCESS};
+use mach2::mach_port::mach_port_deallocate;
+use mach2::mach_types::{thread_act_array_t, thread_act_t};
+use mach2::message::mach_msg_type_number_t;
+use mach2::task::task_threads;
+use mach2::thread_state::thread_get_register_pointer_values;
+use mach2::traps::mach_task_self;
+use mach2::vm::mach_vm_deallocate;
+use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 
 fn flush_process_write_buffers() -> Result<(), i64> {
-    let mut guard = BARRIER_PAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let page = match guard.as_mut() {
-        Some(p) => p,
-        None => {
-            let len = host_page_size();
-            // SAFETY: private anonymous host mapping outside guest address space.
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                return Err(-super::syscall::errno());
-            }
-            guard.insert(BarrierPage {
-                ptr: ptr.cast::<u8>(),
-                len,
-                seq: 0,
-            })
-        }
-    };
-
     fence(Ordering::SeqCst);
 
-    // SAFETY: `page.ptr..page.ptr + page.len` is our private mmap'd page and
-    // `BARRIER_PAGE` serializes all concurrent callers so another thread cannot
-    // downgrade the page to `PROT_NONE` while we write to it.
-    unsafe {
-        if libc::mprotect(
-            page.ptr.cast::<libc::c_void>(),
-            page.len,
-            libc::PROT_READ | libc::PROT_WRITE,
-        ) != 0
-        {
-            return Err(-super::syscall::errno());
+    // SAFETY: plain Mach/pthread queries on the current task and thread.
+    // `pthread_mach_thread_np` returns a borrowed port name (no new send right).
+    let task = unsafe { mach_task_self() };
+    let self_thread = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+
+    let mut threads: thread_act_array_t = std::ptr::null_mut();
+    let mut count: mach_msg_type_number_t = 0;
+
+    // SAFETY: `task_threads` writes an out-of-line array of `count` thread send
+    // rights owned by this task, which we deallocate below.
+    let kr = unsafe { task_threads(task, &mut threads, &mut count) };
+    if kr != KERN_SUCCESS {
+        return Err(if kr == KERN_RESOURCE_SHORTAGE {
+            ENOMEM
+        } else {
+            EIO
+        });
+    }
+
+    if !threads.is_null() && count > 0 {
+        // SAFETY: `task_threads` succeeded with `count` valid `thread_act_t` entries.
+        let list = unsafe { std::slice::from_raw_parts(threads, count as usize) };
+        let mut values = [0usize; 64];
+        for &thread in list {
+            if thread != self_thread {
+                let mut sp: usize = 0;
+                let mut len: usize = values.len();
+                // SAFETY: `thread` is a valid send right returned by `task_threads`
+                // and `sp`/`len`/`values` point to valid stack storage. A thread
+                // that exited after `task_threads` may return an error, which is
+                // harmless: a terminated thread is already off-core.
+                let _ = unsafe {
+                    thread_get_register_pointer_values(
+                        thread,
+                        &mut sp,
+                        &mut len,
+                        values.as_mut_ptr(),
+                    )
+                };
+            }
+            // SAFETY: every entry in `list` (including `self_thread`) holds a
+            // send right acquired by `task_threads` and must be released.
+            unsafe {
+                mach_port_deallocate(task, thread);
+            }
         }
-        page.seq = page.seq.wrapping_add(1);
-        std::ptr::write_volatile(page.ptr, page.seq);
-        fence(Ordering::SeqCst);
-        if libc::mprotect(page.ptr.cast::<libc::c_void>(), page.len, libc::PROT_NONE) != 0 {
-            return Err(-super::syscall::errno());
+        let byte_len = (count as usize).saturating_mul(size_of::<thread_act_t>());
+        // SAFETY: `threads` was VM-allocated by `task_threads` with `byte_len` bytes.
+        unsafe {
+            mach_vm_deallocate(
+                task,
+                threads as mach_vm_address_t,
+                byte_len as mach_vm_size_t,
+            );
         }
     }
 
