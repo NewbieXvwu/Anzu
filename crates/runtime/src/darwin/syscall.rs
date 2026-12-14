@@ -275,19 +275,37 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
     unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
 }
 
-/// `clone` with flags the runtime cannot honour yet.
-/// The calling guest thread's id: the process id, while each guest
-/// process has one thread.
+/// The calling guest thread's id.
 pub(super) fn gettid() -> i32 {
-    // SAFETY: a plain process query.
-    unsafe { libc::getpid() }
+    super::task::this().tid()
 }
 
+/// `clone` with flags the runtime cannot honour yet.
 pub(super) fn not_implemented_clone(flags: u64) -> i64 {
     if STRACE.load(Ordering::Relaxed) {
         eprintln!("anzu: clone flags {flags:#x} are not supported");
     }
     not_implemented(nr::CLONE)
+}
+
+/// `tkill` or `tgkill` to a later thread of this process.
+fn thread_kill(tid: i32, sig: u32) -> i64 {
+    if sig == 0 {
+        return 0;
+    }
+    if !(1..=crate::signal::NSIG).contains(&sig) {
+        return -EINVAL;
+    }
+    if tid != gettid() {
+        // Directing a signal at another thread needs a wake-up the host
+        // thread does not block; it comes with the threads' own signals.
+        return not_implemented(nr::TGKILL);
+    }
+    // SAFETY: plain process queries.
+    let (pid, uid) = unsafe { (libc::getpid(), libc::getuid()) };
+    let info = crate::signal::siginfo_sent(sig, crate::signal::SI_TKILL, pid as u32, uid);
+    super::signal::queue(sig, info);
+    0
 }
 
 pub(super) fn not_implemented(nr: u32) -> i64 {
@@ -343,8 +361,14 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 }
                 r
             }
-            nr::EXIT | nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
-            nr::GETPID | nr::SET_TID_ADDRESS => libc::getpid().into(),
+            nr::EXIT => super::signal::exit_thread(a[0] as i32 & 0xff),
+            nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
+            nr::GETPID => libc::getpid().into(),
+            nr::SET_TID_ADDRESS => {
+                let t = super::task::this();
+                t.clear_tid.store(a[0], Ordering::Relaxed);
+                t.tid().into()
+            }
             nr::GETTID => gettid().into(),
             nr::GETPPID => libc::getppid().into(),
             nr::GETPGID => ret(libc::getpgid(a[0] as i32).into()),
@@ -359,14 +383,28 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::GETRUSAGE => -EINVAL,
             nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => {
                 // kill(pid, sig), tkill(tid, sig); tgkill and
-                // rt_tgsigqueueinfo(tgid, tid, sig, ..). A guest thread id
-                // is its process id.
+                // rt_tgsigqueueinfo(tgid, tid, sig, ..). The first thread's
+                // id is the process id; a later thread's names no host
+                // process.
                 let pid = a[0] as i32;
                 let sig = if nr == nr::KILL || nr == nr::TKILL {
                     a[1]
                 } else {
                     a[2]
                 } as u32;
+                let tid = match nr {
+                    nr::KILL => pid,
+                    nr::TKILL => a[0] as i32,
+                    _ => a[1] as i32,
+                };
+                let me = libc::getpid();
+                if nr != nr::KILL
+                    && tid != me
+                    && (nr == nr::TKILL || pid == me)
+                    && super::task::is_live(tid)
+                {
+                    return thread_kill(tid, sig);
+                }
                 match crate::signal::to_darwin(sig) {
                     Some(d) => ret(libc::kill(pid, d as i32).into()),
                     None if sig == 0 => ret(libc::kill(pid, 0).into()),

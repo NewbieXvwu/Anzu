@@ -123,10 +123,30 @@ const DEFAULT_IGNORED: u64 = bit(17) | bit(18) | bit(23) | bit(28);
 pub(super) fn init(mask: u64, ignored: Option<u64>, sme: bool) -> Result<(), String> {
     SME.store(sme, Ordering::Relaxed);
     thread().mask = mask & !UNBLOCKABLE;
-    // The host handler runs on its own stack: guest frames go just below
-    // the guest's stack pointer, where Darwin would otherwise put its own.
+    host_altstack()?;
+    for s in 1..=NSIG {
+        let Some(d) = to_darwin(s) else { continue };
+        if UNBLOCKABLE & bit(s) != 0 {
+            continue;
+        }
+        let ignore = match ignored {
+            Some(set) => set & bit(s) != 0,
+            None => s != 13 && host_ignores(d),
+        };
+        if ignore {
+            actions().0[s as usize - 1].handler = SIG_IGN;
+        }
+        install(s);
+    }
+    Ok(())
+}
+
+/// Gives the calling host thread its own stack for the host handler:
+/// guest frames go just below the guest's stack pointer, where Darwin
+/// would otherwise put its own.
+fn host_altstack() -> Result<(), String> {
     const ALT: usize = 256 << 10;
-    // SAFETY: a fresh mapping that lives as long as the process.
+    // SAFETY: a fresh mapping that lives as long as the thread.
     unsafe {
         let p = libc::mmap(
             std::ptr::null_mut(),
@@ -147,20 +167,6 @@ pub(super) fn init(mask: u64, ignored: Option<u64>, sme: bool) -> Result<(), Str
         if libc::sigaltstack(&ss, std::ptr::null_mut()) != 0 {
             return Err("sigaltstack failed".into());
         }
-    }
-    for s in 1..=NSIG {
-        let Some(d) = to_darwin(s) else { continue };
-        if UNBLOCKABLE & bit(s) != 0 {
-            continue;
-        }
-        let ignore = match ignored {
-            Some(set) => set & bit(s) != 0,
-            None => s != 13 && host_ignores(d),
-        };
-        if ignore {
-            actions().0[s as usize - 1].handler = SIG_IGN;
-        }
-        install(s);
     }
     Ok(())
 }
@@ -685,7 +691,6 @@ pub(super) fn current_context(frame: &Frame, x0: u64) -> Context {
     c
 }
 
-/// After `fork`, in the child: Linux clears pending signals.
 /// Darwin `fork` for a guest `clone`. Host signals stay blocked until the
 /// child has dropped the pending signals it copied from its parent, so a
 /// signal sent to the new child as soon as it exists is not lost.
@@ -696,13 +701,126 @@ pub(super) fn fork() -> Result<libc::pid_t, i64> {
     let r = match pid {
         -1 => Err(-super::syscall::errno()),
         0 => {
+            // Linux clears pending signals in the child.
             pending().store(0, Ordering::SeqCst);
+            task::forked();
             Ok(0)
         }
         pid => Ok(pid),
     };
     restore_mask(&old);
     r
+}
+
+/// The guest thread pointer of the calling thread, at a system call.
+pub(super) fn guest_tp(frame: &Frame) -> u64 {
+    if SME.load(Ordering::Relaxed) {
+        frame.tpidr2
+    } else {
+        // SAFETY: reads this thread's slot of the thread-pointer key.
+        unsafe { libc::pthread_getspecific(super::translated::tp_key()) as u64 }
+    }
+}
+
+/// What a new guest thread starts with.
+struct Start {
+    ctx: Context,
+    tp: u64,
+    tid: i32,
+    clear_tid: u64,
+    mask: u64,
+}
+
+/// Starts a guest thread at `ctx` with thread pointer `tp` on a new host
+/// thread. It inherits the caller's signal mask and has no alternate
+/// stack, as after a Linux `clone(CLONE_THREAD)`.
+pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> Result<(), i64> {
+    let start = Box::into_raw(Box::new(Start {
+        ctx,
+        tp,
+        tid,
+        clear_tid,
+        mask: thread().mask,
+    }));
+    // The new host thread starts with every host signal blocked, and
+    // unblocks the synchronous ones once it has a task.
+    let old = block_all();
+    // SAFETY: plain pthread calls; thread_start takes over `start`.
+    let r = unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        libc::pthread_attr_init(&mut attr);
+        libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED);
+        // Runtime code runs on the guest stack; this one only starts the
+        // thread.
+        libc::pthread_attr_setstacksize(&mut attr, 256 << 10);
+        let mut t: libc::pthread_t = std::mem::zeroed();
+        let r = libc::pthread_create(&mut t, &attr, thread_start, start.cast());
+        libc::pthread_attr_destroy(&mut attr);
+        r
+    };
+    restore_mask(&old);
+    if r != 0 {
+        // SAFETY: the thread was not created, so `start` is still ours.
+        drop(unsafe { Box::from_raw(start) });
+        return Err(EAGAIN);
+    }
+    Ok(())
+}
+
+extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
+    // SAFETY: spawn_thread passed a boxed Start.
+    let s = unsafe { Box::from_raw(p.cast::<Start>()) };
+    if let Err(e) = task::start(s.tid, s.clear_tid).and_then(|()| host_altstack()) {
+        eprintln!("anzu: starting guest thread {}: {e}", s.tid);
+        // SAFETY: plain exit.
+        unsafe { libc::_exit(127) };
+    }
+    thread().mask = s.mask;
+    // Asynchronous host signals stay blocked here, so Darwin delivers a
+    // process's signals to its first thread; faults and the context
+    // switch's trap reach this one.
+    // SAFETY: plain mask calls.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for d in [
+            libc::SIGSEGV,
+            libc::SIGBUS,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+        ] {
+            libc::sigaddset(&mut set, d);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        if !SME.load(Ordering::Relaxed) {
+            libc::pthread_setspecific(super::translated::tp_key(), s.tp as *const libc::c_void);
+        }
+    }
+    let Start { ctx, tp, .. } = *s;
+    switch_to(ctx, tp, None)
+}
+
+/// Ends the calling guest thread for its `exit` system call, or the whole
+/// process when it is the last one.
+pub(super) fn exit_thread(code: i32) -> ! {
+    block_all();
+    task::exit(code);
+    task::release();
+    // SAFETY: queries and removes this thread's alternate stack, which the
+    // runtime mapped and nothing uses once signals are blocked.
+    unsafe {
+        let mut ss: libc::stack_t = std::mem::zeroed();
+        let off = libc::stack_t {
+            ss_sp: std::ptr::null_mut(),
+            ss_size: 0,
+            ss_flags: libc::SS_DISABLE,
+        };
+        if libc::sigaltstack(&off, &mut ss) == 0 && ss.ss_flags & libc::SS_DISABLE == 0 {
+            libc::munmap(ss.ss_sp, ss.ss_size);
+        }
+        libc::pthread_exit(std::ptr::null_mut())
+    }
 }
 
 /// The guest's mask and ignored signals, for the program `execve` starts.

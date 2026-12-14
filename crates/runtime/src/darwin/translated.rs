@@ -71,6 +71,11 @@ pub fn set_slots(slots: [u64; 2]) {
     let _ = SLOTS.set(slots);
 }
 
+/// The TSD key that holds the guest thread pointer on the stub path.
+pub fn tp_key() -> libc::pthread_key_t {
+    (SLOTS.get().expect("slot values set")[1] / 8) as libc::pthread_key_t
+}
+
 /// The image translated from the file at guest path `guest`, if any.
 pub fn image_path(guest: &str) -> Option<PathBuf> {
     let mut p = DIR

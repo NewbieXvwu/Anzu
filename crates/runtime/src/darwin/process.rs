@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Processes on macOS: `clone` without shared memory is Darwin's `fork`,
 //! `execve` runs `anzu` again on the new program, and `wait4` reports
-//! children the way Linux would. iOS has no `fork`; its process model
-//! comes later.
+//! children the way Linux would, and a guest thread is a host thread.
+//! iOS has no `fork`; its process model comes later.
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +13,7 @@ use anzu_abi::errno::*;
 
 use super::entry::Frame;
 use super::syscall::ret;
-use super::{fs, signal, translated};
+use super::{fs, signal, task, translated};
 
 /// What `execve` needs to start `anzu` again.
 pub(super) struct Exec {
@@ -31,22 +31,24 @@ pub(super) fn set_exec(e: Exec) {
 
 // linux/sched.h
 const CLONE_VM: u64 = 0x100;
+const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_VFORK: u64 = 0x4000;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_SETTLS: u64 = 0x8_0000;
 const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 
 /// `clone(flags, stack, parent_tid, tls, child_tid)`.
 pub(super) fn clone(frame: &Frame, a: [u64; 6]) -> i64 {
     let flags = a[0];
-    // Threads, and children sharing memory, need more than fork. A vfork
-    // child (CLONE_VM | CLONE_VFORK) only runs until it calls execve or
-    // _exit, so a copy of the parent's memory serves it.
-    if flags & CLONE_THREAD != 0
-        || flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM
-        || flags & CLONE_SETTLS != 0
-    {
+    if flags & CLONE_THREAD != 0 {
+        return thread(frame, flags, a);
+    }
+    // Other children sharing memory need more than fork. A vfork child
+    // (CLONE_VM | CLONE_VFORK) only runs until it calls execve or _exit,
+    // so a copy of the parent's memory serves it.
+    if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM || flags & CLONE_SETTLS != 0 {
         return super::syscall::not_implemented_clone(flags);
     }
     match signal::fork() {
@@ -77,6 +79,44 @@ pub(super) fn clone(frame: &Frame, a: [u64; 6]) -> i64 {
             }
             pid.into()
         }
+    }
+}
+
+/// `clone(CLONE_THREAD | ...)`: a guest thread on a new host thread. The
+/// file table, working directory and signal actions are the process's
+/// already, so `CLONE_FILES`, `CLONE_FS` and `CLONE_SIGHAND` need nothing.
+fn thread(frame: &Frame, flags: u64, a: [u64; 6]) -> i64 {
+    // Linux requires CLONE_SIGHAND with CLONE_THREAD, and CLONE_VM with
+    // CLONE_SIGHAND.
+    if flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND || a[1] == 0 {
+        return -EINVAL;
+    }
+    let tid = task::next_tid();
+    let tp = if flags & CLONE_SETTLS != 0 {
+        a[3]
+    } else {
+        signal::guest_tp(frame)
+    };
+    // SAFETY: guest pointers the caller passed for these flags; the new
+    // thread shares this memory.
+    unsafe {
+        if flags & CLONE_PARENT_SETTID != 0 {
+            *(a[2] as *mut i32) = tid;
+        }
+        if flags & CLONE_CHILD_SETTID != 0 {
+            *(a[4] as *mut i32) = tid;
+        }
+    }
+    let clear = if flags & CLONE_CHILD_CLEARTID != 0 {
+        a[4]
+    } else {
+        0
+    };
+    let mut ctx = signal::current_context(frame, 0);
+    ctx.sp = a[1];
+    match signal::spawn_thread(ctx, tp, tid, clear) {
+        Ok(()) => tid.into(),
+        Err(e) => -e,
     }
 }
 

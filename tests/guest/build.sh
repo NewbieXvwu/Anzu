@@ -27,7 +27,9 @@ mkdir -p "$out"
     "$here/signals.c" -o "$out/signals"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/binder.c" -o "$out/binder"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/threads.c" -o "$out/threads"
 # Dynamically linked, started through the image's linker64.
 "$cc" --target=aarch64-linux-android35 -O2 -Wall -Werror -Wl,-z,max-page-size=16384 \
     "$here/dynamic.c" -o "$out/dynamic"
-echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/dynamic"
+echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/threads $out/dynamic"
