@@ -14,7 +14,7 @@
 //! until upstream `rsbinder-broker` carries them natively.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use rsbinder_broker::broker as rb;
@@ -65,6 +65,8 @@ pub const DEFAULT_SECURITY_CONTEXT: &str = "u:r:untrusted_app:s0";
 pub struct Device<F> {
     state: Mutex<State<F>>,
     wake: Condvar,
+    /// Called whenever readers may have new work, for `poll` and `epoll`.
+    waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A binder node identified by its owning process and local `ptr`.
@@ -278,6 +280,22 @@ impl<F> Device<F> {
                 next_parcel_id: 1,
             }),
             wake: Condvar::new(),
+            waker: OnceLock::new(),
+        }
+    }
+
+    /// Sets what is called whenever a reader may have new work, so that a
+    /// host can wake its `poll` and `epoll` waiters, which then ask
+    /// [`Device::poll`]. It may be called with the device's lock held, so
+    /// it must not call back into the device; only the first call counts.
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        let _ = self.waker.set(Box::new(waker));
+    }
+
+    fn notify(&self) {
+        self.wake.notify_all();
+        if let Some(w) = self.waker.get() {
+            w();
         }
     }
 
@@ -370,7 +388,7 @@ impl<F> Device<F> {
         }
         st.procs.remove(&proc.0);
         drop(st);
-        self.wake.notify_all();
+        self.notify();
     }
 
     /// Wakes `thread` from a blocking read with `EINTR`, for a signal.
@@ -378,7 +396,7 @@ impl<F> Device<F> {
         if let Some(ts) = self.lock().threads.get_mut(&thread) {
             ts.interrupted = true;
         }
-        self.wake.notify_all();
+        self.notify();
     }
 
     /// Whether `thread` has something to read now, for `poll`. Like a
@@ -396,7 +414,7 @@ impl<F> Device<F> {
         }
         let ready = st.has_deliverable_work(thread);
         drop(st);
-        self.wake.notify_all();
+        self.notify();
         Ok(ready)
     }
 
@@ -561,7 +579,7 @@ impl<F> Device<F> {
                 st.notify_freeze_watchers(target, false);
             }
             drop(st);
-            self.wake.notify_all();
+            self.notify();
             return Ok(());
         }
 
@@ -595,7 +613,7 @@ impl<F> Device<F> {
                 }
                 st.notify_freeze_watchers(target, true);
                 drop(st);
-                self.wake.notify_all();
+                self.notify();
                 return Ok(());
             }
 
@@ -606,7 +624,7 @@ impl<F> Device<F> {
                     p.async_recv = false;
                 }
                 drop(st);
-                self.wake.notify_all();
+                self.notify();
                 return Err(Error::Again);
             };
 
@@ -618,7 +636,7 @@ impl<F> Device<F> {
                     p.async_recv = false;
                 }
                 drop(st);
-                self.wake.notify_all();
+                self.notify();
                 return Err(Error::Again);
             }
 
@@ -639,7 +657,7 @@ impl<F> Device<F> {
                     p.async_recv = false;
                 }
                 drop(st);
-                self.wake.notify_all();
+                self.notify();
                 return Err(Error::Again);
             }
         }
@@ -664,7 +682,7 @@ impl<F> Device<F> {
             }
         }
         drop(st);
-        self.wake.notify_all();
+        self.notify();
     }
 
     /// `BINDER_WRITE_READ`. `bwr` is updated in place, also when an error
@@ -703,7 +721,7 @@ impl<F> Device<F> {
                 }
             };
             bwr.write_consumed = cursor.consumed();
-            self.wake.notify_all();
+            self.notify();
             result?;
         }
 
@@ -731,7 +749,7 @@ impl<F> Device<F> {
                     }
                     if freeze == FreezeState::Thawed {
                         st.offer_wait(thread)?;
-                        self.wake.notify_all();
+                        self.notify();
                         if st.has_deliverable_work(thread) {
                             continue;
                         }

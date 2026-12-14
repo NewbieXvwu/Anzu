@@ -1,0 +1,24 @@
+eventfd: ok
+eventfd read takes the counter: ok
+empty non-blocking eventfd gives EAGAIN: ok
+short eventfd read gives EINVAL: ok
+semaphore eventfd counts down by one: ok
+epoll_create1: ok
+epoll_ctl add: ok
+nothing ready times out: ok
+eventfd becomes readable: ok
+level-triggered stays ready: ok
+edge-triggered reports once: ok
+epoll inside epoll: ok
+the outer epoll sees the inner one ready: ok
+timerfd_create: ok
+timerfd_settime: ok
+timerfd_gettime while armed: ok
+the timer fires through epoll: ok
+timerfd read counts one expiry: ok
+a repeating timer counts its expiries: ok
+a write from another thread wakes epoll_wait: ok
+a signal ends epoll_wait with EINTR, SA_RESTART or not: ok
+epoll_pwait's mask holds a signal back: ok
+epoll_pwait's mask lets a blocked signal in: ok
+close after epoll: ok

@@ -4,7 +4,8 @@
 //! runtime's host descriptors (its standard streams included) never show
 //! through, and `dup` shares one open file instead of making a host copy.
 //! Every host descriptor here is close-on-exec; the guest's flag lives in
-//! the table.
+//! the table. A runtime object (eventfd, timerfd, epoll) or a binder device
+//! file holds `/dev/null` as its host descriptor, only as a handle.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,18 @@ use anzu_abi::errno::*;
 
 use super::binder;
 use super::fs::Dir;
+use crate::epoll::Epoll;
+use crate::eventfd::EventFd;
 use crate::fdtable::FdTable;
+use crate::timerfd::TimerFd;
+use crate::waitq::Pollable;
+
+/// A runtime object behind a descriptor.
+pub(super) enum Object {
+    EventFd(Arc<EventFd>),
+    TimerFd(Arc<TimerFd>),
+    Epoll(Arc<Epoll>),
+}
 
 /// An open file.
 pub(super) struct File {
@@ -26,6 +38,20 @@ pub(super) struct File {
     /// The binder process it opened, if it is a binder device file; that
     /// process closes with the file.
     pub binder: Option<binder::Open>,
+    pub object: Option<Object>,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // The last descriptor for it is gone: waiters wake, and epoll
+        // forgets it.
+        match &self.object {
+            Some(Object::EventFd(e)) => e.close(),
+            Some(Object::TimerFd(t)) => t.close(),
+            Some(Object::Epoll(e)) => e.close(),
+            None => {}
+        }
+    }
 }
 
 impl File {
@@ -35,6 +61,20 @@ impl File {
             path,
             dir: Mutex::new(None),
             binder: None,
+            object: None,
+        }
+    }
+
+    /// What `epoll` watches for this file, if it can.
+    pub fn pollable(&self) -> Option<Arc<dyn Pollable>> {
+        match &self.object {
+            Some(Object::EventFd(e)) => Some(e.clone() as Arc<dyn Pollable>),
+            Some(Object::TimerFd(t)) => Some(t.clone() as Arc<dyn Pollable>),
+            Some(Object::Epoll(e)) => Some(e.clone() as Arc<dyn Pollable>),
+            None => self
+                .binder
+                .as_ref()
+                .map(|b| b.poll.clone() as Arc<dyn Pollable>),
         }
     }
 
@@ -93,6 +133,20 @@ pub fn install_host(host: RawFd, path: Option<String>, cloexec: bool) -> i64 {
         File::new(unsafe { OwnedFd::from_raw_fd(host) }, path),
         cloexec,
     )
+}
+
+/// Installs runtime object `object`, with `/dev/null` as its handle.
+pub fn install_object(object: Object, nonblock: bool, cloexec: bool) -> i64 {
+    let flags = libc::O_RDWR | libc::O_CLOEXEC | if nonblock { libc::O_NONBLOCK } else { 0 };
+    // SAFETY: a plain open of a host path.
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), flags) };
+    if fd < 0 {
+        return super::syscall::errno();
+    }
+    // SAFETY: fd is the descriptor just opened.
+    let mut f = File::new(unsafe { OwnedFd::from_raw_fd(fd) }, None);
+    f.object = Some(object);
+    install(f, cloexec)
 }
 
 /// `close(fd)`.

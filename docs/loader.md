@@ -134,6 +134,7 @@ executable pages from signed images.
 - **Test.** `tests/guest/signals.c` covers handlers, masks, the alternate
   stack, `sigsuspend`, restarts, `fork` with a copy of memory and a pipe,
   and wait statuses; `tests/guest/pthreads.c` forks beside running and
-  blocked threads;
+  blocked threads; `tests/guest/events.c` covers eventfd, timerfd and
+  epoll, with waits ended by another thread, a timer and a signal;
   `commands.list` runs `sh` pipelines, command substitution, `trap`,
   background jobs and a `#!` script.
