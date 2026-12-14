@@ -44,6 +44,11 @@ pub(super) struct Process {
     starting: AtomicUsize,
     /// Set while one thread's `execve` ends the others.
     execing: AtomicBool,
+    /// The task of the thread that has the others stopped for an emulated
+    /// `fork`, or zero.
+    stopper: AtomicUsize,
+    /// Counts stops, so that a thread tells this stop from the last.
+    stop_gen: AtomicU64,
     pub files: Mutex<FdTable<Arc<super::files::File>>>,
     pub creds: Mutex<Creds>,
     pub fs: Mutex<Option<super::fs::Fs>>,
@@ -65,6 +70,8 @@ impl Process {
             first_exit: AtomicI32::new(-1),
             starting: AtomicUsize::new(0),
             execing: AtomicBool::new(false),
+            stopper: AtomicUsize::new(0),
+            stop_gen: AtomicU64::new(0),
             files: Mutex::new(FdTable::default()),
             creds: Mutex::new(Creds::new(0, 0)),
             fs: Mutex::new(None),
@@ -266,11 +273,14 @@ pub(super) struct Task {
     pub exit_stack: u64,
     pub signals: TaskSignals,
     pub futex: super::futex::Waiting,
+    pub binder: super::binder::Waiting,
     /// The process the thread belongs to.
     pub process: Arc<Process>,
     /// Set when another thread's `execve` ends this one: it exits at its
     /// next system-call return, or at once if it runs guest code.
     pub zap: AtomicBool,
+    /// The stop of its process this thread waits out, or zero.
+    parked: AtomicU64,
 }
 
 impl Task {
@@ -284,8 +294,10 @@ impl Task {
             exit_stack: stack_pointer() & !15,
             signals: TaskSignals::default(),
             futex: Default::default(),
+            binder: Default::default(),
             process,
             zap: AtomicBool::new(false),
+            parked: AtomicU64::new(0),
         }
     }
 
@@ -398,7 +410,10 @@ pub(super) fn start(tid: i32, clear_tid: u64, process: Arc<Process>) -> Result<(
         unsafe { (*t).zap.store(true, Ordering::SeqCst) };
     }
     p.starting.fetch_sub(1, Ordering::SeqCst);
-    r.map(drop)
+    let t = r?;
+    // SAFETY: just installed, and only this thread frees it.
+    wait_while_stopped(unsafe { &*t });
+    Ok(())
 }
 
 /// Gives the calling host thread a task for the child of an emulated
@@ -438,7 +453,10 @@ pub(super) unsafe fn reinstate(parent: *mut Task) {
 /// until they are gone, then makes the caller the first thread, its id the
 /// process id. Returns false if another thread's `execve` got there first;
 /// then the caller is being ended too.
-pub(super) fn zap_others(wake: impl Fn(&Task)) -> bool {
+///
+/// `park` waits out another thread's stop of the process, which may come
+/// while the others end.
+pub(super) fn zap_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
     let p = process();
     if p.execing.swap(true, Ordering::SeqCst) {
         return false;
@@ -455,6 +473,10 @@ pub(super) fn zap_others(wake: impl Fn(&Task)) -> bool {
         };
         if others.is_empty() && p.starting.load(Ordering::SeqCst) == 0 {
             break;
+        }
+        if stop_requested(this()) {
+            park();
+            continue;
         }
         for t in others {
             // Asking again is harmless; a thread may have been between
@@ -482,6 +504,107 @@ pub(super) fn zap_others(wake: impl Fn(&Task)) -> bool {
     true
 }
 
+/// For an emulated `fork` in a process with other threads: stops each of
+/// them where it holds no runtime lock and touches no guest memory, and
+/// waits until all have stopped and none is starting. They stay stopped
+/// until [`resume_others`]. Returns false when another thread's `execve`
+/// or `exit_group` ends the caller instead.
+pub(super) fn stop_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
+    let t = this();
+    let p = &t.process;
+    let me = t as *const Task as usize;
+    loop {
+        if p.execing.load(Ordering::SeqCst) {
+            // The caller is about to be zapped.
+            while !t.zap.load(Ordering::SeqCst) {
+                if stop_requested(t) {
+                    park();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            return false;
+        }
+        if p.stopper
+            .compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+        // Another thread forks first.
+        park();
+    }
+    let gen_ = p.stop_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    loop {
+        let others: Vec<usize> = {
+            let threads = p.threads.lock().unwrap();
+            threads
+                .values()
+                .copied()
+                .filter(|&x| {
+                    // SAFETY: in the table, so not freed.
+                    x != me
+                        && unsafe { &*(x as *const Task) }
+                            .parked
+                            .load(Ordering::SeqCst)
+                            != gen_
+                })
+                .collect()
+        };
+        if others.is_empty() && p.starting.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        for x in others {
+            let threads = p.threads.lock().unwrap();
+            if threads.values().any(|&y| y == x) {
+                // SAFETY: still in the table, so not freed.
+                wake(unsafe { &*(x as *const Task) });
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Lets the threads [`stop_others`] stopped in `p` run again.
+pub(super) fn resume_others(p: &Process) {
+    p.stopper.store(0, Ordering::SeqCst);
+}
+
+/// Whether another thread of `t`'s process wants it stopped.
+pub(super) fn stop_requested(t: &Task) -> bool {
+    let s = t.process.stopper.load(Ordering::SeqCst);
+    s != 0 && s != t as *const Task as usize
+}
+
+/// Waits while another thread of `t`'s process has it stopped; whether it
+/// waited. Safe in a signal handler: it takes no lock and allocates
+/// nothing.
+pub(super) fn wait_while_stopped(t: &Task) -> bool {
+    let p = &t.process;
+    let mut waited = false;
+    while stop_requested(t) {
+        let g = p.stop_gen.load(Ordering::SeqCst);
+        t.parked.store(g, Ordering::SeqCst);
+        waited = true;
+        while stop_requested(t) && p.stop_gen.load(Ordering::SeqCst) == g {
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000,
+            };
+            // SAFETY: a plain sleep.
+            unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+        }
+    }
+    t.parked.store(0, Ordering::SeqCst);
+    waited
+}
+
+/// Whether the calling thread's blocking call has to end early: another
+/// thread's `execve` ends it, or another thread stops it.
+pub(super) fn interrupted() -> bool {
+    let t = this();
+    t.zap.load(Ordering::SeqCst) || stop_requested(t)
+}
+
 /// Runs `f` on the live guest thread `tid` of this process, which stays
 /// live until `f` returns.
 pub(super) fn with_live<R>(tid: i32, f: impl FnOnce(&Task) -> R) -> Option<R> {
@@ -492,25 +615,6 @@ pub(super) fn with_live<R>(tid: i32, f: impl FnOnce(&Task) -> R) -> Option<R> {
     Some(f(unsafe { &*(task as *const Task) }))
 }
 
-/// After `fork`, in the child: the calling thread is the only one, and
-/// its id is the new process id.
-pub(super) fn forked() {
-    let t = this();
-    let p = &t.process;
-    // SAFETY: a plain process query.
-    let pid = unsafe { libc::getpid() };
-    p.ppid.store(p.pid(), Ordering::Relaxed);
-    p.pid.store(pid, Ordering::Relaxed);
-    t.tid.store(pid, Ordering::Relaxed);
-    t.clear_tid.store(0, Ordering::Relaxed);
-    let mut threads = p.threads.lock().unwrap();
-    threads.clear();
-    threads.insert(pid, t as *const Task as usize);
-    p.first_exit.store(-1, Ordering::Relaxed);
-    p.starting.store(0, Ordering::SeqCst);
-    p.execing.store(false, Ordering::SeqCst);
-}
-
 /// Ends the calling guest thread with Linux wait status `status`: clears
 /// its `clear_tid` word and wakes a waiter on it. When it was the last
 /// thread, the process ends with the first thread's status if that one
@@ -519,6 +623,8 @@ pub(super) fn forked() {
 /// returns, and the caller ends the host thread.
 pub(super) fn exit(status: i32) {
     let t = this();
+    // Its clear_tid word is guest memory, which a stop keeps unchanged.
+    wait_while_stopped(t);
     let clear = t.clear_tid.load(Ordering::Relaxed);
     if clear != 0 {
         // SAFETY: the guest gave this address for the thread id.

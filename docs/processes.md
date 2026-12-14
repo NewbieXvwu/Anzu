@@ -2,10 +2,10 @@
 
 Every guest process and thread of one Android system lives inside one host
 process, on macOS and on iOS alike, since iOS gives an app neither `fork` nor
-a second process. Threads, in-process `execve`, `fork` from a process with
-one thread, and the split between per-thread and per-process state (`Task`
-and `Process` in `crates/runtime/src/darwin/task.rs`) are implemented. A
-process with several threads still forks the host process on macOS.
+a second process. Threads, in-process `execve`, in-process `fork`, and the
+split between per-thread and per-process state (`Task` and `Process` in
+`crates/runtime/src/darwin/task.rs`) are implemented. The runtime never
+forks the host process.
 
 ## Costs
 
@@ -46,11 +46,15 @@ memory everywhere.
 
 ## Processes without `fork`
 
-`clone` without `CLONE_VM` or `CLONE_THREAD`, from a process with one
-thread, runs the child inside the host process (`darwin/fork.rs`):
+`clone` without `CLONE_VM` or `CLONE_THREAD` runs the child inside the host
+process (`darwin/fork.rs`):
 
-1. The parent stops in its `clone`. The kernel copies each of the parent's
-   private regions that holds no code, copy-on-write (`mach_vm_remap` with
+1. The parent's other threads stop: one in guest code waits in the signal
+   handler that a wake-up signal ran, one in the runtime at its system
+   call's return or its thread's start or end, on its host stack, and a
+   `futex` or `wait4` wait is interrupted and later goes on as if nothing
+   had happened. The forking thread stops in its `clone`. The kernel copies
+   each of the parent's private regions that holds no code, copy-on-write (`mach_vm_remap` with
    `copy`).
 2. The child runs on the parent's host thread and stack as a new `Process`
    with copies of the descriptor table, credentials, working directory,
@@ -60,11 +64,13 @@ thread, runs the child inside the host process (`darwin/fork.rs`):
    the copies move back over the parent's regions, the parent's protections
    return, and the parent's `clone` returns the child's pid. A child that
    called `execve` continues in its new program on a host thread of its own,
-   next to the parent.
+   next to the parent. The parent's other threads go on.
 
 Shared mappings are neither copied nor restored: the child's writes to them
 stay, as with a real `fork`. A `vfork` child (`CLONE_VM | CLONE_VFORK`)
-shares all memory, so nothing is copied. While the parent is stopped, other
+shares all memory, so nothing is copied; the parent's other threads stop
+for it too, as the child may change the host's signal handling. While the
+parent is stopped, other
 processes keep running, and a binder call to the parent waits until it
 resumes.
 
@@ -133,8 +139,7 @@ for the whole host process, and binder's thread ids are the runtime's tids.
 2. Guest threads and `futex` (done).
 3. The guest's own descriptor table, the record of mappings, and
    credentials (done).
-4. In-process `execve` (done), `clone` without `CLONE_VM` and `wait4` on
-   runtime pids (done); then stopping a parent's other threads, so that host
-   `fork` leaves the runtime.
+4. In-process `execve`, `clone` without `CLONE_VM` and `wait4` on runtime
+   pids (done).
 5. The image's `servicemanager` and a client in one host process, over
    binder, with `epoll` wired to binder.

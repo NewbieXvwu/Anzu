@@ -82,6 +82,7 @@ fn relay(fd: RawFd) {
                 if let Some(w) = t.futex.waiter.lock().unwrap().as_ref() {
                     TABLE.interrupt(w);
                 }
+                super::binder::interrupt(t);
             });
         } else if n == 0 || (n < 0 && super::syscall::errno() != -EINTR) {
             return;
@@ -89,10 +90,11 @@ fn relay(fd: RawFd) {
     }
 }
 
-/// In the host signal handler: ends `task`'s futex wait, if it is in one,
-/// because a signal it may take has arrived. Async-signal-safe.
+/// In the host signal handler: ends `task`'s futex wait or blocking binder
+/// read, if it is in one, because a signal it may take has arrived, or
+/// another thread's `execve` or fork. Async-signal-safe.
 pub(super) fn signalled(task: &Task) {
-    if task.futex.active.load(Ordering::SeqCst) {
+    if task.futex.active.load(Ordering::SeqCst) || task.binder.active() {
         let tid = task.tid();
         // SAFETY: a write of 4 bytes to a non-blocking pipe.
         unsafe { libc::write(RELAY.load(Ordering::Relaxed), (&raw const tid).cast(), 4) };
@@ -171,11 +173,9 @@ pub(super) fn syscall(a: [u64; 6]) -> i64 {
         waiting.active.store(true, Ordering::SeqCst);
         w
     });
-    // A signal, or another thread's execve, that came before the wait
+    // A signal, another thread's execve or its fork, that came before the wait
     // began would find no wait to end.
-    let r = if waits
-        && (super::signal::deliverable_pending() || task::this().zap.load(Ordering::SeqCst))
-    {
+    let r = if waits && (super::signal::deliverable_pending() || task::interrupted()) {
         Err(EINTR)
     } else {
         // SAFETY: the guest passed these addresses for the futex words,
