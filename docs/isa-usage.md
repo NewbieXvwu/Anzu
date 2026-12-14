@@ -8,7 +8,7 @@ Darwin allow, and what that means for the CPU features Anzu advertises, the
 `tools/isa-scan.py` produces the counts: it disassembles every arm64 ELF file
 of an unpacked image (`tools/fetch-system-image.py --apex all`) with
 llvm-objdump, maps mnemonics to extensions, and names the functions that use
-each one. `experiments/sysreg-probe` runs the same instructions on a host.
+each one. `experiments/sysreg-probe` runs the same instructions on a host. The [`isa`](../.github/workflows/isa.yml) workflow runs the scanner over the pinned AOSP image in CI and checks the report against `tools/isa-expect.json` with `tools/isa-check.py`.
 
 ## What the image uses
 

@@ -270,6 +270,7 @@ def scan(path):
     funcs = collections.Counter()  # (feat, function)
     mnems = collections.Counter()
     sysregs = collections.Counter()  # (op, register)
+    sysreg_funcs = collections.Counter()  # (op, register, function)
     insns = 0
     for a, m, ops, sus in instructions(path):
         insns += 1
@@ -280,6 +281,8 @@ def scan(path):
             reg = (parts[1] if m == "mrs" else parts[0]).lower() if len(parts) > 1 else ops
             if not sus:
                 sysregs[(m, reg)] += 1
+                i = bisect.bisect_right(addrs, a) - 1
+                sysreg_funcs[(m, reg, syms[i][1] if i >= 0 else "?")] += 1
             feat = SYSREG_FEAT.get(reg, feat)
         if feat:
             if sus:
@@ -289,7 +292,7 @@ def scan(path):
             i = bisect.bisect_right(addrs, a) - 1
             funcs[(feat, syms[i][1] if i >= 0 else "?")] += 1
     return {"insns": insns, "ifuncs": ifuncs, "feats": feats, "suspect": suspect,
-            "funcs": funcs, "mnems": mnems, "sysregs": sysregs}
+            "funcs": funcs, "mnems": mnems, "sysregs": sysregs, "sysreg_funcs": sysreg_funcs}
 
 
 def scan_one(args):

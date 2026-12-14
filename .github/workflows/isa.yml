@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Scans the pinned AOSP system image with python3 tools/isa-scan.py and checks that
+# its AArch64 extensions and system-register accesses match tools/isa-expect.json.
+name: isa
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/isa-scan.py'
+      - 'tools/isa-check.py'
+      - 'tools/isa-expect.json'
+      - 'tools/fetch-system-image.py'
+      - 'art/**'
+      - '.github/workflows/isa.yml'
+  pull_request:
+    paths:
+      - 'tools/isa-scan.py'
+      - 'tools/isa-check.py'
+      - 'tools/isa-expect.json'
+      - 'tools/fetch-system-image.py'
+      - 'art/**'
+      - '.github/workflows/isa.yml'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 19 and filesystem tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends llvm-19 e2fsprogs erofs-utils
+          echo "LLVM_BIN=/usr/lib/llvm-19/bin" >> "$GITHUB_ENV"
+          /usr/lib/llvm-19/bin/llvm-objdump --version | head -n 1
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/images/isa/rootfs
+          key: isa-rootfs-aosp-v1-${{ hashFiles('tools/fetch-system-image.py') }}
+      - name: Fetch pinned AOSP image
+        if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 25
+        run: |
+          tools/fetch-system-image.py --source aosp \
+            --apex com.android.runtime --apex com.android.art --apex com.android.i18n \
+            --only system/bin --only system/lib64 \
+            --only system/framework/arm64 \
+            --only system/apex/com.android.runtime.apex \
+            --only system/apex/com.android.art.apex \
+            --only system/apex/com.android.i18n.apex \
+            --only system_ext/bin --only system_ext/lib64 \
+            --only vendor/bin --only vendor/lib64 \
+            --out work/images/isa
+          rm -f work/images/isa/rootfs/system/apex/*.apex
+      - name: Scan image ISA usage
+        timeout-minutes: 15
+        run: |
+          mkdir -p work/isa-out
+          python3 tools/isa-scan.py work/images/isa/rootfs --json work/isa-out/report.json > work/isa-out/report.txt
+      - name: Upload ISA scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isa-report
+          path: |
+            work/isa-out/report.json
+            work/isa-out/report.txt
+      - name: Check against expectations
+        run: |
+          python3 tools/isa-check.py work/isa-out/report.json tools/isa-expect.json \
+            --summary "$GITHUB_STEP_SUMMARY"
