@@ -93,8 +93,7 @@ static __attribute__((used, noinline)) void frame_probe_inner(
                   ((uintptr_t)uc == (uintptr_t)info + 128);
     int uc_hdr_ok = uc->uc_flags == 0 && uc->uc_link == NULL;
 
-    uint64_t usr2_bit = 1ULL << (SIGUSR2 - 1);
-    int mask_ok = (uc->uc_sigmask.__val[0] & usr2_bit) != 0;
+    int mask_ok = sigismember(&uc->uc_sigmask, SIGUSR2) == 1;
 
     // Walk __reserved for fpsimd_context and terminating zero record.
     const unsigned char *p = (const unsigned char *)uc->uc_mcontext.__reserved;
