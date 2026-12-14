@@ -11,7 +11,7 @@ anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 dir=$(cd "$2" && pwd)
 root=$(cd "$3" && pwd)
 shift 3
-cp "$dir/dynamic" "$dir/exec" "$root/data/local/tmp/"
+cp "$dir/dynamic" "$dir/exec" "$dir/binderndk" "$root/data/local/tmp/"
 out=$dir/translated
 rm -rf "$out"
 "$anzu" translate "$@" --tree "$root" -o "$out"

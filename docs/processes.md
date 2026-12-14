@@ -144,4 +144,4 @@ for the whole host process, and binder's thread ids are the runtime's tids.
 4. In-process `execve`, `clone` without `CLONE_VM` and `wait4` on runtime
    pids (done).
 5. The image's `servicemanager` and a client in one host process, over
-   binder, with `epoll` wired to binder.
+   binder, with `epoll` wired to binder (done).

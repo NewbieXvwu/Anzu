@@ -19,6 +19,7 @@ ld-android.so
 libapexsupport.so
 libbase.so
 libbinder.so
+libbinder_ndk.so
 libc++.so
 libc.so
 libcrypto.so

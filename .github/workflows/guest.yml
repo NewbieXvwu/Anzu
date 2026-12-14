@@ -39,6 +39,7 @@ jobs:
             target/guest/events
             target/guest/dynamic
             target/guest/exec
+            target/guest/binderndk
 
   # A small guest root out of an AOSP build (docs/system-image.md) for the
   # tests that run the image's own programs.
@@ -122,5 +123,5 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/dynamic target/guest/exec
+          chmod +x target/guest/dynamic target/guest/exec target/guest/binderndk
           tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
