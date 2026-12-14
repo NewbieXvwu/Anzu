@@ -78,7 +78,8 @@ arm64 (not arm64e) processes, so `pacia` leaves its operand unchanged.
   arm64 processes, and BTI would ask for `PROT_BTI`. It always advertises
   CRC32, which the boot image needs, and LSE, which keeps outline atomics off
   exclusives. A per-app CPU feature profile ([roadmap](roadmap.md#later))
-  selects `conservative` (Armv8.0), `default` (host ∩ interpreter),
+  selects `conservative` (Armv8.0 plus the always-advertised CRC32 and LSE),
+  `default` (host ∩ interpreter),
   `aggressive` (full host) or custom `+`/`-` adjustments per process (or via
   `anzu run --cpu-profile`), while keeping the contract's never-advertised
   features off.

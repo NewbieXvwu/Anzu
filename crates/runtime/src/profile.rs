@@ -14,7 +14,7 @@ use crate::cpu::{CpuModel, Features, HostCpu, INTERP_FEATURES};
 /// Built-in base CPU feature profiles.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BaseProfile {
-    /// Armv8.0 baseline (`fp`, `asimd` only).
+    /// Armv8.0 baseline plus the contract's always-advertised CRC32 and LSE.
     Conservative,
     /// `host ∩ interpreter`, keeping always-advertised extensions (`crc32`,
     /// `lse`) when the interpreter supports them and stripping never-advertised
@@ -41,13 +41,16 @@ impl BaseProfile {
     #[must_use]
     pub const fn resolve(self, host: Features, interp: Features) -> Features {
         match self {
-            Self::Conservative => Features::ARMV8_0_BASE,
+            Self::Conservative => {
+                Features::ARMV8_0_BASE.union(Features::ALWAYS_ADVERTISED.intersection(interp))
+            }
             Self::Default => host
                 .intersection(interp)
                 .union(Features::ALWAYS_ADVERTISED.intersection(interp))
                 .difference(Features::NEVER_ADVERTISED),
             Self::Aggressive => host
                 .union(Features::ARMV8_0_BASE)
+                .union(Features::ALWAYS_ADVERTISED.intersection(interp))
                 .difference(Features::NEVER_ADVERTISED),
         }
     }
@@ -78,6 +81,10 @@ pub enum ProfileError {
         feature: String,
         reason: &'static str,
     },
+    RequiredFeature {
+        feature: String,
+        reason: &'static str,
+    },
     TableLine {
         line: usize,
         source: Box<ProfileError>,
@@ -104,6 +111,10 @@ impl fmt::Display for ProfileError {
             Self::ForbiddenFeature { feature, reason } => write!(
                 f,
                 "cannot add feature {feature:?}: forbidden by ISA contract ({reason})"
+            ),
+            Self::RequiredFeature { feature, reason } => write!(
+                f,
+                "cannot remove feature {feature:?}: required by ISA contract ({reason})"
             ),
             Self::TableLine { line, source } => write!(f, "line {line}: {source}"),
             Self::MissingProfile { line, pattern } => {
@@ -249,6 +260,39 @@ fn forbidden_reason(feature: Features) -> Option<(&'static str, &'static str)> {
     None
 }
 
+/// Returns the first always-advertised feature bit present in `features`
+/// together with the contract reason it cannot be removed.
+fn required_reason(features: Features) -> Option<(&'static str, &'static str)> {
+    const REASONS: &[(Features, &str, &str)] = &[
+        (
+            Features::FEAT_CRC32,
+            "crc32",
+            "Anzu always advertises CRC32, which ART's boot image requires (docs/isa-usage.md)",
+        ),
+        (
+            Features::FEAT_LSE,
+            "lse",
+            "Anzu always advertises LSE to keep outline atomics off exclusives (docs/isa-usage.md)",
+        ),
+        (
+            Features::FP,
+            "fp",
+            "Armv8.0 FP is always advertised (docs/isa-usage.md)",
+        ),
+        (
+            Features::ASIMD,
+            "asimd",
+            "Armv8.0 AdvSIMD is always advertised (docs/isa-usage.md)",
+        ),
+    ];
+    for &(bit, name, reason) in REASONS {
+        if features.intersects(bit) {
+            return Some((name, reason));
+        }
+    }
+    None
+}
+
 /// Looks up a [`Features`] flag by name (case-insensitive, accepting optional
 /// `feat_` prefix).
 #[must_use]
@@ -263,7 +307,7 @@ pub fn feature_by_name(name: &str) -> Option<Features> {
 
 impl Profile {
     /// Constructs a custom profile, rejecting any contract-forbidden feature in
-    /// `add`.
+    /// `add` and any always-advertised feature in `remove`.
     pub fn custom(
         base: BaseProfile,
         add: Features,
@@ -271,6 +315,12 @@ impl Profile {
     ) -> Result<Self, ProfileError> {
         if let Some((name, reason)) = forbidden_reason(add) {
             return Err(ProfileError::ForbiddenFeature {
+                feature: name.to_owned(),
+                reason,
+            });
+        }
+        if let Some((name, reason)) = required_reason(remove) {
+            return Err(ProfileError::RequiredFeature {
                 feature: name.to_owned(),
                 reason,
             });
@@ -312,6 +362,12 @@ impl Profile {
                 }
                 let feat = feature_by_name(name)
                     .ok_or_else(|| ProfileError::UnknownFeature(name.to_owned()))?;
+                if let Some((_, reason)) = required_reason(feat) {
+                    return Err(ProfileError::RequiredFeature {
+                        feature: name.to_owned(),
+                        reason,
+                    });
+                }
                 remove.insert(feat);
                 add = add.difference(feat);
             } else {
@@ -347,6 +403,12 @@ impl Profile {
                         reason,
                     });
                 }
+                if let Some((name, reason)) = required_reason(remove) {
+                    return Err(ProfileError::RequiredFeature {
+                        feature: name.to_owned(),
+                        reason,
+                    });
+                }
                 base.resolve(host, interp)
                     .union(add.intersection(host))
                     .difference(remove)
@@ -371,7 +433,7 @@ struct Rule {
 /// ```text
 /// # Comments start with '#'
 /// com.example.game aggressive
-/// com.example.legacy conservative +crc32
+/// com.example.legacy conservative +aes
 /// toybox default -bf16
 /// * default
 /// ```
@@ -678,9 +740,12 @@ mod tests {
         let host = fixed_m5_host();
 
         let cons = CpuModel::from_host_with_profile(host, &Profile::Conservative).unwrap();
-        assert_eq!(cons.hwcap(), HWCAP_FP | HWCAP_ASIMD);
+        assert_eq!(
+            cons.hwcap(),
+            HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS
+        );
         assert_eq!(cons.hwcap2(), 0);
-        assert_eq!(cpuinfo_features(&cons), "fp asimd");
+        assert_eq!(cpuinfo_features(&cons), "fp asimd crc32 atomics");
 
         let def = CpuModel::from_host_with_profile(host, &Profile::Default).unwrap();
         assert_eq!(def, CpuModel::from_host(host));
@@ -730,15 +795,15 @@ mod tests {
         assert!(feats.split_whitespace().any(|t| t == "i8mm"));
         assert!(!feats.split_whitespace().any(|t| t == "bf16"));
 
-        // Conservative +crc32 +atomics adds only those two on top of fp/asimd.
-        let p2 = Profile::parse("conservative +crc32 +atomics").unwrap();
+        // Conservative +aes adds AES on top of Armv8.0 + CRC32 + LSE.
+        let p2 = Profile::parse("conservative +aes").unwrap();
         let m2 = CpuModel::from_host_with_profile(host, &p2).unwrap();
         assert_eq!(
             m2.hwcap(),
-            HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS
+            HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_CRC32 | HWCAP_ATOMICS
         );
         assert_eq!(m2.hwcap2(), 0);
-        assert_eq!(cpuinfo_features(&m2), "fp asimd crc32 atomics");
+        assert_eq!(cpuinfo_features(&m2), "fp asimd aes crc32 atomics");
 
         // Adding a feature the host lacks does not advertise it.
         let mut m1_host = host;
@@ -774,6 +839,32 @@ mod tests {
             Profile::custom(BaseProfile::Aggressive, Features::FEAT_BTI, Features::EMPTY),
             Err(ProfileError::ForbiddenFeature { .. })
         ));
+
+        // Removing always-advertised features (-crc32, -lse, -atomics, -fp, -asimd)
+        // is refused by the contract in every profile.
+        for base in ["conservative", "default", "aggressive"] {
+            for required in ["crc32", "lse", "atomics", "fp", "asimd"] {
+                let spec = format!("{base} -{required}");
+                let err = Profile::parse(&spec).unwrap_err();
+                assert!(
+                    matches!(err, ProfileError::RequiredFeature { .. }),
+                    "expected RequiredFeature for {spec}, got {err:?}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("required by ISA contract"),
+                    "unexpected message: {msg}"
+                );
+            }
+        }
+        assert!(matches!(
+            Profile::custom(BaseProfile::Default, Features::EMPTY, Features::FEAT_CRC32),
+            Err(ProfileError::RequiredFeature { .. })
+        ));
+        assert!(matches!(
+            Profile::custom(BaseProfile::Default, Features::EMPTY, Features::FEAT_LSE),
+            Err(ProfileError::RequiredFeature { .. })
+        ));
     }
 
     #[test]
@@ -782,7 +873,7 @@ mod tests {
             "\
 # Per-app CPU profiles
 com.example.game   aggressive
-com.example.old    conservative +crc32  # inline comment
+com.example.old    conservative +aes    # inline comment
 /system/bin/toybox default -bf16
 sh                 conservative
 *                  default
@@ -793,7 +884,7 @@ sh                 conservative
         assert_eq!(*table.select("com.example.game"), Profile::Aggressive);
         assert_eq!(
             *table.select("com.example.old"),
-            Profile::parse("conservative +crc32").unwrap()
+            Profile::parse("conservative +aes").unwrap()
         );
         // Full path matches exact rule.
         assert_eq!(
@@ -866,7 +957,10 @@ legacy_tool      conservative
 
         // Child execve's /system/bin/legacy_tool -> re-selects conservative without affecting parent.
         let after_exec = child_cpu.exec(&policy, Some("legacy_tool"), "/system/bin/legacy_tool");
-        assert_eq!(after_exec.hwcap(), HWCAP_FP | HWCAP_ASIMD);
+        assert_eq!(
+            after_exec.hwcap(),
+            HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS
+        );
         assert_eq!(after_exec.hwcap2(), 0);
         assert_eq!(child_cpu.get(), after_exec);
         // Parent (and its other threads) keep aggressive.
@@ -881,12 +975,18 @@ legacy_tool      conservative
             Some("com.example.game"),
             "/system/bin/app_process64",
         );
-        assert_eq!(overridden.get().hwcap(), HWCAP_FP | HWCAP_ASIMD);
+        assert_eq!(
+            overridden.get().hwcap(),
+            HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS
+        );
         let after_override_exec = overridden.exec(
             &override_policy,
             Some("com.example.game"),
             "/system/bin/app_process64",
         );
-        assert_eq!(after_override_exec.hwcap(), HWCAP_FP | HWCAP_ASIMD);
+        assert_eq!(
+            after_override_exec.hwcap(),
+            HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS
+        );
     }
 }
