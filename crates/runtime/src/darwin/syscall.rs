@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anzu_abi::errno::*;
 use anzu_abi::nr;
 
+use super::files::guest;
 use super::{files, fs, vm};
 use crate::errno::from_darwin;
 
@@ -399,7 +400,7 @@ fn clock(id: u64) -> Option<libc::clockid_t> {
 }
 
 /// Writes a Linux arm64 `struct stat` (128 bytes) for a Darwin one.
-pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
+pub(super) fn linux_stat(s: &libc::stat, out: u64) -> i64 {
     let mut b = [0u8; 128];
     let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
     put(0, &(s.st_dev as u64).to_le_bytes());
@@ -423,11 +424,9 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
     put(96, &(s.st_mtime_nsec as u64).to_le_bytes());
     put(104, &s.st_ctime.to_le_bytes());
     put(112, &(s.st_ctime_nsec as u64).to_le_bytes());
-    // SAFETY: the guest passed a buffer for a struct stat.
-    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
+    guest::output(out, &b, 0)
 }
 
-/// The calling guest thread's id.
 /// Runs `f` on the host descriptor of guest descriptor `fd`, holding its
 /// file open meanwhile; `-EBADF` if `fd` is not open.
 fn on_file(fd: u64, f: impl FnOnce(&files::File) -> i64) -> i64 {
@@ -593,10 +592,9 @@ pub(super) fn trace(nr: u32, a: [u64; 6], r: i64) {
             _ => 0,
         };
         let path = if path != 0 && r != -EFAULT {
-            // SAFETY: the guest passed this NUL-terminated string to the
-            // call, which did not fault on it.
-            let s = unsafe { std::ffi::CStr::from_ptr(path as *const libc::c_char) };
-            format!(" {:?}", String::from_utf8_lossy(s.to_bytes()))
+            guest::path(path)
+                .map(|s| format!(" {s:?}"))
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -651,10 +649,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::FSTAT => on_fd(a[0], |fd| {
                 let mut s: libc::stat = std::mem::zeroed();
                 let r = ret(libc::fstat(fd, &mut s).into());
-                if r == 0 {
-                    linux_stat(&s, a[1] as *mut u8);
-                }
-                r
+                if r == 0 { linux_stat(&s, a[1]) } else { r }
             }),
             nr::EXIT => super::signal::exit_thread((a[0] as i32 & 0xff) << 8),
             nr::EXIT_GROUP if super::task::process().is_first() => libc::_exit(a[0] as i32 & 0xff),
@@ -754,6 +749,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 Err(e) => -e,
             },
             nr::OPENAT => fs::openat(a[0] as i32, a[1], a[2], a[3]),
+            nr::STATX => fs::statx(a[0] as i32, a[1], a[2], a[3], a[4]),
             nr::NEWFSTATAT => fs::newfstatat(a[0] as i32, a[1], a[2], a[3]),
             nr::FACCESSAT => fs::faccessat(a[0] as i32, a[1], a[2], 0),
             nr::FACCESSAT2 => fs::faccessat(a[0] as i32, a[1], a[2], a[3]),
