@@ -119,9 +119,11 @@ Points for M3:
 
 ## Graphics, audio, input, sensors
 
-The development image's vendor partition is goldfish (ranchu), Apache-2.0,
+The emulator image's vendor partition is goldfish (ranchu), Apache-2.0,
 from `device/generic/goldfish`. Its HALs speak to simple device files, and
-Anzu's runtime can serve those files directly:
+Anzu's runtime can serve those files directly. The AOSP build is Cuttlefish
+instead: its graphics go over virtio-gpu, see [graphics](graphics.md); its
+other HALs are not surveyed yet.
 
 | HAL | Talks to | Anzu provides |
 | --- | --- | --- |

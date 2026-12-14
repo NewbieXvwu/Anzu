@@ -16,9 +16,10 @@ From the top:
    unchanged from an AOSP or LineageOS image of one Android major version
    (now Android 17, 16 KB pages).
 3. **Vendor layer.** Anzu plays the Treble vendor: the HALs Android expects
-   from a device. Graphics hands SurfaceFlinger's output to a `CAMetalLayer`;
-   GLES goes through ANGLE's Metal backend and Vulkan through KosmicKrisp or
-   MoltenVK. Audio, input and sensors are glue.
+   from a device. Graphics serves the image's gfxstream drivers over the
+   virtio-gpu interface and renders through MoltenVK or KosmicKrisp on
+   Metal, presenting to a `CAMetalLayer` ([graphics](graphics.md)). Audio,
+   input and sensors are glue.
 4. **ART.** ART built as a native Apple program, starting from
    [art-darwin](https://github.com/tiann/art-darwin)'s patches (high-address
    heap, Darwin platform layer, interpreter only), moved to Android 17's ART
