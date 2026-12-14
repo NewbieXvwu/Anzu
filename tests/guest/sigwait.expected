@@ -1,8 +1,12 @@
 no SA_RESTART
+rt_sigsuspend masks: ok
+rt_sigtimedwait: ok
 nanosleep: ok
 clock_nanosleep relative: ok
 clock_nanosleep absolute: ok
 SA_RESTART
+rt_sigsuspend masks: ok
+rt_sigtimedwait: ok
 nanosleep: ok
 clock_nanosleep relative: ok
 clock_nanosleep absolute: ok

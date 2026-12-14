@@ -2,6 +2,7 @@
 // Exercise the kernel ABI directly so libc cannot substitute another wait.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -12,24 +13,36 @@
 #include <unistd.h>
 
 static pthread_t target;
-static volatile sig_atomic_t hits;
+static atomic_int finished;
+static volatile sig_atomic_t hits, masked;
 static int failures;
 
 static void handler(int sig) {
     (void)sig;
+    int saved = errno;
+    sigset_t current;
+    sigprocmask(SIG_SETMASK, NULL, &current);
+    masked = sigismember(&current, SIGUSR2);
     hits++;
+    errno = saved;
 }
 
 static void *send_signal(void *arg) {
     uintptr_t delay = (uintptr_t)arg;
     if (delay) usleep(delay);
     if (pthread_kill(target, SIGUSR1)) abort();
-    return NULL;
+    // Bound even calls without a timeout, including sigsuspend.
+    for (int i = 0; i < 2000; i++) {
+        if (finished) return NULL;
+        usleep(1000);
+    }
+    _exit(124);
 }
 
 static pthread_t start(int round) {
     static const int delays[] = {0, 50, 500, 3000};
     pthread_t sender;
+    finished = 0;
     hits = 0;
     if (pthread_create(&sender, NULL, send_signal, (void *)(uintptr_t)delays[round % 4]))
         abort();
@@ -61,6 +74,7 @@ static void test_sleep(int call, int absolute, const char *name) {
             ? syscall(call, &req, &rem)
             : syscall(call, CLOCK_MONOTONIC, absolute ? TIMER_ABSTIME : 0, &req, &rem);
         int err = errno;
+        finished = 1;
         pthread_join(sender, NULL);
         ok &= hits == 1;
         // Delivery can precede entry or follow expiry in a racing round.
@@ -75,13 +89,65 @@ static void test_sleep(int call, int absolute, const char *name) {
     check(name, ok && interrupted);
 }
 
+static void test_suspend(void) {
+    sigset_t block, old, during, now;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
+    during = old;
+    sigaddset(&during, SIGUSR2);
+    int ok = 1;
+    for (int i = 0; i < 12; i++) {
+        masked = 0;
+        pthread_t sender = start(i);
+        long r = syscall(SYS_rt_sigsuspend, &during, sizeof(uint64_t));
+        int err = errno;
+        pthread_sigmask(SIG_SETMASK, NULL, &now);
+        finished = 1;
+        pthread_join(sender, NULL);
+        ok &= r == -1 && err == EINTR && hits == 1 && masked &&
+              sigismember(&now, SIGUSR1) && !sigismember(&now, SIGUSR2);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    check("rt_sigsuspend masks", ok);
+}
+
+static void test_timedwait(void) {
+    sigset_t wanted, old;
+    sigemptyset(&wanted);
+    sigaddset(&wanted, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &wanted, &old);
+    int ok = 1, interrupted = 0;
+    for (int i = 0; i < 12; i++) {
+        struct timespec limit = {0, 40000000};
+        pthread_t sender = start(i);
+        long r = syscall(SYS_rt_sigtimedwait, &wanted, NULL, &limit, sizeof(uint64_t));
+        int err = errno;
+        finished = 1;
+        pthread_join(sender, NULL);
+        ok &= hits == 1 && r == -1 && (err == EINTR || err == EAGAIN);
+        interrupted += err == EINTR;
+    }
+    struct timespec zero = {0};
+    siginfo_t info = {0};
+    raise(SIGUSR2);
+    ok &= syscall(SYS_rt_sigtimedwait, &wanted, &info, &zero, sizeof(uint64_t)) == SIGUSR2;
+    ok &= info.si_signo == SIGUSR2;
+    ok &= syscall(SYS_rt_sigtimedwait, &wanted, NULL, &zero, sizeof(uint64_t)) == -1 &&
+          errno == EAGAIN;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    check("rt_sigtimedwait", ok && interrupted);
+}
+
 int main(void) {
     target = pthread_self();
     for (int restart = 0; restart <= 1; restart++) {
         struct sigaction sa = {.sa_handler = handler, .sa_flags = restart ? SA_RESTART : 0};
         sigemptyset(&sa.sa_mask);
-        if (sigaction(SIGUSR1, &sa, NULL)) abort();
+        if (sigaction(SIGUSR1, &sa, NULL) || sigaction(SIGUSR2, &sa, NULL)) abort();
         puts(restart ? "SA_RESTART" : "no SA_RESTART");
+        test_suspend();
+        test_timedwait();
         test_sleep(SYS_nanosleep, 0, "nanosleep");
         test_sleep(SYS_clock_nanosleep, 0, "clock_nanosleep relative");
         test_sleep(SYS_clock_nanosleep, 1, "clock_nanosleep absolute");
