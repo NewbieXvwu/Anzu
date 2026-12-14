@@ -68,9 +68,10 @@ interpreter.
 | `crates/image` (`anzu-image`) | Writes and reads translated images, arm64 Mach-O bundles ([loader](loader.md)). Host-neutral. |
 | `crates/imagefs` (`anzu-imagefs`) | Read-only ext4 and EROFS partition image backends exposing files, metadata and xattrs. Host-neutral. |
 | `crates/binder` (`anzu-binder`) | Binder's `/dev/binder` without a kernel driver: the protocol (commands, returns, transaction objects, `ioctl`s) and a `Device` that routes it between processes over `rsbinder-broker`. Host-neutral. |
+| `crates/props` (`anzu-props`) | System properties: builds the `/dev/__properties__` files bionic reads (`property_info` and the property areas) from an image's `property_contexts` and `build.prop`, and changes values as `init` does. Host-neutral. |
 | `crates/translate` (`anzu-translate`) | Turns an ELF executable into an image: rewrites `svc` and `tpidr_el0` access into stubs. Host-neutral. |
 | `crates/runtime` (`anzu-runtime`) | Loads an image and answers its system calls; the Darwin backend sits behind `cfg(target_vendor = "apple")`. |
-| `crates/cli` (`anzu`) | Developer commands: `anzu elf`, `anzu translate`, `anzu run`. |
+| `crates/cli` (`anzu`) | Developer commands: `anzu elf`, `anzu translate`, `anzu run`, `anzu props`. |
 | `experiments/tpidr-el0` (`tpidr-probe`) | Measures what the host kernel does with `TPIDR_EL0` and `TPIDR2_EL0` ([thread pointer](thread-pointer.md)). |
 | `experiments/sysreg-probe` (`sysreg-probe`) | Runs the system-register reads and extension instructions Android uses on the host ([ISA usage](isa-usage.md)). |
 

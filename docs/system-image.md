@@ -63,7 +63,11 @@ that apexd mounts at `/apex/<name>`, `<name>` coming from `apex_manifest.pb`
 (the Google ART module mounts as `com.android.art`). The script unpacks the
 runtime, ART and i18n modules by default. `/linkerconfig` is empty in the
 image: `linkerconfig` generates `ld.config.txt` at boot, so the runtime has to
-run it or provide one.
+run it or provide one. `/dev/__properties__` is empty too: `init` writes it
+at boot from the `property_contexts` and `build.prop` files, and
+`anzu props` builds the same files (`crates/props`), in the format of bionic
+and `system/core` on `android17-release`, the same as at the revisions in
+`art/sources.json`.
 
 Version markers: the boot image is ART image version 120, OAT version 281.
 
