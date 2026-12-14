@@ -81,6 +81,17 @@ system image running in the Android Emulator on the Mac.
   TrollStore installs get part of this; a rootless `.deb` of the same build
   for jailbroken devices comes last. Low priority while jailbreaks cover only
   devices or iOS versions without SME or Metal 4.
+- Memory Integrity Enforcement for Anzu itself: opt Anzu's process into
+  Apple's
+  [hardware memory tagging](https://security.apple.com/blog/memory-integrity-enforcement/)
+  (the Enhanced Security capability) on A19, M5 and later. Guest memory and
+  pointers carry tag 0, so guest code should run unchanged, while the Rust
+  runtime and host allocations gain protection against memory bugs a
+  malicious app could exploit. Unverified: a probe on an M5 has to show that
+  guest code on untagged mappings runs with checks on, and how that meets
+  the loader's `TCO` rewrite ([ISA usage](isa-usage.md#contracts)); bionic's
+  heap tagging stays off. MTE for the guest itself is not planned: Android
+  switches tag checks per thread, iOS per process.
 
 ## M1 in detail
 
