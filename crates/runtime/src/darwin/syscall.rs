@@ -78,6 +78,12 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         fd as i32
     };
     let noreplace = flags & LINUX_MAP_FIXED_NOREPLACE != 0 && flags & LINUX_MAP_FIXED == 0;
+    if fd >= 0
+        && !noreplace
+        && let Some(r) = super::binder::mmap(fd, addr, len, prot, flags & LINUX_MAP_FIXED != 0)
+    {
+        return r;
+    }
     let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
     if fd >= 0
         && !noreplace
@@ -269,12 +275,37 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
     unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()) };
 }
 
+/// The calling guest thread's id.
+pub(super) fn gettid() -> i32 {
+    super::task::this().tid()
+}
+
 /// `clone` with flags the runtime cannot honour yet.
 pub(super) fn not_implemented_clone(flags: u64) -> i64 {
     if STRACE.load(Ordering::Relaxed) {
         eprintln!("anzu: clone flags {flags:#x} are not supported");
     }
     not_implemented(nr::CLONE)
+}
+
+/// `tkill` or `tgkill` to a later thread of this process.
+fn thread_kill(tid: i32, sig: u32) -> i64 {
+    if sig == 0 {
+        return 0;
+    }
+    if !(1..=crate::signal::NSIG).contains(&sig) {
+        return -EINVAL;
+    }
+    if tid != gettid() {
+        // Directing a signal at another thread needs a wake-up the host
+        // thread does not block; it comes with the threads' own signals.
+        return not_implemented(nr::TGKILL);
+    }
+    // SAFETY: plain process queries.
+    let (pid, uid) = unsafe { (libc::getpid(), libc::getuid()) };
+    let info = crate::signal::siginfo_sent(sig, crate::signal::SI_TKILL, pid as u32, uid);
+    super::signal::queue(sig, info);
+    0
 }
 
 pub(super) fn not_implemented(nr: u32) -> i64 {
@@ -330,8 +361,15 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 }
                 r
             }
-            nr::EXIT | nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
-            nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => libc::getpid().into(),
+            nr::EXIT => super::signal::exit_thread(a[0] as i32 & 0xff),
+            nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
+            nr::GETPID => libc::getpid().into(),
+            nr::SET_TID_ADDRESS => {
+                let t = super::task::this();
+                t.clear_tid.store(a[0], Ordering::Relaxed);
+                t.tid().into()
+            }
+            nr::GETTID => gettid().into(),
             nr::GETPPID => libc::getppid().into(),
             nr::GETPGID => ret(libc::getpgid(a[0] as i32).into()),
             nr::SETPGID => ret(libc::setpgid(a[0] as i32, a[1] as i32).into()),
@@ -345,14 +383,28 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::GETRUSAGE => -EINVAL,
             nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => {
                 // kill(pid, sig), tkill(tid, sig); tgkill and
-                // rt_tgsigqueueinfo(tgid, tid, sig, ..). A guest thread id
-                // is its process id.
+                // rt_tgsigqueueinfo(tgid, tid, sig, ..). The first thread's
+                // id is the process id; a later thread's names no host
+                // process.
                 let pid = a[0] as i32;
                 let sig = if nr == nr::KILL || nr == nr::TKILL {
                     a[1]
                 } else {
                     a[2]
                 } as u32;
+                let tid = match nr {
+                    nr::KILL => pid,
+                    nr::TKILL => a[0] as i32,
+                    _ => a[1] as i32,
+                };
+                let me = libc::getpid();
+                if nr != nr::KILL
+                    && tid != me
+                    && (nr == nr::TKILL || pid == me)
+                    && super::task::is_live(tid)
+                {
+                    return thread_kill(tid, sig);
+                }
                 match crate::signal::to_darwin(sig) {
                     Some(d) => ret(libc::kill(pid, d as i32).into()),
                     None if sig == 0 => ret(libc::kill(pid, 0).into()),
@@ -424,7 +476,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::PRCTL => prctl(a[0]),
-            nr::IOCTL => -ENOTTY,
+            nr::IOCTL => super::binder::ioctl(a[0] as i32, a[1], a[2]).unwrap_or(-ENOTTY),
             nr::OPENAT => fs::openat(a[0] as i32, a[1], a[2], a[3]),
             nr::NEWFSTATAT => fs::newfstatat(a[0] as i32, a[1], a[2], a[3]),
             nr::FACCESSAT => fs::faccessat(a[0] as i32, a[1], a[2], 0),

@@ -213,6 +213,9 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
     let Some(f) = open_flags(flags) else {
         return -EOPNOTSUPP;
     };
+    if path.starts_with('/') && super::binder::is_device(&path) {
+        return super::binder::open(&path, f);
+    }
     with(|fs| {
         let follow = f & libc::O_NOFOLLOW == 0;
         let r = match fs.target(dirfd, &path, follow) {
@@ -232,6 +235,7 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
 }
 
 pub fn close(fd: i32) -> i64 {
+    super::binder::closing(fd);
     with(|fs| {
         fs.paths.remove(&fd);
         fs.dirs.remove(&fd);
@@ -243,6 +247,7 @@ pub fn close(fd: i32) -> i64 {
 /// Records that `new` refers to what `old` does (dup, F_DUPFD, dup3).
 pub fn duplicated(old: i32, new: i64) -> i64 {
     if new >= 0 {
+        super::binder::duplicated(old, new as i32);
         with(|fs| {
             if let Some(p) = fs.paths.get(&old).cloned() {
                 fs.paths.insert(new as i32, p);
@@ -257,6 +262,7 @@ pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
     if old == new || flags & !O_CLOEXEC != 0 {
         return -EINVAL;
     }
+    super::binder::closing(new);
     with(|fs| {
         fs.paths.remove(&new);
         fs.dirs.remove(&new);

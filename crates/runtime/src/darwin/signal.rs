@@ -7,7 +7,8 @@
 //! arrives while guest code runs is delivered at once: the host handler
 //! writes the Linux frame on the guest stack and points the interrupted
 //! context at the guest's handler. One that arrives while runtime code runs
-//! (`ANZU_IN_HOST` is set from system-call entry to exit) becomes pending,
+//! (the task's `in_host` is set from system-call entry to exit) becomes
+//! pending,
 //! interrupts a blocking host call with `EINTR`, and is delivered when the
 //! system call returns.
 //!
@@ -16,10 +17,13 @@
 //! handler, on the host's alternate stack, writes the frame if there is one
 //! and loads the target registers into the context Darwin resumes.
 //!
-//! The guest has one thread, so one set of state serves it. Host code and
-//! the host handler never touch that state at the same time: the handler
-//! reads it only while guest code runs, and records a signal arriving in
-//! host code in atomics.
+//! The actions belong to the process; the mask, alternate stack, pending
+//! signals and switch target belong to each guest thread's [`Task`]. Host
+//! code and the host handler never touch that state at the same time: the
+//! handler runs on the thread it interrupts, reads the state only while
+//! guest code runs, and records a signal arriving in host code in atomics.
+//!
+//! [`Task`]: super::task::Task
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,7 +31,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anzu_abi::errno::*;
 use anzu_abi::nr;
 
-use super::entry::{self, ANZU_IN_HOST, Frame};
+use super::entry::{self, Frame};
+use super::task;
 use crate::signal::*;
 
 /// Data shared between host code and the host handler, kept apart by the
@@ -49,12 +54,35 @@ impl<T> Shared<T> {
     }
 }
 
-static STATE: Shared<Option<State>> = Shared::new(None);
-static PENDING: AtomicU64 = AtomicU64::new(0);
-static PENDING_INFO: Shared<[SigInfo; NSIG as usize]> = Shared::new([[0; 128]; NSIG as usize]);
-/// The mask a delivered frame restores while `rt_sigsuspend` has another.
-static SAVED_MASK: Shared<Option<u64>> = Shared::new(None);
+static ACTIONS: Shared<Option<Actions>> = Shared::new(None);
 static SME: AtomicBool = AtomicBool::new(false);
+
+/// A guest thread's signal state, kept in its task.
+pub(super) struct TaskSignals {
+    thread: Shared<Thread>,
+    pending: AtomicU64,
+    info: Shared<[SigInfo; NSIG as usize]>,
+    /// The mask a delivered frame restores while `rt_sigsuspend` has
+    /// another.
+    saved_mask: Shared<Option<u64>>,
+    switch: Shared<Switch>,
+}
+
+impl Default for TaskSignals {
+    fn default() -> Self {
+        TaskSignals {
+            thread: Shared::new(Thread::default()),
+            pending: AtomicU64::new(0),
+            info: Shared::new([[0; 128]; NSIG as usize]),
+            saved_mask: Shared::new(None),
+            switch: Shared::new(Switch {
+                ctx: Context::default(),
+                tp: 0,
+                frame: None,
+            }),
+        }
+    }
+}
 
 /// What the `SIGTRAP` handler switches to.
 struct Switch {
@@ -63,23 +91,23 @@ struct Switch {
     frame: Option<(u64, [u8; FRAME_SIZE])>,
 }
 
-static SWITCH: Shared<Switch> = Shared::new(Switch {
-    ctx: Context {
-        x: [0; 31],
-        sp: 0,
-        pc: 0,
-        pstate: 0,
-        fpsr: 0,
-        fpcr: 0,
-        v: [0; 32],
-    },
-    tp: 0,
-    frame: None,
-});
-
-fn state() -> &'static mut State {
+fn actions() -> &'static mut Actions {
     // SAFETY: see the module documentation.
-    unsafe { STATE.get().get_or_insert_with(State::default) }
+    unsafe { ACTIONS.get().get_or_insert_with(Actions::default) }
+}
+
+/// The calling guest thread's signal state.
+fn sigs() -> &'static TaskSignals {
+    &task::this().signals
+}
+
+fn thread() -> &'static mut Thread {
+    // SAFETY: see the module documentation.
+    unsafe { sigs().thread.get() }
+}
+
+fn pending() -> &'static AtomicU64 {
+    &sigs().pending
 }
 
 const SYNCHRONOUS: u64 =
@@ -94,12 +122,31 @@ const DEFAULT_IGNORED: u64 = bit(17) | bit(18) | bit(23) | bit(28);
 /// which Rust's runtime ignores on its own account.
 pub(super) fn init(mask: u64, ignored: Option<u64>, sme: bool) -> Result<(), String> {
     SME.store(sme, Ordering::Relaxed);
-    let st = state();
-    st.mask = mask & !UNBLOCKABLE;
-    // The host handler runs on its own stack: guest frames go just below
-    // the guest's stack pointer, where Darwin would otherwise put its own.
+    thread().mask = mask & !UNBLOCKABLE;
+    host_altstack()?;
+    for s in 1..=NSIG {
+        let Some(d) = to_darwin(s) else { continue };
+        if UNBLOCKABLE & bit(s) != 0 {
+            continue;
+        }
+        let ignore = match ignored {
+            Some(set) => set & bit(s) != 0,
+            None => s != 13 && host_ignores(d),
+        };
+        if ignore {
+            actions().0[s as usize - 1].handler = SIG_IGN;
+        }
+        install(s);
+    }
+    Ok(())
+}
+
+/// Gives the calling host thread its own stack for the host handler:
+/// guest frames go just below the guest's stack pointer, where Darwin
+/// would otherwise put its own.
+fn host_altstack() -> Result<(), String> {
     const ALT: usize = 256 << 10;
-    // SAFETY: a fresh mapping that lives as long as the process.
+    // SAFETY: a fresh mapping that lives as long as the thread.
     unsafe {
         let p = libc::mmap(
             std::ptr::null_mut(),
@@ -121,20 +168,6 @@ pub(super) fn init(mask: u64, ignored: Option<u64>, sme: bool) -> Result<(), Str
             return Err("sigaltstack failed".into());
         }
     }
-    for s in 1..=NSIG {
-        let Some(d) = to_darwin(s) else { continue };
-        if UNBLOCKABLE & bit(s) != 0 {
-            continue;
-        }
-        let ignore = match ignored {
-            Some(set) => set & bit(s) != 0,
-            None => s != 13 && host_ignores(d),
-        };
-        if ignore {
-            st.actions[s as usize - 1].handler = SIG_IGN;
-        }
-        install(s);
-    }
     Ok(())
 }
 
@@ -153,7 +186,7 @@ fn install(s: u32) {
     if UNBLOCKABLE & bit(s) != 0 {
         return;
     }
-    let a = *state().action(s);
+    let a = *actions().get(s);
     // SIGTRAP always reaches the runtime, which uses it to switch contexts.
     let handler = if a.catches() || s == sig::SIGTRAP {
         on_signal as *const () as libc::sighandler_t
@@ -248,8 +281,7 @@ fn prepare(
     info: &SigInfo,
     saved_mask: u64,
 ) -> (u64, [u8; FRAME_SIZE], Context) {
-    let st = state();
-    let (addrs, stack, handler) = st.deliver(ctx, s, saved_mask);
+    let (addrs, stack, handler) = thread().deliver(actions(), ctx, s, saved_mask);
     let fault = if SYNCHRONOUS & bit(s) != 0 {
         u64::from_le_bytes(info[16..24].try_into().unwrap())
     } else {
@@ -262,10 +294,10 @@ fn prepare(
 
 /// Takes the next pending signal the mask lets through, with its siginfo.
 fn take_pending() -> Option<(u32, SigInfo)> {
-    let s = state().next(PENDING.load(Ordering::SeqCst))?;
-    PENDING.fetch_and(!bit(s), Ordering::SeqCst);
+    let s = thread().next(pending().load(Ordering::SeqCst))?;
+    pending().fetch_and(!bit(s), Ordering::SeqCst);
     // SAFETY: host signals are blocked by the caller.
-    Some((s, unsafe { PENDING_INFO.get()[s as usize - 1] }))
+    Some((s, unsafe { sigs().info.get()[s as usize - 1] }))
 }
 
 /// Ends the process the way the default action of `s` would.
@@ -285,13 +317,13 @@ fn default_action(s: u32) -> ! {
     unsafe { libc::_exit(128 + s as i32) }
 }
 
-/// Queues `s` for this process from runtime code (a signal the host does
-/// not have, sent to itself).
+/// Queues `s` for the calling thread from runtime code (a signal the host
+/// does not have, sent to itself).
 pub(super) fn queue(s: u32, info: SigInfo) {
     let old = block_all();
     // SAFETY: host signals are blocked.
-    unsafe { PENDING_INFO.get()[s as usize - 1] = info };
-    PENDING.fetch_or(bit(s), Ordering::SeqCst);
+    unsafe { sigs().info.get()[s as usize - 1] = info };
+    pending().fetch_or(bit(s), Ordering::SeqCst);
     restore_mask(&old);
 }
 
@@ -301,9 +333,11 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         let uc = &mut *(uc as *mut libc::ucontext_t);
         (&*info, &mut *uc.uc_mcontext)
     };
+    // Only guest threads have a task, and only they get signals.
+    let Some(task) = task::current() else { return };
     if d == libc::SIGTRAP && mc.__ss.__pc == entry::anzu_switch_trap as *const () as u64 {
-        // SAFETY: host code filled SWITCH before trapping.
-        let sw = unsafe { SWITCH.get() };
+        // SAFETY: host code filled the switch target before trapping.
+        let sw = unsafe { task.signals.switch.get() };
         if let Some((at, bytes)) = sw.frame.take() {
             // SAFETY: the frame goes below the guest stack pointer, in
             // guest stack memory nothing uses any more.
@@ -314,15 +348,15 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             // SAFETY: the SME path only runs where TPIDR2_EL0 is usable.
             unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) sw.tp) };
         }
-        ANZU_IN_HOST.store(0, Ordering::SeqCst);
+        task.in_host.store(0, Ordering::SeqCst);
         return;
     }
     let Some(s) = to_linux(d as u32) else { return };
-    let in_guest = ANZU_IN_HOST.load(Ordering::SeqCst) == 0;
+    let in_guest = task.in_host.load(Ordering::SeqCst) == 0;
     let linfo = linux_info(s, info);
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
     if synchronous {
-        let deliverable = in_guest && state().action(s).catches() && state().mask & bit(s) == 0;
+        let deliverable = in_guest && actions().get(s).catches() && thread().mask & bit(s) == 0;
         if !deliverable {
             // A fault in the runtime, or one the guest does not handle: let
             // the faulting instruction run again under the default action.
@@ -331,7 +365,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             return;
         }
         let ctx = from_mcontext(mc);
-        let mask = state().mask;
+        let mask = thread().mask;
         let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
         // SAFETY: below the guest stack pointer; this handler runs on the
         // host's alternate stack.
@@ -341,10 +375,10 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     }
     // SAFETY: every host signal is blocked while this handler runs, and
     // host code reads the slot only with them blocked.
-    unsafe { PENDING_INFO.get()[s as usize - 1] = linfo };
-    PENDING.fetch_or(bit(s), Ordering::SeqCst);
+    unsafe { task.signals.info.get()[s as usize - 1] = linfo };
+    task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
     if in_guest && let Some((s, linfo)) = take_pending() {
-        let a = *state().action(s);
+        let a = *actions().get(s);
         if !a.catches() {
             if a.handler == SIG_IGN || DEFAULT_IGNORED & bit(s) != 0 {
                 return;
@@ -352,7 +386,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             default_action(s);
         }
         let ctx = from_mcontext(mc);
-        let mask = state().mask;
+        let mask = thread().mask;
         let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
         // SAFETY: as above.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
@@ -363,9 +397,10 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
 /// Switches to `ctx`, writing `frame` first. Host code on the current stack
 /// is abandoned, so nothing that needs dropping may be live in callers.
 fn switch_to(ctx: Context, tp: u64, frame: Option<(u64, [u8; FRAME_SIZE])>) -> ! {
-    // SAFETY: only this thread's trap handler reads SWITCH, after the trap.
+    // SAFETY: only this thread's trap handler reads the switch target,
+    // after the trap.
     unsafe {
-        let sw = SWITCH.get();
+        let sw = sigs().switch.get();
         sw.ctx = ctx;
         sw.tp = tp;
         sw.frame = frame;
@@ -449,27 +484,29 @@ pub(super) fn syscall(frame: &mut Frame) {
         }
         // An EINTR for a signal the guest is not about to handle would
         // never have happened on Linux.
-        if r == -EINTR && restartable(nr) && state().next(PENDING.load(Ordering::SeqCst)).is_none()
+        if r == -EINTR
+            && restartable(nr)
+            && thread().next(pending().load(Ordering::SeqCst)).is_none()
         {
             continue;
         }
         break r;
     };
     frame.x[0] = r as u64;
-    // SAFETY: host code alone reads SAVED_MASK.
-    let saved = unsafe { SAVED_MASK.get() };
-    if PENDING.load(Ordering::SeqCst) == 0 && saved.is_none() {
+    // SAFETY: host code alone reads the saved mask.
+    let saved = unsafe { sigs().saved_mask.get() };
+    if pending().load(Ordering::SeqCst) == 0 && saved.is_none() {
         return;
     }
     let old = block_all();
     let Some((s, info)) = take_pending() else {
         if let Some(m) = saved.take() {
-            state().mask = m;
+            thread().mask = m;
         }
         restore_mask(&old);
         return;
     };
-    let a = *state().action(s);
+    let a = *actions().get(s);
     if !a.catches() {
         restore_mask(&old);
         if a.handler == SIG_IGN || DEFAULT_IGNORED & bit(s) != 0 {
@@ -484,7 +521,7 @@ pub(super) fn syscall(frame: &mut Frame) {
         ctx.pc = pc - 4;
         ctx.x[0] = args[0];
     }
-    let mask = saved.take().unwrap_or(state().mask);
+    let mask = saved.take().unwrap_or(thread().mask);
     let (at, bytes, handler) = prepare(&ctx, s, &info, mask);
     let tp = frame.tpidr2;
     restore_mask(&old);
@@ -499,11 +536,11 @@ fn sigaction(s: u64, act: u64, oact: u64, size: u64) -> i64 {
     if act != 0 && UNBLOCKABLE & bit(s) != 0 {
         return -EINVAL;
     }
-    let st = state();
+    let acts = actions();
     // SAFETY: guest pointers to struct sigaction.
     unsafe {
         if oact != 0 {
-            let b = st.action(s).to_bytes();
+            let b = acts.get(s).to_bytes();
             std::ptr::copy_nonoverlapping(b.as_ptr(), oact as *mut u8, b.len());
         }
         if act != 0 {
@@ -516,9 +553,9 @@ fn sigaction(s: u64, act: u64, oact: u64, size: u64) -> i64 {
                     entry::anzu_restore_rt as *const () as u64
                 };
             }
-            st.actions[s as usize - 1] = a;
+            acts.set(s, a);
             if a.handler == SIG_IGN || (a.handler == SIG_DFL && DEFAULT_IGNORED & bit(s) != 0) {
-                PENDING.fetch_and(!bit(s), Ordering::SeqCst);
+                pending().fetch_and(!bit(s), Ordering::SeqCst);
             }
             install(s);
         }
@@ -530,7 +567,7 @@ fn sigprocmask(how: u64, set: u64, oset: u64, size: u64) -> i64 {
     if size != 8 {
         return -EINVAL;
     }
-    let st = state();
+    let st = thread();
     let old = st.mask;
     if set != 0 {
         // SAFETY: a guest pointer to a sigset_t.
@@ -554,7 +591,7 @@ fn sigpending(set: u64, size: u64) -> i64 {
         return -EINVAL;
     }
     // SAFETY: a guest pointer to a sigset_t.
-    unsafe { *(set as *mut u64) = PENDING.load(Ordering::SeqCst) & state().mask };
+    unsafe { *(set as *mut u64) = pending().load(Ordering::SeqCst) & thread().mask };
     0
 }
 
@@ -565,11 +602,11 @@ fn sigsuspend(set: u64, size: u64) -> i64 {
     // SAFETY: a guest pointer to a sigset_t.
     let new = unsafe { *(set as *const u64) } & !UNBLOCKABLE;
     let old = block_all();
-    let st = state();
-    // SAFETY: host code alone touches SAVED_MASK.
-    unsafe { *SAVED_MASK.get() = Some(st.mask) };
+    let st = thread();
+    // SAFETY: host code alone touches the saved mask.
+    unsafe { *sigs().saved_mask.get() = Some(st.mask) };
     st.mask = new;
-    while st.next(PENDING.load(Ordering::SeqCst)).is_none() {
+    while st.next(pending().load(Ordering::SeqCst)).is_none() {
         // SAFETY: waits with the mask from before this call, atomically.
         unsafe { libc::sigsuspend(&old) };
     }
@@ -578,7 +615,7 @@ fn sigsuspend(set: u64, size: u64) -> i64 {
 }
 
 fn sigaltstack(ss: u64, oss: u64, sp: u64) -> i64 {
-    let st = state();
+    let st = thread();
     let on = st.altstack.contains(sp);
     // SAFETY: guest pointers to stack_t.
     unsafe {
@@ -617,20 +654,19 @@ fn sigreturn(frame: &mut Frame) -> i64 {
     let fallback = frame_context(frame, 0);
     let (ctx, mask) = read_ucontext(&b, &fallback);
     drop(b);
-    let st = state();
-    st.mask = mask;
+    thread().mask = mask;
     let tp = frame.tpidr2;
     let old = block_all();
     let next = take_pending();
     let target = match next {
-        Some((s, info)) if state().action(s).catches() => {
-            let mask = state().mask;
+        Some((s, info)) if actions().get(s).catches() => {
+            let mask = thread().mask;
             let (at, bytes, handler) = prepare(&ctx, s, &info, mask);
             restore_mask(&old);
             switch_to(handler, tp, Some((at, bytes)))
         }
         Some((s, _)) => {
-            let a = *state().action(s);
+            let a = *actions().get(s);
             if a.handler != SIG_IGN && DEFAULT_IGNORED & bit(s) == 0 {
                 restore_mask(&old);
                 default_action(s);
@@ -655,7 +691,6 @@ pub(super) fn current_context(frame: &Frame, x0: u64) -> Context {
     c
 }
 
-/// After `fork`, in the child: Linux clears pending signals.
 /// Darwin `fork` for a guest `clone`. Host signals stay blocked until the
 /// child has dropped the pending signals it copied from its parent, so a
 /// signal sent to the new child as soon as it exists is not lost.
@@ -666,7 +701,9 @@ pub(super) fn fork() -> Result<libc::pid_t, i64> {
     let r = match pid {
         -1 => Err(-super::syscall::errno()),
         0 => {
-            PENDING.store(0, Ordering::SeqCst);
+            // Linux clears pending signals in the child.
+            pending().store(0, Ordering::SeqCst);
+            task::forked();
             Ok(0)
         }
         pid => Ok(pid),
@@ -675,14 +712,125 @@ pub(super) fn fork() -> Result<libc::pid_t, i64> {
     r
 }
 
+/// The guest thread pointer of the calling thread, at a system call.
+pub(super) fn guest_tp(frame: &Frame) -> u64 {
+    if SME.load(Ordering::Relaxed) {
+        frame.tpidr2
+    } else {
+        // SAFETY: reads this thread's slot of the thread-pointer key.
+        unsafe { libc::pthread_getspecific(super::translated::tp_key()) as u64 }
+    }
+}
+
+/// What a new guest thread starts with.
+struct Start {
+    ctx: Context,
+    tp: u64,
+    tid: i32,
+    clear_tid: u64,
+    mask: u64,
+}
+
+/// Starts a guest thread at `ctx` with thread pointer `tp` on a new host
+/// thread. It inherits the caller's signal mask and has no alternate
+/// stack, as after a Linux `clone(CLONE_THREAD)`.
+pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> Result<(), i64> {
+    let start = Box::into_raw(Box::new(Start {
+        ctx,
+        tp,
+        tid,
+        clear_tid,
+        mask: thread().mask,
+    }));
+    // The new host thread starts with every host signal blocked, and
+    // unblocks the synchronous ones once it has a task.
+    let old = block_all();
+    // SAFETY: plain pthread calls; thread_start takes over `start`.
+    let r = unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        libc::pthread_attr_init(&mut attr);
+        libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED);
+        // Runtime code runs on the guest stack; this one only starts the
+        // thread.
+        libc::pthread_attr_setstacksize(&mut attr, 256 << 10);
+        let mut t: libc::pthread_t = std::mem::zeroed();
+        let r = libc::pthread_create(&mut t, &attr, thread_start, start.cast());
+        libc::pthread_attr_destroy(&mut attr);
+        r
+    };
+    restore_mask(&old);
+    if r != 0 {
+        // SAFETY: the thread was not created, so `start` is still ours.
+        drop(unsafe { Box::from_raw(start) });
+        return Err(EAGAIN);
+    }
+    Ok(())
+}
+
+extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
+    // SAFETY: spawn_thread passed a boxed Start.
+    let s = unsafe { Box::from_raw(p.cast::<Start>()) };
+    if let Err(e) = task::start(s.tid, s.clear_tid).and_then(|()| host_altstack()) {
+        eprintln!("anzu: starting guest thread {}: {e}", s.tid);
+        // SAFETY: plain exit.
+        unsafe { libc::_exit(127) };
+    }
+    thread().mask = s.mask;
+    // Asynchronous host signals stay blocked here, so Darwin delivers a
+    // process's signals to its first thread; faults and the context
+    // switch's trap reach this one.
+    // SAFETY: plain mask calls.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for d in [
+            libc::SIGSEGV,
+            libc::SIGBUS,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+        ] {
+            libc::sigaddset(&mut set, d);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        if !SME.load(Ordering::Relaxed) {
+            libc::pthread_setspecific(super::translated::tp_key(), s.tp as *const libc::c_void);
+        }
+    }
+    let Start { ctx, tp, .. } = *s;
+    switch_to(ctx, tp, None)
+}
+
+/// Ends the calling guest thread for its `exit` system call, or the whole
+/// process when it is the last one.
+pub(super) fn exit_thread(code: i32) -> ! {
+    block_all();
+    task::exit(code);
+    task::release();
+    // SAFETY: queries and removes this thread's alternate stack, which the
+    // runtime mapped and nothing uses once signals are blocked.
+    unsafe {
+        let mut ss: libc::stack_t = std::mem::zeroed();
+        let off = libc::stack_t {
+            ss_sp: std::ptr::null_mut(),
+            ss_size: 0,
+            ss_flags: libc::SS_DISABLE,
+        };
+        if libc::sigaltstack(&off, &mut ss) == 0 && ss.ss_flags & libc::SS_DISABLE == 0 {
+            libc::munmap(ss.ss_sp, ss.ss_size);
+        }
+        libc::pthread_exit(std::ptr::null_mut())
+    }
+}
+
 /// The guest's mask and ignored signals, for the program `execve` starts.
 pub(super) fn for_exec() -> (u64, u64) {
-    let st = state();
+    let acts = actions();
     let mut ignored = 0;
     for s in 1..=NSIG {
-        if st.action(s).handler == SIG_IGN {
+        if acts.get(s).handler == SIG_IGN {
             ignored |= bit(s);
         }
     }
-    (st.mask, ignored)
+    (thread().mask, ignored)
 }

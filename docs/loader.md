@@ -106,17 +106,20 @@ executable pages from signed images.
 
 ## Signals and processes (M2)
 
-- **Signals.** The runtime keeps each process's guest actions, mask and
-  alternate stack, and installs a host handler for the Darwin signal behind
-  every Linux signal the guest catches (`SIGTRAP` always). A signal that
-  arrives in guest code is delivered at once: the host handler, on its own
-  stack, writes the Linux `rt_sigframe` below the guest's stack pointer and
-  points the interrupted context at the guest handler. One that arrives in
-  runtime code (`ANZU_IN_HOST`, set by the system-call entry) is pending and
-  is delivered when the system call returns; an interrupted host call with
-  `SA_RESTART` goes back to its `svc`, and one interrupted for a signal the
-  guest is not handling restarts unseen. Signals Darwin lacks (real-time
-  ones) reach only the process itself.
+- **Signals.** The runtime keeps each process's guest actions, and each
+  guest thread's mask, alternate stack and pending signals in that thread's
+  task (found through a host TSD key, which the system-call entry reads
+  through `TPIDRRO_EL0` without a call). It installs a host handler for the
+  Darwin signal behind every Linux signal the guest catches (`SIGTRAP`
+  always). A signal that arrives in guest code is delivered at once: the
+  host handler, on its own stack, writes the Linux `rt_sigframe` below the
+  guest's stack pointer and points the interrupted context at the guest
+  handler. One that arrives in runtime code (the task's `in_host`, set by
+  the system-call entry) is pending and is delivered when the system call
+  returns; an interrupted host call with `SA_RESTART` goes back to its
+  `svc`, and one interrupted for a signal the guest is not handling restarts
+  unseen. Signals Darwin lacks (real-time ones) reach only the process
+  itself.
 - **Context switches.** Entering a handler from runtime code and
   `rt_sigreturn` load a whole guest context through `brk #0xa27`
   (`anzu_switch_trap`), whose `SIGTRAP` handler writes the frame and the

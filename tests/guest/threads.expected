@@ -1,0 +1,12 @@
+stack: ok
+pipe: ok
+clone returns a thread id: ok
+CLONE_PARENT_SETTID: ok
+the thread runs while this one sleeps: ok
+the thread has its own thread id: ok
+CLONE_SETTLS: ok
+write wakes the reader: ok
+CLONE_CHILD_CLEARTID: ok
+read in the thread: ok
+tkill to itself: ok
+this thread's pointer is its own: ok
