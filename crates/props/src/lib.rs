@@ -10,6 +10,8 @@
 //! [`Properties`] holds them all, takes its first values from the
 //! image's `build.prop` files ([`build_prop`]) and changes a value the
 //! way `init` does, so the same store can serve readers at run time.
+//! [`service`] answers the requests bionic's `__system_property_set`
+//! sends to `init`, and changes the store with them.
 //!
 //! The layouts are those of bionic's `libc/system_properties` and
 //! `system/core/property_service` at the revisions the image was built
