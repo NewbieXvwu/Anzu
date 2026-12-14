@@ -7,6 +7,7 @@ mod entry;
 mod files;
 mod fs;
 mod futex;
+mod ids;
 mod process;
 mod signal;
 mod syscall;
@@ -315,6 +316,9 @@ pub struct Options<'a> {
     /// The descriptors an `execve` passed (`guest=host,...`); when `None`,
     /// the program gets copies of the host's standard streams.
     pub fds: Option<String>,
+    /// The guest's credentials; when `None`, the host's real ids, with
+    /// every capability for root.
+    pub creds: Option<crate::cred::Creds>,
 }
 
 /// Loads the image at `path` and runs it with `args` (the first is the
@@ -335,6 +339,7 @@ pub fn run(
     };
     fs::init(root, exe, opts.cwd.clone().unwrap_or_else(|| "/".into()));
     files::init(opts.fds.as_deref())?;
+    ids::init(opts.creds.clone());
     process::set_exec(process::Exec {
         exe: std::env::current_exe()
             .and_then(std::fs::canonicalize)
@@ -429,15 +434,7 @@ pub fn run(
     let mut random = [0u8; 16];
     // SAFETY: random holds 16 bytes.
     unsafe { libc::arc4random_buf(random.as_mut_ptr().cast(), random.len()) };
-    // SAFETY: plain id calls.
-    let (uid, euid, gid, egid) = unsafe {
-        (
-            libc::getuid(),
-            libc::geteuid(),
-            libc::getgid(),
-            libc::getegid(),
-        )
-    };
+    let (uid, euid, gid, egid) = ids::with(|c| (c.uid, c.euid, c.gid, c.egid));
     let mut aux = vec![
         (AT_HWCAP, hwcap()),
         (AT_PAGESZ, PAGE),

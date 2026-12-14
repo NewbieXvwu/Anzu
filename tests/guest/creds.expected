@@ -1,0 +1,20 @@
+starts as root: ok
+root has CAP_SETUID and CAP_SETPCAP: ok
+capget with an unknown version gives EINVAL: ok
+and writes back version 3: ok
+PR_CAPBSET_READ: ok
+setgroups: ok
+getgroups: ok
+getgroups with too small a buffer: ok
+PR_SET_KEEPCAPS: ok
+setresgid to system: ok
+setresuid to system: ok
+keep-caps keeps permitted, clears effective: ok
+capset down to CAP_NET_BIND_SERVICE: ok
+capset cannot add a capability back: ok
+setuid back to root fails: ok
+setgroups without CAP_SETGID fails: ok
+ambient raise needs the inheritable bit: ok
+ambient raise: ok
+dropping inheritable drops ambient: ok
+setfsuid to root is refused: ok

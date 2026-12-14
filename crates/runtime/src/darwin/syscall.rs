@@ -238,6 +238,9 @@ fn prctl(a: [u64; 6]) -> i64 {
     const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
     const PR_SET_VMA: u64 = 0x5356_4d41;
     const PR_SET_VMA_ANON_NAME: u64 = 0;
+    if let Some(r) = super::ids::prctl(a) {
+        return r;
+    }
     match a[0] {
         PR_SET_VMA if a[1] == PR_SET_VMA_ANON_NAME => {
             // SAFETY: a guest string, or none to clear the name.
@@ -386,6 +389,9 @@ pub(super) fn trace(nr: u32, a: [u64; 6], r: i64) {
 }
 
 fn handle(nr: u32, a: [u64; 6]) -> i64 {
+    if let Some(r) = super::ids::syscall(nr, a) {
+        return r;
+    }
     // SAFETY (whole function): arguments are guest pointers into the shared
     // address space, used as the corresponding Linux call would use them.
     unsafe {
@@ -476,10 +482,6 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EXECVE => super::process::execve(a[0], a[1], a[2]),
             nr::EXECVEAT => super::process::execveat(a[0] as i32, a[1], a[2], a[3], a[4]),
             nr::WAIT4 => super::process::wait4(a[0], a[1], a[2], a[3]),
-            nr::GETUID => libc::getuid().into(),
-            nr::GETEUID => libc::geteuid().into(),
-            nr::GETGID => libc::getgid().into(),
-            nr::GETEGID => libc::getegid().into(),
             nr::UNAME => {
                 let u = crate::uname::utsname("localhost");
                 std::ptr::copy_nonoverlapping(u.as_ptr(), a[0] as *mut u8, u.len());
