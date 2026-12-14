@@ -27,9 +27,10 @@ jobs:
           print("device:", d.name, "lowPower:", d.isLowPower, "unified:", d.hasUnifiedMemory,
                 "maxBuffer:", d.maxBufferLength, "recommendedWorkingSet:", d.recommendedMaxWorkingSetSize)
           var fams: [String] = []
-          for (n, f) in [("apple7", MTLGPUFamily.apple7), ("apple8", .apple8), ("apple9", .apple9),
-                         ("mac2", .mac2), ("metal3", .metal3)] where d.supportsFamily(f) { fams.append(n) }
-          if #available(macOS 26.0, *) { if d.supportsFamily(.metal4) { fams.append("metal4") } }
+          for (n, r) in [("apple6", 1006), ("apple7", 1007), ("apple8", 1008), ("apple9", 1009),
+                         ("apple10", 1010), ("mac2", 2002), ("metal3", 5001), ("metal4", 5002)] {
+            if let f = MTLGPUFamily(rawValue: r), d.supportsFamily(f) { fams.append(n) }
+          }
           print("families:", fams)
           let src = "kernel void k(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i * 3; }"
           let lib = try! d.makeLibrary(source: src, options: nil)
@@ -56,5 +57,5 @@ jobs:
         run: |
           brew install molten-vk vulkan-tools >/dev/null 2>&1 || brew install molten-vk vulkan-tools
           export VK_ICD_FILENAMES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
-          timeout 120 vulkaninfo --summary
+          perl -e 'alarm 120; exec @ARGV' vulkaninfo --summary
           brew info --json=v2 kosmickrisp 2>/dev/null | head -c 400 || echo "no kosmickrisp formula"
