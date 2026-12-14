@@ -213,7 +213,7 @@ fn interpreted_and_translated_crossings_and_lookup_granularity() {
         &mut mem,
         &mut sysregs,
         |pc| is_translated(pc, &mut lookups),
-        |_, _, _| panic!("unexpected syscall"),
+        |_, _, _, _| panic!("unexpected syscall"),
     );
     assert_eq!(exit1, Exit::Translated { pc: TRANSLATED_ADD });
     assert_eq!(cpu.pc(), TRANSLATED_ADD);
@@ -233,7 +233,7 @@ fn interpreted_and_translated_crossings_and_lookup_granularity() {
         &mut mem,
         &mut sysregs,
         |pc| is_translated(pc, &mut lookups),
-        |_, _, _| panic!("unexpected syscall"),
+        |_, _, _, _| panic!("unexpected syscall"),
     );
     assert_eq!(immediate, Exit::Translated { pc: TRANSLATED_ADD });
     assert_eq!(lookups, vec![TRANSLATED_ADD]);
@@ -250,7 +250,7 @@ fn interpreted_and_translated_crossings_and_lookup_granularity() {
         &mut mem,
         &mut sysregs,
         |pc| is_translated(pc, &mut lookups),
-        |_, _, _| panic!("unexpected syscall"),
+        |_, _, _, _| panic!("unexpected syscall"),
     );
     assert_eq!(exit2, Exit::Translated { pc: TRANSLATED_MUL });
     assert_eq!(cpu.pc(), TRANSLATED_MUL);
@@ -284,7 +284,7 @@ fn interpreted_and_translated_crossings_and_lookup_granularity() {
         &mut mem,
         &mut sysregs,
         |pc| is_translated(pc, &mut lookups),
-        |_, _, _| panic!("unexpected syscall"),
+        |_, _, _, _| panic!("unexpected syscall"),
     );
     assert_eq!(
         exit3,
@@ -347,7 +347,7 @@ fn syscalls_run_through_callback_and_continue_or_redirect() {
         &mut sysregs,
         &mut cache,
         |pc| pc >= TRANSLATED_DONE,
-        |c, m, imm| {
+        |c, m, _cache, imm| {
             let nr = c.x()[8];
             seen.push((nr, imm));
             match nr {
@@ -385,7 +385,7 @@ fn syscalls_run_through_callback_and_continue_or_redirect() {
         &mut sysregs,
         &mut cache,
         |pc| pc >= TRANSLATED_DONE,
-        |c, _m, _imm| {
+        |c, _m, _cache, _imm| {
             assert_eq!(c.x()[8], 139);
             c.x_mut()[0] = 0xDEAD;
             c.set_pc(TRANSLATED_SIG);
@@ -419,7 +419,7 @@ fn block_cache_invalidation_and_self_modifying_code() {
         &mut mem,
         &mut sysregs,
         |pc| pc == DONE,
-        |_, _, _| {},
+        |_, _, _, _| {},
     );
     assert_eq!(exit, Exit::Translated { pc: DONE });
     assert_eq!(cpu.x()[0], 3);
@@ -436,7 +436,7 @@ fn block_cache_invalidation_and_self_modifying_code() {
         &mut mem,
         &mut sysregs,
         |pc| pc == DONE,
-        |_, _, _| {},
+        |_, _, _, _| {},
     );
     assert_eq!(exit, Exit::Translated { pc: DONE });
     assert_eq!(cpu.x()[0], 3);
@@ -460,7 +460,7 @@ fn block_cache_invalidation_and_self_modifying_code() {
         &mut mem,
         &mut sysregs,
         |pc| pc == DONE,
-        |_, _, _| {},
+        |_, _, _, _| {},
     );
     assert_eq!(exit, Exit::Translated { pc: DONE });
     assert_eq!(cpu.x()[0], 41);
@@ -479,7 +479,7 @@ fn faults_brk_and_undefined_return_as_before() {
     mem.write_insns(CODE, &[movz_x(0, 7), brk(0x55)]);
     let mut cpu = Interpreter::new(CODE, 0);
     assert_eq!(
-        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _| {}),
+        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _, _| {}),
         Exit::Brk { imm: 0x55 }
     );
     assert_eq!(cpu.pc(), CODE + 4);
@@ -490,7 +490,7 @@ fn faults_brk_and_undefined_return_as_before() {
     mem.write_insns(udf_addr, &[movz_x(1, 9), 0x0000_0000]);
     let mut cpu = Interpreter::new(udf_addr, 0);
     assert_eq!(
-        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _| {}),
+        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _, _| {}),
         Exit::Undefined {
             pc: udf_addr + 4,
             insn: 0,
@@ -501,7 +501,7 @@ fn faults_brk_and_undefined_return_as_before() {
     // Misaligned PC fetch fault.
     let mut cpu = Interpreter::new(CODE + 2, 0);
     assert_eq!(
-        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _| {}),
+        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _, _| {}),
         Exit::Fault {
             addr: CODE + 2,
             write: false,
@@ -512,7 +512,7 @@ fn faults_brk_and_undefined_return_as_before() {
     // Unmapped fetch fault.
     let mut cpu = Interpreter::new(0x0090_0000, 0);
     assert_eq!(
-        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _| {}),
+        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _, _| {}),
         Exit::Fault {
             addr: 0x0090_0000,
             write: false,
@@ -533,7 +533,7 @@ fn faults_brk_and_undefined_return_as_before() {
     );
     let mut cpu = Interpreter::new(fault_addr, 0);
     assert_eq!(
-        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _| {}),
+        disp.run_until_translated(&mut cpu, &mut mem, &mut sysregs, |_| false, |_, _, _, _| {}),
         Exit::Fault {
             addr: 0x0080_0000,
             write: false,
@@ -601,7 +601,7 @@ fn dispatcher_throughput_baseline() {
         &mut mem,
         &mut sysregs,
         |_| false,
-        |_, _, _| panic!("unexpected syscall"),
+        |_, _, _, _| panic!("unexpected syscall"),
     );
     let elapsed = start.elapsed();
 
@@ -614,4 +614,122 @@ fn dispatcher_throughput_baseline() {
     let secs = elapsed.as_secs_f64().max(1e-9);
     let mips = (TOTAL_INSNS as f64 / secs) / 1e6;
     println!("dispatcher baseline: {TOTAL_INSNS} instructions in {secs:.4} s ({mips:.2} MIPS)");
+}
+
+#[test]
+fn syscall_callback_can_rewrite_and_invalidate_block_cache() {
+    const CALLER: u64 = 0x0010_0000;
+    const HELPER: u64 = 0x0010_0100;
+    const DONE: u64 = 0x0020_0000;
+
+    let mut mem = SparseMem::new();
+    // Caller:
+    //   0x00: mov  x19, x30
+    //   0x04: bl   HELPER          // first call: caches HELPER, x0 = 1
+    //   0x08: mov  x20, x0         // save first result (1)
+    //   0x0c: movz x8, #99         // syscall rewrites HELPER and invalidates cache
+    //   0x10: svc  #0
+    //   0x14: bl   HELPER          // second call: must run patched HELPER, x0 = 42
+    //   0x18: add  x0, x20, x0     // x0 = 1 + 42 = 43
+    //   0x1c: mov  x30, x19
+    //   0x20: ret                  // returns to DONE
+    let bl_first = (HELPER as i64) - ((CALLER + 0x04) as i64);
+    let bl_second = (HELPER as i64) - ((CALLER + 0x14) as i64);
+    mem.write_insns(
+        CALLER,
+        &[
+            mov_x_reg(19, 30),
+            bl_off(bl_first),
+            mov_x_reg(20, 0),
+            movz_x(8, 99),
+            svc(0),
+            bl_off(bl_second),
+            add_x_reg(0, 20, 0),
+            mov_x_reg(30, 19),
+            ret_x(30),
+        ],
+    );
+    mem.write_insns(HELPER, &[movz_x(0, 1), ret_x(30)]);
+
+    let mut cpu = Interpreter::new(CALLER, 0);
+    cpu.x_mut()[30] = DONE;
+    let mut sysregs = DefaultSysRegs::default();
+    let mut disp = Dispatcher::new();
+
+    let exit = disp.run_until_translated(
+        &mut cpu,
+        &mut mem,
+        &mut sysregs,
+        |pc| pc == DONE,
+        |c, m, cache, _imm| {
+            assert_eq!(c.x()[8], 99);
+            // Patch HELPER in guest memory and invalidate its cached block
+            // directly from inside the syscall callback.
+            m.write(HELPER, &movz_x(0, 42).to_le_bytes())
+                .expect("writable helper page");
+            cache.invalidate(HELPER..HELPER + 4);
+        },
+    );
+
+    assert_eq!(exit, Exit::Translated { pc: DONE });
+    assert_eq!(cpu.x()[20], 1);
+    assert_eq!(cpu.x()[0], 43);
+}
+
+#[test]
+fn page_boundary_fallthrough_checks_lookup_but_mid_page_split_does_not() {
+    const PAGE_SIZE: u64 = 16 * 1024;
+    const PAGE_END: u64 = 0x0010_4000;
+    const START_NEAR_END: u64 = PAGE_END - 8;
+
+    let mut mem = SparseMem::new();
+    // Two sequential instructions at the end of an untranslated 16 KiB page,
+    // falling straight through into PAGE_END (a translated page) with no branch.
+    mem.write_insns(START_NEAR_END, &[movz_x(0, 1), add_x_imm(0, 0, 2)]);
+
+    let mut cpu = Interpreter::new(START_NEAR_END, 0);
+    let mut sysregs = DefaultSysRegs::default();
+    let mut disp = Dispatcher::new();
+    let mut lookups = Vec::new();
+
+    let exit = disp.run_until_translated(
+        &mut cpu,
+        &mut mem,
+        &mut sysregs,
+        |pc| {
+            lookups.push(pc);
+            pc >= PAGE_END
+        },
+        |_, _, _, _| panic!("unexpected syscall"),
+    );
+
+    assert_eq!(exit, Exit::Translated { pc: PAGE_END });
+    assert_eq!(cpu.pc(), PAGE_END);
+    assert_eq!(cpu.x()[0], 3);
+    assert_eq!(lookups, vec![START_NEAR_END, PAGE_END]);
+
+    // A straight-line block exceeding MAX_BLOCK_INSNS (64) entirely inside a
+    // single 16 KiB page splits mid-page without querying `lookup`.
+    const MID_PAGE: u64 = 0x0020_0000;
+    let mut long_block = vec![add_x_imm(0, 0, 1); 70];
+    long_block.push(brk(0));
+    assert!((long_block.len() as u64) * 4 < PAGE_SIZE);
+    mem.write_insns(MID_PAGE, &long_block);
+
+    let mut cpu2 = Interpreter::new(MID_PAGE, 0);
+    lookups.clear();
+    let exit2 = disp.run_until_translated(
+        &mut cpu2,
+        &mut mem,
+        &mut sysregs,
+        |pc| {
+            lookups.push(pc);
+            false
+        },
+        |_, _, _, _| panic!("unexpected syscall"),
+    );
+
+    assert_eq!(exit2, Exit::Brk { imm: 0 });
+    assert_eq!(cpu2.x()[0], 70);
+    assert_eq!(lookups, vec![MID_PAGE]);
 }

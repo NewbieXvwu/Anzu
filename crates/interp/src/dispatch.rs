@@ -5,9 +5,10 @@
 //!
 //! [`run_until_translated`] (and [`Dispatcher::run_until_translated`]) runs
 //! untranslated AArch64 instructions from `cpu.pc()` out of a decoded
-//! [`BlockCache`], querying `lookup(pc)` at entry and at every taken branch
-//! target (rather than on every sequential instruction). When `lookup(pc)`
-//! returns `true`, the dispatcher returns [`Exit::Translated { pc }`](Exit::Translated)
+//! [`BlockCache`], querying `lookup(pc)` at entry, at every taken branch
+//! target, and when sequential execution crosses a 16 KiB page boundary
+//! (rather than on every sequential instruction). When `lookup(pc)` returns
+//! `true`, the dispatcher returns [`Exit::Translated { pc }`](Exit::Translated)
 //! with the full architectural register state ready for translated native code.
 //!
 //! When the runtime unmaps, remaps, or makes a guest code range writable, it
@@ -84,14 +85,40 @@ enum DecodedOp {
 struct Block {
     start: u64,
     end: u64,
+    /// `true` when decoding stopped because sequential execution reached the
+    /// end of the current 16 KiB page (not because of a branch, exit, or
+    /// `MAX_BLOCK_INSNS` mid-page).
+    ends_at_page_boundary: bool,
     ops: Box<[DecodedOp]>,
+}
+
+/// Outcome of executing a cached block's instruction loop.
+enum BlockOutcome {
+    /// Block completed by falling through to `cpu.pc()`; `check_lookup` is
+    /// `true` when the block ended at a 16 KiB page boundary or an unexpected
+    /// branch occurred.
+    Continue { check_lookup: bool },
+    /// Block ended with `SVC #imm`; invoke the syscall callback after dropping
+    /// the borrow of the cached block.
+    Syscall { imm: u16 },
+    /// Block ended with a terminal [`Exit`].
+    Exit(Exit),
+}
+
+/// Outcome of a single non-branch instruction inside a cached block.
+enum NonBranchOutcome {
+    Next,
+    Branched,
+    Exit(Exit),
 }
 
 /// Direct-mapped cache of decoded basic blocks keyed by guest start address.
 ///
 /// The runtime must call [`BlockCache::invalidate`] whenever guest memory is
 /// unmapped, remapped, or modified / made writable so stale decoded
-/// instructions are evicted before re-execution.
+/// instructions are evicted before re-execution. Invalidation triggered by
+/// another guest thread (e.g. a sibling thread calling `munmap`/`mprotect`)
+/// will need cross-thread coordination in the Darwin runtime wiring.
 #[derive(Clone)]
 pub struct BlockCache {
     slots: Box<[Option<Block>]>,
@@ -209,8 +236,9 @@ impl Dispatcher {
         self.cache.clear();
     }
 
-    /// Runs `cpu` from its current `pc` until a branch target hits translated
-    /// code (`lookup(pc) == true`) or a non-syscall exit occurs.
+    /// Runs `cpu` from its current `pc` until a branch target or page-boundary
+    /// fall-through hits translated code (`lookup(pc) == true`) or a
+    /// non-syscall exit occurs.
     ///
     /// See [`run_until_translated`] for full semantics.
     pub fn run_until_translated<M, S, L, F>(
@@ -225,22 +253,24 @@ impl Dispatcher {
         M: Memory,
         S: SysRegHandler,
         L: FnMut(u64) -> bool,
-        F: FnMut(&mut Interpreter, &mut M, u16),
+        F: FnMut(&mut Interpreter, &mut M, &mut BlockCache, u16),
     {
         run_until_translated(cpu, mem, sysregs, &mut self.cache, lookup, syscall)
     }
 }
 
-/// Interprets from `cpu.pc()` using `cache`, checking `lookup(pc)` at entry
-/// and at every taken branch target (not on every sequential instruction), and
-/// returns [`Exit::Translated { pc }`](Exit::Translated) as soon as `lookup`
+/// Interprets from `cpu.pc()` using `cache`, checking `lookup(pc)` at entry,
+/// at every taken branch target, and when sequential execution crosses a
+/// 16 KiB page boundary (never on every sequential instruction within a page).
+/// Returns [`Exit::Translated { pc }`](Exit::Translated) as soon as `lookup`
 /// reports that translated native code exists at `pc`.
 ///
 /// System calls (`SVC #imm`) advance `cpu.pc()` past the `SVC`, clear the
-/// local exclusive monitor, invoke `syscall(cpu, mem, imm)`, and continue
-/// executing. If `syscall` redirects `cpu.pc()` to another address (for
-/// example signal delivery or `rt_sigreturn`), `lookup` is consulted on the
-/// new `pc`.
+/// local exclusive monitor, invoke `syscall(cpu, mem, cache, imm)` so the
+/// runtime can handle memory-mapping syscalls and call [`BlockCache::invalidate`]
+/// directly, and continue executing. If `syscall` redirects `cpu.pc()` to
+/// another address (for example signal delivery or `rt_sigreturn`), `lookup`
+/// is consulted on the new `pc`.
 ///
 /// Faults, `BRK`, and undefined instructions return their corresponding
 /// [`Exit`] values unchanged.
@@ -256,7 +286,7 @@ where
     M: Memory,
     S: SysRegHandler,
     L: FnMut(u64) -> bool,
-    F: FnMut(&mut Interpreter, &mut M, u16),
+    F: FnMut(&mut Interpreter, &mut M, &mut BlockCache, u16),
 {
     // Entering the interpreter behaves like an exception return: the local
     // exclusive monitor starts closed.
@@ -266,7 +296,7 @@ where
         return Exit::Translated { pc: cpu.inner.pc };
     }
 
-    'dispatch: loop {
+    loop {
         let start_pc = cpu.inner.pc;
         if start_pc & 3 != 0 {
             return Exit::Fault {
@@ -286,161 +316,195 @@ where
             cache.insert(block);
         }
 
-        let block = cache.slots[idx].as_ref().expect("block was just inserted");
-        for &op in &block.ops {
-            match op {
-                DecodedOp::DpImm(insn) => {
-                    let step = cpu.inner.exec_dp_imm_op(insn);
-                    if let Some(exit) = finish_non_branch(cpu, insn, step) {
-                        return exit;
-                    }
-                }
-                DecodedOp::LdSt(insn) => {
-                    let step = cpu.inner.exec_ldst_op(insn, mem);
-                    if let Some(exit) = finish_non_branch(cpu, insn, step) {
-                        return exit;
-                    }
-                }
-                DecodedOp::DpReg(insn) => {
-                    let step = cpu.inner.exec_dp_reg_op(insn);
-                    if let Some(exit) = finish_non_branch(cpu, insn, step) {
-                        return exit;
-                    }
-                }
-                DecodedOp::SimdFp(insn) => {
-                    let step = cpu.inner.exec_simd_fp_op(insn);
-                    if let Some(exit) = finish_non_branch(cpu, insn, step) {
-                        return exit;
-                    }
-                }
-                DecodedOp::Sys(insn) => {
-                    let step = cpu.inner.exec_system_op(insn, mem, sysregs);
-                    if let Some(exit) = finish_non_branch(cpu, insn, step) {
-                        return exit;
-                    }
-                }
-                DecodedOp::B { target } => {
-                    cpu.inner.pc = target;
-                    if lookup(target) {
-                        return Exit::Translated { pc: target };
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::Bl { target, next } => {
-                    cpu.inner.x[30] = next;
-                    cpu.inner.pc = target;
-                    if lookup(target) {
-                        return Exit::Translated { pc: target };
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::BCond { cond, target } => {
-                    if cpu.inner.cond_holds(u32::from(cond)) {
-                        cpu.inner.pc = target;
-                        if lookup(target) {
-                            return Exit::Translated { pc: target };
-                        }
-                    } else {
-                        cpu.inner.pc = cpu.inner.pc.wrapping_add(4);
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::Cbz {
-                    rt,
-                    is_64,
-                    nonzero,
-                    target,
-                } => {
-                    let v = cpu.inner.read_x(usize::from(rt));
-                    let v = if is_64 { v } else { v & 0xffff_ffff };
-                    if (v != 0) == nonzero {
-                        cpu.inner.pc = target;
-                        if lookup(target) {
-                            return Exit::Translated { pc: target };
-                        }
-                    } else {
-                        cpu.inner.pc = cpu.inner.pc.wrapping_add(4);
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::Tbz {
-                    rt,
-                    bit,
-                    nonzero,
-                    target,
-                } => {
-                    let set = (cpu.inner.read_x(usize::from(rt)) >> bit) & 1 == 1;
-                    if set == nonzero {
-                        cpu.inner.pc = target;
-                        if lookup(target) {
-                            return Exit::Translated { pc: target };
-                        }
-                    } else {
-                        cpu.inner.pc = cpu.inner.pc.wrapping_add(4);
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::Br { rn } | DecodedOp::Ret { rn } => {
-                    let target = cpu.inner.read_x(usize::from(rn));
-                    cpu.inner.pc = target;
-                    if lookup(target) {
-                        return Exit::Translated { pc: target };
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::Blr { rn, next } => {
-                    let target = cpu.inner.read_x(usize::from(rn));
-                    cpu.inner.x[30] = next;
-                    cpu.inner.pc = target;
-                    if lookup(target) {
-                        return Exit::Translated { pc: target };
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::Svc { imm } => {
-                    let next_pc = cpu.inner.pc.wrapping_add(4);
-                    cpu.inner.pc = next_pc;
-                    cpu.inner.excl = None;
-                    syscall(cpu, mem, imm);
-                    if cpu.inner.pc != next_pc && lookup(cpu.inner.pc) {
-                        return Exit::Translated { pc: cpu.inner.pc };
-                    }
-                    continue 'dispatch;
-                }
-                DecodedOp::Brk { imm } => {
-                    return Exit::Brk { imm };
-                }
-                DecodedOp::Illegal(insn) => {
-                    return Exit::Undefined {
-                        pc: cpu.inner.pc,
-                        insn,
-                    };
+        let outcome = {
+            let block = cache.slots[idx].as_ref().expect("block was just inserted");
+            exec_block(cpu, mem, sysregs, block)
+        };
+
+        match outcome {
+            BlockOutcome::Continue { check_lookup } => {
+                if check_lookup && lookup(cpu.inner.pc) {
+                    return Exit::Translated { pc: cpu.inner.pc };
                 }
             }
+            BlockOutcome::Syscall { imm } => {
+                let next_pc = cpu.inner.pc.wrapping_add(4);
+                cpu.inner.pc = next_pc;
+                cpu.inner.excl = None;
+                syscall(cpu, mem, cache, imm);
+                if (cpu.inner.pc != next_pc || next_pc.is_multiple_of(PAGE_SIZE))
+                    && lookup(cpu.inner.pc)
+                {
+                    return Exit::Translated { pc: cpu.inner.pc };
+                }
+            }
+            BlockOutcome::Exit(exit) => return exit,
         }
     }
 }
 
 #[inline]
-fn finish_non_branch(cpu: &mut Interpreter, insn: u32, step: Step) -> Option<Exit> {
+fn exec_block<M: Memory, S: SysRegHandler>(
+    cpu: &mut Interpreter,
+    mem: &mut M,
+    sysregs: &mut S,
+    block: &Block,
+) -> BlockOutcome {
+    for &op in &block.ops {
+        match op {
+            DecodedOp::DpImm(insn) => {
+                let step = cpu.inner.exec_dp_imm_op(insn);
+                match finish_non_branch(cpu, insn, step) {
+                    NonBranchOutcome::Next => {}
+                    NonBranchOutcome::Branched => {
+                        return BlockOutcome::Continue { check_lookup: true };
+                    }
+                    NonBranchOutcome::Exit(exit) => return BlockOutcome::Exit(exit),
+                }
+            }
+            DecodedOp::LdSt(insn) => {
+                let step = cpu.inner.exec_ldst_op(insn, mem);
+                match finish_non_branch(cpu, insn, step) {
+                    NonBranchOutcome::Next => {}
+                    NonBranchOutcome::Branched => {
+                        return BlockOutcome::Continue { check_lookup: true };
+                    }
+                    NonBranchOutcome::Exit(exit) => return BlockOutcome::Exit(exit),
+                }
+            }
+            DecodedOp::DpReg(insn) => {
+                let step = cpu.inner.exec_dp_reg_op(insn);
+                match finish_non_branch(cpu, insn, step) {
+                    NonBranchOutcome::Next => {}
+                    NonBranchOutcome::Branched => {
+                        return BlockOutcome::Continue { check_lookup: true };
+                    }
+                    NonBranchOutcome::Exit(exit) => return BlockOutcome::Exit(exit),
+                }
+            }
+            DecodedOp::SimdFp(insn) => {
+                let step = cpu.inner.exec_simd_fp_op(insn);
+                match finish_non_branch(cpu, insn, step) {
+                    NonBranchOutcome::Next => {}
+                    NonBranchOutcome::Branched => {
+                        return BlockOutcome::Continue { check_lookup: true };
+                    }
+                    NonBranchOutcome::Exit(exit) => return BlockOutcome::Exit(exit),
+                }
+            }
+            DecodedOp::Sys(insn) => {
+                let step = cpu.inner.exec_system_op(insn, mem, sysregs);
+                match finish_non_branch(cpu, insn, step) {
+                    NonBranchOutcome::Next => {}
+                    NonBranchOutcome::Branched => {
+                        return BlockOutcome::Continue { check_lookup: true };
+                    }
+                    NonBranchOutcome::Exit(exit) => return BlockOutcome::Exit(exit),
+                }
+            }
+            DecodedOp::B { target } => {
+                cpu.inner.pc = target;
+                return BlockOutcome::Continue { check_lookup: true };
+            }
+            DecodedOp::Bl { target, next } => {
+                cpu.inner.x[30] = next;
+                cpu.inner.pc = target;
+                return BlockOutcome::Continue { check_lookup: true };
+            }
+            DecodedOp::BCond { cond, target } => {
+                if cpu.inner.cond_holds(u32::from(cond)) {
+                    cpu.inner.pc = target;
+                    return BlockOutcome::Continue { check_lookup: true };
+                }
+                cpu.inner.pc = cpu.inner.pc.wrapping_add(4);
+                return BlockOutcome::Continue {
+                    check_lookup: block.ends_at_page_boundary,
+                };
+            }
+            DecodedOp::Cbz {
+                rt,
+                is_64,
+                nonzero,
+                target,
+            } => {
+                let v = cpu.inner.read_x(usize::from(rt));
+                let v = if is_64 { v } else { v & 0xffff_ffff };
+                if (v != 0) == nonzero {
+                    cpu.inner.pc = target;
+                    return BlockOutcome::Continue { check_lookup: true };
+                }
+                cpu.inner.pc = cpu.inner.pc.wrapping_add(4);
+                return BlockOutcome::Continue {
+                    check_lookup: block.ends_at_page_boundary,
+                };
+            }
+            DecodedOp::Tbz {
+                rt,
+                bit,
+                nonzero,
+                target,
+            } => {
+                let set = (cpu.inner.read_x(usize::from(rt)) >> bit) & 1 == 1;
+                if set == nonzero {
+                    cpu.inner.pc = target;
+                    return BlockOutcome::Continue { check_lookup: true };
+                }
+                cpu.inner.pc = cpu.inner.pc.wrapping_add(4);
+                return BlockOutcome::Continue {
+                    check_lookup: block.ends_at_page_boundary,
+                };
+            }
+            DecodedOp::Br { rn } | DecodedOp::Ret { rn } => {
+                let target = cpu.inner.read_x(usize::from(rn));
+                cpu.inner.pc = target;
+                return BlockOutcome::Continue { check_lookup: true };
+            }
+            DecodedOp::Blr { rn, next } => {
+                let target = cpu.inner.read_x(usize::from(rn));
+                cpu.inner.x[30] = next;
+                cpu.inner.pc = target;
+                return BlockOutcome::Continue { check_lookup: true };
+            }
+            DecodedOp::Svc { imm } => {
+                return BlockOutcome::Syscall { imm };
+            }
+            DecodedOp::Brk { imm } => {
+                return BlockOutcome::Exit(Exit::Brk { imm });
+            }
+            DecodedOp::Illegal(insn) => {
+                return BlockOutcome::Exit(Exit::Undefined {
+                    pc: cpu.inner.pc,
+                    insn,
+                });
+            }
+        }
+    }
+
+    BlockOutcome::Continue {
+        check_lookup: block.ends_at_page_boundary,
+    }
+}
+
+#[inline]
+fn finish_non_branch(cpu: &mut Interpreter, insn: u32, step: Step) -> NonBranchOutcome {
     match step {
         Step::Next => {
             cpu.inner.pc = cpu.inner.pc.wrapping_add(4);
-            None
+            NonBranchOutcome::Next
         }
-        Step::Branched => None,
-        Step::Syscall { imm } => Some(Exit::Svc { imm }),
-        Step::Breakpoint { imm } => Some(Exit::Brk { imm }),
-        Step::Illegal => Some(Exit::Undefined {
+        Step::Branched => NonBranchOutcome::Branched,
+        Step::Syscall { imm } => NonBranchOutcome::Exit(Exit::Svc { imm }),
+        Step::Breakpoint { imm } => NonBranchOutcome::Exit(Exit::Brk { imm }),
+        Step::Illegal => NonBranchOutcome::Exit(Exit::Undefined {
             pc: cpu.inner.pc,
             insn,
         }),
-        Step::Fault { addr, write } => Some(Exit::Fault {
+        Step::Fault { addr, write } => NonBranchOutcome::Exit(Exit::Fault {
             addr,
             write,
             misaligned: false,
         }),
-        Step::Misaligned { addr, write } => Some(Exit::Fault {
+        Step::Misaligned { addr, write } => NonBranchOutcome::Exit(Exit::Fault {
             addr,
             write,
             misaligned: true,
@@ -583,6 +647,7 @@ fn decode_block<M: Memory>(start: u64, mem: &mut M) -> Result<Block, Exit> {
     let page_end = (start & !(PAGE_SIZE - 1)).wrapping_add(PAGE_SIZE);
     let mut ops = Vec::with_capacity(16);
     let mut pc = start;
+    let mut ends_at_page_boundary = false;
 
     for _ in 0..MAX_BLOCK_INSNS {
         let instr = match mem.read_u32(pc) {
@@ -603,7 +668,11 @@ fn decode_block<M: Memory>(start: u64, mem: &mut M) -> Result<Block, Exit> {
         let (op, terminates) = decode_op(pc, instr);
         ops.push(op);
         pc = pc.wrapping_add(4);
-        if terminates || pc == page_end {
+        if pc == page_end {
+            ends_at_page_boundary = true;
+            break;
+        }
+        if terminates {
             break;
         }
     }
@@ -611,6 +680,7 @@ fn decode_block<M: Memory>(start: u64, mem: &mut M) -> Result<Block, Exit> {
     Ok(Block {
         start,
         end: pc,
+        ends_at_page_boundary,
         ops: ops.into_boxed_slice(),
     })
 }
