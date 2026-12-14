@@ -20,6 +20,7 @@ pub mod fdtable;
 pub mod futex;
 pub mod inotify;
 pub mod mm;
+pub mod pidfd;
 pub mod procfs;
 pub mod profile;
 pub mod shmem;
