@@ -242,15 +242,24 @@ def apex_name(manifest):
 
 
 def unpack_apexes(rootfs, wanted, scratch):
-    """Unpack each APEX in /system/apex whose manifest name is in `wanted`."""
+    """Unpack each APEX in /system/apex whose manifest name is in `wanted`;
+    with "all", every APEX of every partition. Of APEXes that share a name
+    (alternatives a device picks between), the first is unpacked."""
     found = {}
-    apex_dir = os.path.join(rootfs, "system", "apex")
-    for file in sorted(os.listdir(apex_dir)):
+    dirs = ["system", "system_ext", "product", "vendor"] if "all" in wanted else ["system"]
+    files = [os.path.join(rootfs, d, "apex", f) for d in dirs
+             if os.path.isdir(os.path.join(rootfs, d, "apex"))
+             for f in sorted(os.listdir(os.path.join(rootfs, d, "apex")))]
+    for path in files:
+        file = os.path.relpath(path, rootfs)
         if not file.endswith(".apex"):
             continue
-        with zipfile.ZipFile(os.path.join(apex_dir, file)) as z:
+        with zipfile.ZipFile(path) as z:
             name = apex_name(z.read("apex_manifest.pb"))
-            if name not in wanted:
+            if "all" not in wanted and name not in wanted:
+                continue
+            if name in found:
+                log(f"apex {name}: skipping {file}, {found[name]} unpacked")
                 continue
             payload = os.path.join(scratch, name + ".img")
             with z.open("apex_payload.img") as src, open(payload, "wb") as dst:
@@ -259,7 +268,7 @@ def unpack_apexes(rootfs, wanted, scratch):
         os.remove(payload)
         found[name] = file
         log(f"apex {name} <- {file}")
-    for name in sorted(set(wanted) - set(found)):
+    for name in sorted(set(wanted) - set(found) - {"all"}):
         log(f"warning: no APEX named {name}")
 
 
@@ -435,8 +444,8 @@ def main():
     ap.add_argument("--only", action="append", metavar="PATH",
                     help="with --source aosp, fetch only this path in the root (repeatable)")
     ap.add_argument("--out", help="default: work/images/<release>")
-    ap.add_argument("--apex", action="append", help="APEX to unpack (repeatable); "
-                    "default: " + ", ".join(DEFAULT_APEXES))
+    ap.add_argument("--apex", action="append", help="APEX to unpack (repeatable; "
+                    "'all' for every one); default: " + ", ".join(DEFAULT_APEXES))
     ap.add_argument("--product", action="store_true", help="also unpack the product partition")
     ap.add_argument("--keep", action="store_true", help="keep the zip and partition images")
     args = ap.parse_args()

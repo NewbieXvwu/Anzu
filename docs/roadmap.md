@@ -27,6 +27,60 @@ system image running in the Android Emulator on the Mac.
   driver, with GLES through ANGLE on Vulkan, dropping gfxstream's
   serialization layer. Feasibility and open questions are in
   [graphics](graphics.md#direct-gpu-driver-later).
+- Per-app CPU feature profile: per app, the CPU it sees (HWCAP and HWCAP2,
+  `/proc/cpuinfo`, the values of rewritten ID-register reads). Conservative
+  is Armv8.0; default is host ∩ interpreter; aggressive is everything the
+  host has, for apps that run fully translated, at the user's risk. It also
+  serves compatibility workarounds and debugging, such as emulating an older
+  CPU. The default set comes from [ISA usage](isa-usage.md#contracts).
+- Install-time translation of apps' native libraries: on the device,
+  translate each `.so` to Mach-O when the app is installed, sign it with the
+  user's own development certificate (imported from SideStore or AltStore,
+  same team as Anzu, so library validation accepts it), keep it in the data
+  container and map it at `dlopen`. When the certificate expires or is
+  revoked, loading fails, the runtime falls back to the interpreter and
+  re-signs. Translating off the device (a Mac, CI, or a sideloader that
+  bundles the libraries) is the alternative. App dex goes through `dex2oat`
+  at install the same way, its oat file translated and signed. Open:
+  library validation on current iOS, where the key lives, re-signing cost
+  for large games.
+- Optional JIT mode: when JIT is enabled for Anzu (StikDebug), the runtime
+  accepts guest code made executable at run time (V8, ART's JIT, LuaJIT,
+  Mono, emulators) and applies the loader's rewriting into a JIT region, so
+  it runs natively. Signed translation and the interpreter stay the
+  baseline; JIT only speeds things up. Risks: the extra handshake on iOS 26
+  devices with TXM, enabling JIT on every launch, and Apple tightening it.
+- WebKit-backed WebView: an optional WebView provider package, selected by
+  a resource overlay of `config_webview_packages` without rebuilding
+  Android, that drives the host's `WKWebView`, so JavaScript gets WebKit's
+  JIT. The baseline is the stock WebView with V8 `--jitless`. Open:
+  compositing into Android's views, input and scrolling,
+  `addJavascriptInterface` (synchronous) over `WKScriptMessageHandler`
+  (asynchronous), `shouldInterceptRequest` for http and https, cookie sync,
+  and the size of the API. Custom Tabs on `SFSafariViewController` and a
+  Codec2 HAL on VideoToolbox follow the same idea. Apps with their own
+  engine stay on it.
+- Boot any GSI of a supported Android version: Anzu is the Treble vendor,
+  so community GSIs (LineageOS, phh-style) of an Android version Anzu
+  supports should boot with Anzu's ART and HALs. The translator's and
+  runtime's fixes work on binaries of any image; ART is the one component
+  rebuilt, once per Android version (its APEX), not per ROM, because its
+  compressed references need a heap in the low 4 GiB that Apple reserves.
+  Risks: images and apps before Android 15 assume 4 KiB pages (translation
+  can realign binaries, not code that hardcodes the size), and a GSI needs
+  the HAL interface versions Anzu implements.
+- ART porting checklist: a document with the steps M3 took for Android 17
+  (sources pinned to the build manifest, art-darwin's series moved, CMake
+  recipes from `Android.bp`, hello world, nterp with the heap base, boot
+  image), so adding an Android version is mechanical.
+- Capability-driven fast paths, one IPA: at startup the runtime detects
+  what the host allows (JIT, unrestricted code signing, real `fork` and
+  `posix_spawn`, a higher memory limit, background execution) and turns on
+  the matching path: JIT mode by default, translations signed once and kept,
+  and optionally one host process per Android process with a real `fork`.
+  TrollStore installs get part of this; a rootless `.deb` of the same build
+  for jailbroken devices comes last. Low priority while jailbreaks cover only
+  devices or iOS versions without SME or Metal 4.
 
 ## M1 in detail
 
