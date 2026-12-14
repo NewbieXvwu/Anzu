@@ -48,6 +48,7 @@ if [ -n "${GUEST_COMMANDS:-}" ]; then
 exec $sudo env QEMU_PAGESIZE=16384 chroot "$root" "/qemu$qemu" -p 16384 "\$@"
 EOS
     chmod +x "$runner"
+    cp "$dir/exec" "$root/data/local/tmp/"
     exec "$here/commands.sh" "$dir" "$runner"
 fi
 cat > "$runner" <<EOS

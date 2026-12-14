@@ -37,6 +37,7 @@ jobs:
             target/guest/pthreads
             target/guest/creds
             target/guest/dynamic
+            target/guest/exec
 
   # A small guest root out of an AOSP build (docs/system-image.md) for the
   # tests that run the image's own programs.
@@ -117,5 +118,5 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/dynamic
+          chmod +x target/guest/dynamic target/guest/exec
           tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root

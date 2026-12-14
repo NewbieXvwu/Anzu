@@ -309,13 +309,6 @@ pub struct Options<'a> {
     pub translated: Option<&'a Path>,
     /// The guest's working directory (`/` when `None`).
     pub cwd: Option<String>,
-    /// The signal mask the program starts with.
-    pub sigmask: u64,
-    /// The signals it starts ignoring; when `None`, those the host ignores.
-    pub sigign: Option<u64>,
-    /// The descriptors an `execve` passed (`guest=host,...`); when `None`,
-    /// the program gets copies of the host's standard streams.
-    pub fds: Option<String>,
     /// The guest's credentials; when `None`, the host's real ids, with
     /// every capability for root.
     pub creds: Option<crate::cred::Creds>,
@@ -338,16 +331,8 @@ pub fn run(
         format!("/{path}")
     };
     fs::init(root, exe, opts.cwd.clone().unwrap_or_else(|| "/".into()));
-    files::init(opts.fds.as_deref())?;
+    files::init()?;
     ids::init(opts.creds.clone());
-    process::set_exec(process::Exec {
-        exe: std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(|e| format!("finding the anzu executable: {e}"))?,
-        root: root_dir.to_owned(),
-        translated: translated.map(Path::to_owned),
-        strace: syscall::strace(),
-    });
     if let Some(t) = translated {
         translated::set_dir(t);
     }
@@ -363,18 +348,7 @@ pub fn run(
     }
     // Every image of one run has the same thread-pointer mode; the program
     // decides it.
-    let image_of = |guest: &str| -> Result<PathBuf, String> {
-        let r = fs::resolve(guest).map_err(|e| format!("{guest}: guest errno {e}"))?;
-        translated::image_path(&r.guest).ok_or_else(|| format!("{}: not translated", r.guest))
-    };
-    let program = if translated.is_some() {
-        image_of(path)?
-    } else {
-        PathBuf::from(path)
-    };
-    let header = anzu_image::read(&std::fs::read(&program).map_err(|e| format!("{path}: {e}"))?)
-        .map_err(|e| format!("{path}: {e}"))?;
-    let sme = match header.info.tp_mode {
+    let sme = match image_header(path)?.info.tp_mode {
         TpMode::Sme if !sme_usable() => {
             return Err(format!(
                 "{path} was translated with --tp sme, and this host has no usable SME"
@@ -391,12 +365,57 @@ pub fn run(
     translated::set_slots([entry_fn, 8 * key as u64]);
     task::init()?;
     futex::init()?;
-    signal::init(opts.sigmask, opts.sigign, sme)?;
+    signal::init(sme)?;
+    start(path, args, env)
+}
 
+/// The translated image of guest path `guest`, or with no translated tree
+/// the image file `guest` itself.
+fn image_of(guest: &str) -> Result<PathBuf, String> {
+    if !translated::is_set() {
+        return Ok(PathBuf::from(guest));
+    }
+    let r = fs::resolve(guest).map_err(|e| format!("{guest}: guest errno {e}"))?;
+    translated::image_path(&r.guest).ok_or_else(|| format!("{}: not translated", r.guest))
+}
+
+fn image_header(path: &str) -> Result<anzu_image::Image, String> {
+    let program = image_of(path)?;
+    anzu_image::read(&std::fs::read(&program).map_err(|e| format!("{path}: {e}"))?)
+        .map_err(|e| format!("{path}: {e}"))
+}
+
+/// Whether `execve` can start `path`: its image and its interpreter's are
+/// there and use this run's thread-pointer mode. What `start` could still
+/// fail on after this is a host failure.
+pub(super) fn can_start(path: &str) -> Result<(), String> {
+    let sme = image_header(path)?.info.tp_mode == TpMode::Sme;
+    if sme != signal::sme() {
+        return Err(format!("{path} uses another --tp mode than this run"));
+    }
+    let translated::Opened { data, image, .. } = translated::open(&image_of(path)?)?;
+    if let Some(i) = image.interpreter(&data) {
+        let isme = image_header(&i)?.info.tp_mode == TpMode::Sme;
+        if isme != sme {
+            return Err(format!("{i} uses another --tp mode than {path}"));
+        }
+    }
+    Ok(())
+}
+
+/// Maps the program at guest path `path` and its interpreter, builds its
+/// stack and enters it. Returns only on failure.
+pub(super) fn start(
+    path: &str,
+    args: &[impl AsRef<[u8]>],
+    env: &[impl AsRef<[u8]>],
+) -> Result<std::convert::Infallible, String> {
+    let program = image_of(path)?;
+    let sme = signal::sme();
     let loaded = map_image(&program, path)?;
     let info = loaded.image.info.clone();
     let interp = match &loaded.interp {
-        Some(i) if translated.is_some() => Some(map_image(&image_of(i)?, i)?),
+        Some(i) if translated::is_set() => Some(map_image(&image_of(i)?, i)?),
         Some(i) => return Err(format!("{path} needs {i}: run it with --translated")),
         None => None,
     };
@@ -455,8 +474,8 @@ pub fn run(
     if info.phdr != 0 {
         aux.insert(0, (AT_PHDR, loaded.host(info.phdr)));
     }
-    let args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
-    let env: Vec<&[u8]> = env.iter().map(|e| e.as_bytes()).collect();
+    let args: Vec<&[u8]> = args.iter().map(AsRef::as_ref).collect();
+    let env: Vec<&[u8]> = env.iter().map(AsRef::as_ref).collect();
     let st = crate::stack::build(top, &args, &env, &aux, random, b"aarch64");
     // SAFETY: [sp, top) lies in the stack mapping.
     unsafe {
@@ -467,6 +486,12 @@ pub fn run(
         Some(i) => i.host(i.image.info.entry),
         None => loaded.host(info.entry),
     };
+    if !sme {
+        // A new program starts with no thread pointer, as on Linux; after
+        // an `execve` the slot still holds the old program's.
+        // SAFETY: a plain TSD store.
+        unsafe { libc::pthread_setspecific(translated::tp_key(), std::ptr::null()) };
+    }
     // SAFETY: entry is the translated entry point, mapped above.
     unsafe { entry::anzu_enter(entry, st.sp, 0, sme.into()) }
 }

@@ -15,12 +15,10 @@
 //!   runs a signed image (Apple hosts only). With `--translated`, IMAGE is
 //!   the program's guest path. The guest's environment comes from
 //!   `ANZU_GUEST_ENV` (entries separated by `:`), or is anzu's own with
-//!   `--inherit-env`. `execve` in the guest runs anzu again with
-//!   `--cwd DIR`, `--sigmask HEX`, `--sigign HEX`, `--fds LIST`,
-//!   `--cred LINE`, `--inherit-env` and `--argv0 NAME` to carry the
-//!   process's state over. `--uid N` starts the guest with user id N and
-//!   group id N (or `--gid`) in place of the host's; `--uid 0` is root,
-//!   with every capability.
+//!   `--inherit-env`, and its working directory from `--cwd DIR`.
+//!   `--uid N` starts the guest with user id N and group id N (or
+//!   `--gid`) in place of the host's; `--uid 0` is root, with every
+//!   capability.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -191,15 +189,10 @@ fn run(mut args: &[String]) -> String {
     let mut root = None;
     let mut translated = None;
     let mut cwd = None;
-    let mut sigmask = 0;
-    let mut sigign = None;
-    let mut fds = None;
-    let mut creds = None;
     let mut uid = None;
     let mut gid = None;
     let mut inherit_env = false;
     let mut strace = std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1");
-    let mut argv0 = None;
     loop {
         let flag = match args.first().map(String::as_str) {
             Some(f @ ("--inherit-env" | "--strace")) => f,
@@ -218,7 +211,6 @@ fn run(mut args: &[String]) -> String {
         let Some(value) = args.get(1) else {
             return USAGE.into();
         };
-        let hex = |v: &str| u64::from_str_radix(v, 16).map_err(|e| format!("{flag} {v}: {e}"));
         match flag {
             "--root" | "--translated" => {
                 let p = match std::fs::canonicalize(value) {
@@ -232,24 +224,10 @@ fn run(mut args: &[String]) -> String {
                 }
             }
             "--cwd" => cwd = Some(value.clone()),
-            "--argv0" => argv0 = Some(value.clone()),
-            "--fds" => fds = Some(value.clone()),
-            "--cred" => match anzu_runtime::cred::Creds::decode(value) {
-                Some(c) => creds = Some(c),
-                None => return format!("--cred {value}: not a credential line"),
-            },
             "--uid" | "--gid" => match value.parse::<u32>() {
                 Ok(v) if flag == "--uid" => uid = Some(v),
                 Ok(v) => gid = Some(v),
                 Err(e) => return format!("{flag} {value}: {e}"),
-            },
-            "--sigmask" => match hex(value) {
-                Ok(v) => sigmask = v,
-                Err(e) => return e,
-            },
-            "--sigign" => match hex(value) {
-                Ok(v) => sigign = Some(v),
-                Err(e) => return e,
             },
             _ => return USAGE.into(),
         }
@@ -262,12 +240,10 @@ fn run(mut args: &[String]) -> String {
         return "--gid needs --uid".into();
     }
     anzu_runtime::darwin::set_strace(strace);
-    // The guest's argv[0] is --argv0, else the guest path with
-    // --translated, else the image name without the .anzu suffix.
+    // The guest's argv[0] is the guest path with --translated, else the
+    // image name without the .anzu suffix.
     let mut argv: Vec<String> = args.to_vec();
-    if let Some(a) = argv0 {
-        argv[0] = a;
-    } else if translated.is_none() {
+    if translated.is_none() {
         argv[0] = Path::new(program)
             .file_name()
             .map(|n| n.to_string_lossy().trim_end_matches(".anzu").to_string())
@@ -296,10 +272,7 @@ fn run(mut args: &[String]) -> String {
         root: root.as_deref(),
         translated: translated.as_deref(),
         cwd,
-        sigmask,
-        sigign,
-        fds,
-        creds: creds.or(uid.map(|u| anzu_runtime::cred::Creds::new(u, gid.unwrap_or(u)))),
+        creds: uid.map(|u| anzu_runtime::cred::Creds::new(u, gid.unwrap_or(u))),
     };
     match anzu_runtime::darwin::run(program, &argv, &env, &opts) {
         Ok(never) => match never {},

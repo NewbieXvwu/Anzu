@@ -2,10 +2,9 @@
 
 Every guest process and thread of one Android system lives inside one host
 process, on macOS and on iOS alike, since iOS gives an app neither `fork` nor
-a second process. Threads and per-thread state are implemented; per-process
-state, `fork` and in-process `execve` follow in the order below. Until then a
-guest `fork` on macOS is a host `fork`, and a guest `execve` starts the host
-program again, handing over the descriptors that are not close-on-exec.
+a second process. Threads, per-thread state and in-process `execve` are
+implemented; per-process state and `fork` follow in the order below. Until
+then a guest `fork` on macOS is a host `fork`.
 
 ## Costs
 
@@ -72,10 +71,17 @@ tracking.
 
 ## `execve`
 
-In-process `execve` unmaps the calling `Process`'s mappings, ends its other
-threads, closes close-on-exec descriptors, resets handled signals, then loads
-the new program and its interpreter as the runtime loads the first one. The
-pid stays.
+In-process `execve` first checks that the program and its interpreter are
+translated for this run's thread-pointer mode; a failure there returns
+`ENOEXEC`. Past that point a failure kills the process, as on Linux. It
+then ends the other threads (one in guest code leaves at once on a wake-up
+signal, one in the runtime at its system call's return, a `futex` wait is
+interrupted), unmaps every recorded mapping, closes close-on-exec
+descriptors, puts caught signals back to their default action, drops the
+alternate stack, applies the credential rules, and loads the new program and
+its interpreter as the runtime loads the first one. The pid stays, and the
+calling thread's id becomes the pid. The mask and ignored signals carry
+over.
 
 ## Mappings
 
@@ -112,7 +118,7 @@ for the whole host process, and binder's thread ids are the runtime's tids.
 2. Guest threads and `futex` (done).
 3. The guest's own descriptor table, the record of mappings, and
    credentials (done).
-4. In-process `execve`, then `clone` without `CLONE_VM` and `wait4` on
-   runtime pids; host `fork` and host `execve` leave the runtime.
+4. In-process `execve` (done), then `clone` without `CLONE_VM` and `wait4`
+   on runtime pids; host `fork` leaves the runtime.
 5. The image's `servicemanager` and a client in one host process, over
    binder, with `epoll` wired to binder.

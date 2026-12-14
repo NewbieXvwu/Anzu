@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Runs programs from a guest root made by mini-root.sh translated on an Apple
-# host: copies the dynamic test program into the root, translates and signs
+# host: copies the dynamic test programs into the root, translates and signs
 # the whole root, then runs that program and commands.list through the
 # root's linker64.
 #   tests/guest/check-root.sh ANZU GUEST_DIR ROOT [--tp stub|sme]
@@ -11,7 +11,7 @@ anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 dir=$(cd "$2" && pwd)
 root=$(cd "$3" && pwd)
 shift 3
-cp "$dir/dynamic" "$root/data/local/tmp/dynamic"
+cp "$dir/dynamic" "$dir/exec" "$root/data/local/tmp/"
 out=$dir/translated
 rm -rf "$out"
 "$anzu" translate "$@" --tree "$root" -o "$out"

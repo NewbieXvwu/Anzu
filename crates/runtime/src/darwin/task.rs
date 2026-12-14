@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::signal::TaskSignals;
 
@@ -36,6 +36,9 @@ pub(super) struct Task {
     pub exit_stack: u64,
     pub signals: TaskSignals,
     pub futex: super::futex::Waiting,
+    /// Set when another thread's `execve` ends this one: it exits at its
+    /// next system-call return, or at once if it runs guest code.
+    pub zap: AtomicBool,
 }
 
 impl Task {
@@ -49,6 +52,7 @@ impl Task {
             exit_stack: stack_pointer() & !15,
             signals: TaskSignals::default(),
             futex: Default::default(),
+            zap: AtomicBool::new(false),
         }
     }
 
@@ -75,6 +79,11 @@ static NEXT_TID: AtomicI32 = AtomicI32::new(FIRST_TID);
 const FIRST_TID: i32 = 100_000;
 /// Linux's highest possible thread id (`PID_MAX_LIMIT`).
 const LAST_TID: i32 = 1 << 22;
+
+/// Host threads created for guest threads that have no task yet.
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+/// Set while one thread's `execve` ends the others.
+static EXECING: AtomicBool = AtomicBool::new(false);
 
 const _: () = assert!(std::mem::offset_of!(Task, in_host) == 0);
 
@@ -133,11 +142,80 @@ pub(super) fn next_tid() -> i32 {
     }
 }
 
+/// Counts a host thread about to start a guest thread, until [`start`].
+pub(super) fn starting() {
+    STARTING.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Undoes [`starting`] for a thread that was not created.
+pub(super) fn not_started() {
+    STARTING.fetch_sub(1, Ordering::SeqCst);
+}
+
 /// Gives the calling host thread, a new guest thread, its task.
 pub(super) fn start(tid: i32, clear_tid: u64) -> Result<(), String> {
     let task = Task::new(tid);
     task.clear_tid.store(clear_tid, Ordering::Relaxed);
-    install(task).map(drop)
+    let r = install(task);
+    // A thread that starts while an execve ends the others goes too.
+    if EXECING.load(Ordering::SeqCst)
+        && let Ok(t) = r
+    {
+        // SAFETY: just installed, and only this thread frees it.
+        unsafe { (*t).zap.store(true, Ordering::SeqCst) };
+    }
+    STARTING.fetch_sub(1, Ordering::SeqCst);
+    r.map(drop)
+}
+
+/// For `execve`: ends every other guest thread of this process and waits
+/// until they are gone, then makes the caller the first thread, its id the
+/// process id. Returns false if another thread's `execve` got there first;
+/// then the caller is being ended too.
+pub(super) fn zap_others(wake: impl Fn(&Task)) -> bool {
+    if EXECING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let me = this() as *const Task as usize;
+    loop {
+        let others: Vec<usize> = {
+            let threads = THREADS.lock().unwrap();
+            threads
+                .iter()
+                .flatten()
+                .filter(|&(_, &t)| t != me)
+                .map(|(_, &t)| t)
+                .collect()
+        };
+        if others.is_empty() && STARTING.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        for t in others {
+            // Asking again is harmless; a thread may have been between
+            // checks the first time. The lock keeps the task alive.
+            let threads = THREADS.lock().unwrap();
+            if threads.iter().flatten().any(|(_, &x)| x == t) {
+                // SAFETY: still in the table, so not freed.
+                let task = unsafe { &*(t as *const Task) };
+                task.zap.store(true, Ordering::SeqCst);
+                wake(task);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let t = this();
+    // SAFETY: a plain process query.
+    let pid = unsafe { libc::getpid() };
+    let old = t.tid();
+    t.tid.store(pid, Ordering::Relaxed);
+    t.clear_tid.store(0, Ordering::Relaxed);
+    let mut threads = THREADS.lock().unwrap();
+    let map = threads.get_or_insert_with(HashMap::new);
+    map.remove(&old);
+    map.insert(pid, me);
+    FIRST_EXIT.store(-1, Ordering::Relaxed);
+    EXECING.store(false, Ordering::SeqCst);
+    true
 }
 
 /// Runs `f` on the live guest thread `tid` of this process, which stays
@@ -172,6 +250,8 @@ pub(super) fn forked() {
     map.clear();
     map.insert(pid, t as *const Task as usize);
     FIRST_EXIT.store(-1, Ordering::Relaxed);
+    STARTING.store(0, Ordering::SeqCst);
+    EXECING.store(false, Ordering::SeqCst);
 }
 
 /// Ends the calling guest thread: clears its `clear_tid` word and wakes a

@@ -23,3 +23,4 @@
 /system/bin/sh -c 'PATH=/system/bin; sh -c "kill -TERM \$\$"; echo "killed $?"'
 /system/bin/sh -c '/data/local/tmp/script.sh arg'
 /system/bin/sh -c 'cd /data/local/tmp && /system/bin/cat lines.txt | /system/bin/wc -l'
+/data/local/tmp/exec

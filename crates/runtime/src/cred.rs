@@ -377,64 +377,6 @@ impl Creds {
         self.fsgid = self.egid;
         self.securebits &= !SECBIT_KEEP_CAPS;
     }
-
-    /// The credentials as one line, for handing to a new host program.
-    pub fn encode(&self) -> String {
-        let groups: Vec<String> = self.groups.iter().map(u32::to_string).collect();
-        format!(
-            "{},{},{},{},{},{},{},{},{:x},{:x},{:x},{:x},{:x},{:x},{}",
-            self.uid,
-            self.euid,
-            self.suid,
-            self.fsuid,
-            self.gid,
-            self.egid,
-            self.sgid,
-            self.fsgid,
-            self.effective,
-            self.permitted,
-            self.inheritable,
-            self.bounding,
-            self.ambient,
-            self.securebits,
-            groups.join(":"),
-        )
-    }
-
-    /// The reverse of [`Creds::encode`].
-    pub fn decode(s: &str) -> Option<Self> {
-        let f: Vec<&str> = s.split(',').collect();
-        if f.len() != 15 {
-            return None;
-        }
-        let id = |i: usize| f[i].parse::<u32>().ok();
-        let cap = |i: usize| u64::from_str_radix(f[i], 16).ok();
-        let groups = if f[14].is_empty() {
-            Vec::new()
-        } else {
-            f[14]
-                .split(':')
-                .map(|g| g.parse().ok())
-                .collect::<Option<_>>()?
-        };
-        Some(Self {
-            uid: id(0)?,
-            euid: id(1)?,
-            suid: id(2)?,
-            fsuid: id(3)?,
-            gid: id(4)?,
-            egid: id(5)?,
-            sgid: id(6)?,
-            fsgid: id(7)?,
-            effective: cap(8)?,
-            permitted: cap(9)?,
-            inheritable: cap(10)?,
-            bounding: cap(11)?,
-            ambient: cap(12)?,
-            securebits: u32::from_str_radix(f[13], 16).ok()?,
-            groups,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -561,17 +503,5 @@ mod tests {
         c.exec();
         assert_eq!(c.permitted, CAP_ALL & !(1 << CAP_MKNOD));
         assert_eq!(c.drop_bounding(CAP_LAST_CAP + 1), Err(EINVAL));
-    }
-
-    #[test]
-    fn encode_round_trips() {
-        let mut c = Creds::new(0, 0);
-        c.setgroups(&[1, 2, 3]).unwrap();
-        c.set_keepcaps(true).unwrap();
-        c.setresuid(SYSTEM, SYSTEM, SHELL).unwrap();
-        assert_eq!(Creds::decode(&c.encode()), Some(c));
-        let n = Creds::new(5, 6);
-        assert_eq!(Creds::decode(&n.encode()), Some(n));
-        assert_eq!(Creds::decode("1,2"), None);
     }
 }

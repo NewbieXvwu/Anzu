@@ -55,43 +55,17 @@ fn set_host_cloexec(fd: RawFd, on: bool) {
     unsafe { libc::fcntl(fd, libc::F_SETFD, if on { libc::FD_CLOEXEC } else { 0 }) };
 }
 
-/// Fills the table. With `inherited`, the list an `execve` passed
-/// (`guest=host,...`), those host descriptors become the guest's; without
-/// it the guest gets copies of the host's standard streams.
-pub fn init(inherited: Option<&str>) -> Result<(), String> {
+/// Fills the table with copies of the host's standard streams.
+pub fn init() -> Result<(), String> {
     let mut t = FdTable::default();
-    match inherited {
-        Some(list) => {
-            let mut files: Vec<(RawFd, Arc<File>)> = Vec::new();
-            for pair in list.split(',').filter(|p| !p.is_empty()) {
-                let bad = || format!("--fds: bad entry {pair:?}");
-                let (g, h) = pair.split_once('=').ok_or_else(bad)?;
-                let g: i32 = g.parse().map_err(|_| bad())?;
-                let h: RawFd = h.parse().map_err(|_| bad())?;
-                let file = match files.iter().find(|(fd, _)| *fd == h) {
-                    Some((_, f)) => f.clone(),
-                    None => {
-                        set_host_cloexec(h, true);
-                        // SAFETY: execve handed this descriptor over to us.
-                        let f = Arc::new(File::new(unsafe { OwnedFd::from_raw_fd(h) }, None));
-                        files.push((h, f.clone()));
-                        f
-                    }
-                };
-                t.replace(g, file, false).map_err(|_| bad())?;
-            }
-        }
-        None => {
-            for fd in 0..3 {
-                // SAFETY: duplicating a host descriptor if it is open.
-                let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-                if copy >= 0 {
-                    // SAFETY: copy is a fresh descriptor nobody else owns.
-                    let f = File::new(unsafe { OwnedFd::from_raw_fd(copy) }, None);
-                    t.replace(fd, Arc::new(f), false)
-                        .map_err(|e| format!("errno {e}"))?;
-                }
-            }
+    for fd in 0..3 {
+        // SAFETY: duplicating a host descriptor if it is open.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy >= 0 {
+            // SAFETY: copy is a fresh descriptor nobody else owns.
+            let f = File::new(unsafe { OwnedFd::from_raw_fd(copy) }, None);
+            t.replace(fd, Arc::new(f), false)
+                .map_err(|e| format!("errno {e}"))?;
         }
     }
     *TABLE.lock().unwrap() = Some(t);
@@ -174,32 +148,9 @@ pub fn set_cloexec(fd: i32, on: bool) -> i64 {
     }
 }
 
-/// The files that survive a host `execve`: each plain file that is not
-/// close-on-exec, with its host descriptor made inheritable. The list
-/// (`guest=host,...`) goes to the new program's `--fds`; if the `execve`
-/// fails, [`exec_failed`] takes the inheritance back.
-pub fn for_exec() -> (String, Vec<Arc<File>>) {
-    with(|t| {
-        let mut list = String::new();
-        let mut kept = Vec::new();
-        for (fd, f) in t.iter() {
-            if t.cloexec(fd) == Some(true) || f.binder.is_some() {
-                continue;
-            }
-            if !list.is_empty() {
-                list.push(',');
-            }
-            list.push_str(&format!("{fd}={}", f.fd()));
-            set_host_cloexec(f.fd(), false);
-            kept.push(f.clone());
-        }
-        (list, kept)
-    })
-}
-
-/// Undoes [`for_exec`] after a failed `execve`.
-pub fn exec_failed(kept: &[Arc<File>]) {
-    for f in kept {
-        set_host_cloexec(f.fd(), true);
-    }
+/// Closes the close-on-exec descriptors for `execve`.
+pub fn exec() {
+    // Dropped after the lock, as in `close`.
+    let closed = with(|t| t.exec());
+    drop(closed);
 }

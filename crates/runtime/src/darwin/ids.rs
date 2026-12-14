@@ -23,13 +23,6 @@ pub(super) fn with<R>(f: impl FnOnce(&mut Creds) -> R) -> R {
     f(c.get_or_insert_with(|| Creds::new(0, 0)))
 }
 
-/// The credentials a program run by `execve` starts with, encoded.
-pub(super) fn for_exec() -> String {
-    let mut c = with(|c| c.clone());
-    c.exec();
-    c.encode()
-}
-
 fn result(r: Result<(), i64>) -> i64 {
     r.map_or_else(|e| -e, |()| 0)
 }

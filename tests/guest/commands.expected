@@ -68,3 +68,12 @@ $ /system/bin/sh -c '/data/local/tmp/script.sh arg'
 script /data/local/tmp/script.sh got arg
 $ /system/bin/sh -c 'cd /data/local/tmp && /system/bin/cat lines.txt | /system/bin/wc -l'
 3
+$ /data/local/tmp/exec
+execve of a missing file fails: ok
+same process id: ok
+the thread id is the process id: ok
+descriptor kept: ok
+close-on-exec descriptor closed: ok
+caught signal back to default: ok
+ignored signal stays ignored: ok
+signal mask kept: ok
