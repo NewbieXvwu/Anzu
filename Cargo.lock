@@ -49,6 +49,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anzu-gpu"
+version = "0.0.0"
+dependencies = [
+ "anzu-abi",
+]
+
+[[package]]
 name = "anzu-image"
 version = "0.0.0"
 dependencies = [

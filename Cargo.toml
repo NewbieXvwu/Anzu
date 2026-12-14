@@ -14,6 +14,7 @@ publish = false
 anzu-abi = { path = "crates/abi" }
 anzu-binder = { path = "crates/binder" }
 anzu-elf = { path = "crates/elf" }
+anzu-gpu = { path = "crates/gpu" }
 anzu-image = { path = "crates/image" }
 anzu-props = { path = "crates/props" }
 anzu-runtime = { path = "crates/runtime" }
