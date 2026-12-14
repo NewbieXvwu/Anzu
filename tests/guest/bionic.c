@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <fcntl.h>
 #include <time.h>
@@ -44,6 +45,20 @@ int main(int argc, char **argv) {
     struct rlimit rl;
     int ok = getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur >= (1 << 20);
     printf("stack limit %s\n", ok ? "ok" : "bad");
+
+    // Changing the soft limit must return the old pair and persist until restored.
+    struct rlimit saved, changed, previous, current;
+    ok = getrlimit(RLIMIT_NOFILE, &saved) == 0 && saved.rlim_cur > 1;
+    if (ok) {
+        changed = saved;
+        changed.rlim_cur--;
+        ok = syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &changed, &previous) == 0 &&
+             previous.rlim_cur == saved.rlim_cur && previous.rlim_max == saved.rlim_max &&
+             getrlimit(RLIMIT_NOFILE, &current) == 0 && current.rlim_cur == changed.rlim_cur &&
+             current.rlim_max == saved.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &saved) != 0) ok = 0;
+    }
+    printf("limit update %s\n", ok ? "ok" : "bad");
 
     // bionic finds the main thread's stack in /proc/self/stat and maps.
     pthread_attr_t attr;

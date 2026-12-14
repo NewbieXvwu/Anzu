@@ -10,5 +10,6 @@ clock ok
 page size 16384
 self ok
 stack limit ok
+limit update ok
 main thread stack ok
 cmdline ok
