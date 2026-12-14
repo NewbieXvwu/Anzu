@@ -94,7 +94,9 @@ int main(void) {
               errno == EPERM);
     uint32_t threads = 0;
     check("max threads", ioctl(sm, BINDER_SET_MAX_THREADS, &threads) == 0);
-    struct flat_binder_object ctx = {.flags = FLAT_BINDER_FLAG_TXN_SECURITY_CTX};
+    // The manager takes descriptors, or a call carrying one fails with EPERM.
+    struct flat_binder_object ctx = {
+        .flags = FLAT_BINDER_FLAG_TXN_SECURITY_CTX | FLAT_BINDER_FLAG_ACCEPTS_FDS};
     check("context manager", ioctl(sm, BINDER_SET_CONTEXT_MGR_EXT, &ctx) == 0);
 
     uint32_t enter = BC_ENTER_LOOPER;
@@ -126,7 +128,9 @@ int main(void) {
 
     // The context manager gets it, with the caller's security context and
     // a descriptor of its own for the pipe.
-    check("call arrives", talk(sm, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_SEC_CTX));
+    int arrived = talk(sm, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_SEC_CTX);
+    check("call arrives", arrived);
+    if (!arrived) return 1;
     const char *got_data = (const char *)g.tr.data.ptr.buffer;
     check("data", g.tr.code == 1 && g.tr.data_size == sizeof data &&
                       strcmp(got_data, "ping") == 0);
