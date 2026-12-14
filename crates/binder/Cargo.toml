@@ -1,0 +1,15 @@
+[package]
+name = "anzu-binder"
+description = "Binder without a kernel driver: the /dev/binder protocol that Android's libbinder speaks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anzu-abi.workspace = true
+
+[lints]
+workspace = true
