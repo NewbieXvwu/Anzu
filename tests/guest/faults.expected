@@ -1,12 +1,21 @@
 map: ok
 reading PROT_NONE memory faults: ok
 reading PROT_NONE memory is signal 11 code 2 at its address: ok
+reading PROT_NONE memory sets fault_address and esr_context: ok
 writing PROT_NONE memory faults: ok
 writing PROT_NONE memory is signal 11 code 2 at its address: ok
+writing PROT_NONE memory sets fault_address and esr_context: ok
 reading read-only memory works: ok
 writing read-only memory faults: ok
 writing read-only memory is signal 11 code 2 at its address: ok
+writing read-only memory sets fault_address and esr_context: ok
 reading unmapped memory faults: ok
 reading unmapped memory is signal 11 code 1 at its address: ok
+reading unmapped memory sets fault_address and esr_context: ok
 memory works again once accessible: ok
+alt map: ok
+sigaltstack rejects 2048 below arm64 MINSIGSTKSZ: ok
+sigaltstack accepts SS_AUTODISARM: ok
+SS_AUTODISARM disarms inside handler and rt_sigreturn restores it: ok
+siglongjmp leaves SS_AUTODISARM disarmed: ok
 0 failures

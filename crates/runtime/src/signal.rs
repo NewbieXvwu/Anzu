@@ -629,4 +629,69 @@ mod tests {
         assert_eq!(st.mask, bit(3));
         assert_eq!(st.altstack.flags, SS_DISABLE);
     }
+
+    #[test]
+    fn handler_without_siginfo_keeps_x1_and_x2() {
+        let mut acts = Actions::default();
+        let mut st = Thread::default();
+        acts.0[9] = Action {
+            handler: 0x5000,
+            flags: SA_RESTORER,
+            restorer: 0x6000,
+            mask: 0,
+        };
+        let ctx = sample();
+        let (_, _, h) = st.deliver(&mut acts, &ctx, 10, 0);
+        assert_eq!(h.x[0], 10);
+        assert_eq!((h.x[1], h.x[2]), (ctx.x[1], ctx.x[2]));
+    }
+
+    #[test]
+    fn altstack_autodisarm_disarms_on_deliver() {
+        const SS_AUTODISARM: u32 = 1 << 31;
+        let mut st = Thread {
+            altstack: AltStack {
+                sp: 0x9000_0000,
+                flags: SS_AUTODISARM,
+                size: 0x10000,
+            },
+            ..Thread::default()
+        };
+        let mut acts = Actions::default();
+        acts.0[9] = Action {
+            handler: 1 << 20,
+            flags: SA_ONSTACK,
+            ..Action::default()
+        };
+        let (addrs, saved_stack, _) = st.deliver(&mut acts, &sample(), 10, 0);
+        assert!(addrs.frame > 0x9000_0000 && addrs.frame < 0x9001_0000);
+        assert_eq!(saved_stack.flags, SS_AUTODISARM);
+        assert_eq!(st.altstack.flags, SS_DISABLE);
+        assert_eq!(st.altstack.size, 0);
+    }
+
+    #[test]
+    fn read_ucontext_skips_esr_before_fpsimd() {
+        let ctx = sample();
+        let mut b = [0; FRAME_SIZE];
+        write_frame(
+            &mut b,
+            &ctx,
+            &siginfo_sent(11, 1, 0, 0),
+            0,
+            AltStack::disabled(),
+            0x1234,
+        );
+        // Splice a 16-byte esr_context ahead of fpsimd_context inside __reserved.
+        let res = UC + UC_MCONTEXT + SC_RESERVED;
+        let mut fpsimd = [0u8; FPSIMD_SIZE as usize];
+        fpsimd.copy_from_slice(&b[res..res + FPSIMD_SIZE as usize]);
+        put(&mut b, res, &0x4553_5201u32.to_le_bytes());
+        put(&mut b, res + 4, &16u32.to_le_bytes());
+        put(&mut b, res + 8, &0x9200_0047u64.to_le_bytes());
+        put(&mut b, res + 16, &fpsimd);
+        put(&mut b, res + 16 + FPSIMD_SIZE as usize, &[0; 8]);
+        let (back, _) = read_ucontext(&b[UC..UC + UCONTEXT_SIZE], &Context::default());
+        assert_eq!(back, ctx);
+    }
 }
