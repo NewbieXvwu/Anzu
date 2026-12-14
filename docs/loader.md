@@ -61,13 +61,19 @@ nothing else in the code moves:
   `--tp stub` (the default) they become `b` to a stub that reads or writes
   the guest thread pointer in the host thread's TSD slot whose byte offset
   is in the `tp_tsd_offset` slot.
-- Other system registers that fault on Darwin or belong to Anzu (`CTR_EL0`,
-  the ID registers, `TPIDR2_EL0`, `SVCR`, `TCO`) are to be rewritten as
-  [ISA usage](isa-usage.md#contracts) says; the translator does not do it
-  yet.
+- `mrs` of `CTR_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1` and the named
+  `ID_AA64*_EL1` registers become `b` to a three-instruction stub (`adrp`,
+  `ldr`, `b`) that loads the runtime-filled value from the slot table in
+  `__ANZU_DATA` (`nop` in place when the target is `xzr`). Unimplemented
+  `ID_AA64*_EL1` reads and `mrs` of `TPIDR2_EL0`, `SVCR` and `TCO` become
+  `mov Xt, #0` in place (`nop` for `xzr`). `msr` of `TPIDR2_EL0`, `SVCR`
+  and `TCO`, and immediate `msr` to `SVCRSM`/`SVCRZA`/`SVCRSMZA`
+  (`smstart`/`smstop`) and `TCO`, become `nop`.
 
 The translator checks every instruction it emits and refuses to write an
-image in which a `tpidr_el0` access remains. The runtime refuses to run a
+image in which a `tpidr_el0` access or any of these disallowed
+system-register accesses remains (outside the `tpidr2_el0` accesses it
+just emitted in `--tp sme` mode). The runtime refuses to run a
 `--tp sme` image on a host that fails the SME check.
 
 Both the branch to a stub and its return must fit the signed 26-bit

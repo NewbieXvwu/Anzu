@@ -8,6 +8,8 @@ pub mod a64;
 
 mod fips;
 
+use std::collections::HashSet;
+
 use anzu_elf::insn;
 use anzu_image::{GUEST_OFFSET, Info, PAGE, Segment, TpMode, prot, slot};
 use object::elf;
@@ -26,6 +28,8 @@ pub enum Error {
     /// A `tpidr_el0` access survived rewriting (a bug, or code outside the
     /// scanned ranges).
     TpidrEl0Left(u64),
+    /// A disallowed system-register access survived rewriting.
+    SysregLeft(u64),
     Image(anzu_image::Error),
 }
 
@@ -39,6 +43,12 @@ impl std::fmt::Display for Error {
                 write!(
                     f,
                     "a tpidr_el0 access at image address {a:#x} survived rewriting"
+                )
+            }
+            Error::SysregLeft(a) => {
+                write!(
+                    f,
+                    "a disallowed system-register access at image address {a:#x} survived rewriting"
                 )
             }
             Error::Image(e) => write!(f, "cannot write the image: {e}"),
@@ -60,6 +70,8 @@ pub struct Stats {
     pub svc: u64,
     pub tpidr_reads: u64,
     pub tpidr_writes: u64,
+    pub sysreg_reads: u64,
+    pub sysreg_writes: u64,
     pub stub_bytes: u64,
     /// Whether a BoringSSL FIPS module's expected hash was replaced.
     pub fips_hash: bool,
@@ -129,19 +141,19 @@ struct Island {
     addr: u64,
 }
 
-fn stub_len(w: u32, mode: TpMode) -> u64 {
-    if insn::svc(w).is_some() {
-        24
-    } else if mode == TpMode::Stub && insn::mrs_tpidr_el0(w) != Some(31) {
-        28
-    } else {
-        0
+fn stub_len(kind: Rewrite, mode: TpMode) -> u64 {
+    match kind {
+        Rewrite::Svc => 24,
+        Rewrite::TpidrRead(rt) if mode == TpMode::Stub && rt != a64::XZR => 28,
+        Rewrite::TpidrWrite(_) if mode == TpMode::Stub => 28,
+        Rewrite::SlotRead { rt, .. } if rt != a64::XZR => 12,
+        _ => 0,
     }
 }
 
 fn place(
     guest: &Guest,
-    sites: &[(u64, u32)],
+    sites: &[(u64, Rewrite)],
     mode: TpMode,
     earliest: u64,
     tail: u64,
@@ -295,6 +307,89 @@ impl Stubs {
         self.back(site)?;
         Ok(start)
     }
+
+    /// `mrs xN, <CTR_EL0 | MIDR_EL1 | ... | ID_AA64*>`: load the slot filled
+    /// by the runtime into `rt` and branch back. `rt` is not the zero register.
+    fn sysreg_read(&mut self, site: u64, rt: u32, offset: u64) -> Result<u64, Error> {
+        let start = self.pc();
+        self.load_slot(rt, offset);
+        self.back(site)?;
+        Ok(start)
+    }
+}
+
+/// Slot byte offset in `__ANZU_DATA` for a system register read whose value
+/// comes from the runtime's CPU model.
+const fn sysreg_slot(reg: insn::SysReg) -> Option<u64> {
+    Some(match reg {
+        insn::CTR_EL0 => slot::CTR_EL0,
+        insn::MIDR_EL1 => slot::MIDR_EL1,
+        insn::MPIDR_EL1 => slot::MPIDR_EL1,
+        insn::REVIDR_EL1 => slot::REVIDR_EL1,
+        insn::ID_AA64PFR0_EL1 => slot::ID_AA64PFR0_EL1,
+        insn::ID_AA64PFR1_EL1 => slot::ID_AA64PFR1_EL1,
+        insn::ID_AA64PFR2_EL1 => slot::ID_AA64PFR2_EL1,
+        insn::ID_AA64ZFR0_EL1 => slot::ID_AA64ZFR0_EL1,
+        insn::ID_AA64SMFR0_EL1 => slot::ID_AA64SMFR0_EL1,
+        insn::ID_AA64DFR0_EL1 => slot::ID_AA64DFR0_EL1,
+        insn::ID_AA64DFR1_EL1 => slot::ID_AA64DFR1_EL1,
+        insn::ID_AA64ISAR0_EL1 => slot::ID_AA64ISAR0_EL1,
+        insn::ID_AA64ISAR1_EL1 => slot::ID_AA64ISAR1_EL1,
+        insn::ID_AA64ISAR2_EL1 => slot::ID_AA64ISAR2_EL1,
+        insn::ID_AA64MMFR0_EL1 => slot::ID_AA64MMFR0_EL1,
+        insn::ID_AA64MMFR1_EL1 => slot::ID_AA64MMFR1_EL1,
+        insn::ID_AA64MMFR2_EL1 => slot::ID_AA64MMFR2_EL1,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Rewrite {
+    Svc,
+    TpidrRead(u32),
+    TpidrWrite(u32),
+    /// `mrs Xt, <CTR_EL0 | MIDR_EL1 | MPIDR_EL1 | REVIDR_EL1 | ID_AA64*>`.
+    SlotRead {
+        rt: u32,
+        offset: u64,
+    },
+    /// `mrs Xt, <TPIDR2_EL0 | SVCR | TCO | unimplemented ID_AA64*>`.
+    ZeroRead(u32),
+    /// `msr <TPIDR2_EL0 | SVCR | TCO>, Xt` or `smstart`/`smstop`/`msr tco, #imm`.
+    Nop,
+}
+
+fn classify(w: u32) -> Option<Rewrite> {
+    if insn::svc(w).is_some() {
+        return Some(Rewrite::Svc);
+    }
+    if let Some((reg, rt)) = insn::mrs(w) {
+        let rt = u32::from(rt);
+        if reg == insn::TPIDR_EL0 {
+            return Some(Rewrite::TpidrRead(rt));
+        }
+        if let Some(offset) = sysreg_slot(reg) {
+            return Some(Rewrite::SlotRead { rt, offset });
+        }
+        if matches!(reg, insn::TPIDR2_EL0 | insn::SVCR | insn::TCO) || reg.is_id_aa64() {
+            return Some(Rewrite::ZeroRead(rt));
+        }
+        return None;
+    }
+    if let Some((reg, rt)) = insn::msr(w) {
+        let rt = u32::from(rt);
+        if reg == insn::TPIDR_EL0 {
+            return Some(Rewrite::TpidrWrite(rt));
+        }
+        if matches!(reg, insn::TPIDR2_EL0 | insn::SVCR | insn::TCO) {
+            return Some(Rewrite::Nop);
+        }
+        return None;
+    }
+    if insn::msr_pstate_imm(w).is_some() {
+        return Some(Rewrite::Nop);
+    }
+    None
 }
 
 /// Size of an ELF64 program header.
@@ -353,7 +448,7 @@ pub struct Scan {
 }
 
 fn candidate(w: u32) -> bool {
-    insn::svc(w).is_some() || a64::is_tpidr_el0_access(w)
+    classify(w).is_some()
 }
 
 /// Decode integer, sign-extending and SIMD literal loads. PRFM has no data.
@@ -631,11 +726,9 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         let mut v = start;
         while v + 4 <= start + size {
             if let Some(w) = guest.word(v)
-                && (insn::svc(w).is_some()
-                    || insn::mrs_tpidr_el0(w).is_some()
-                    || insn::msr_tpidr_el0(w).is_some())
+                && let Some(kind) = classify(w)
             {
-                sites.push((v, w));
+                sites.push((v, kind));
             }
             v += 4;
         }
@@ -681,39 +774,65 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         slots: stubs_base + stub_size,
         words: Vec::new(),
     };
-
     let mut stats = Stats::default();
-    for &(v, w) in &sites {
+    let mut sme_tp_sites = HashSet::new();
+    for &(v, kind) in &sites {
         let site = guest.image_addr(v);
-        let target = if insn::svc(w).is_some() {
-            stats.svc += 1;
-            Some(stubs.svc(site)?)
-        } else if let Some(rt) = insn::mrs_tpidr_el0(w) {
-            stats.tpidr_reads += 1;
-            let rt = u32::from(rt);
-            match tp_mode {
-                TpMode::Sme => {
-                    guest.set_word(v, a64::mrs_tpidr2_el0(rt));
-                    None
+        let target = match kind {
+            Rewrite::Svc => {
+                stats.svc += 1;
+                Some(stubs.svc(site)?)
+            }
+            Rewrite::TpidrRead(rt) => {
+                stats.tpidr_reads += 1;
+                match tp_mode {
+                    TpMode::Sme => {
+                        guest.set_word(v, a64::mrs_tpidr2_el0(rt));
+                        sme_tp_sites.insert(v);
+                        None
+                    }
+                    TpMode::Stub if rt == a64::XZR => {
+                        guest.set_word(v, a64::NOP);
+                        None
+                    }
+                    TpMode::Stub => Some(stubs.tp_read(site, rt)?),
                 }
-                TpMode::Stub if rt == a64::XZR => {
+            }
+            Rewrite::TpidrWrite(rt) => {
+                stats.tpidr_writes += 1;
+                match tp_mode {
+                    TpMode::Sme => {
+                        guest.set_word(v, a64::msr_tpidr2_el0(rt));
+                        sme_tp_sites.insert(v);
+                        None
+                    }
+                    TpMode::Stub => Some(stubs.tp_write(site, rt)?),
+                }
+            }
+            Rewrite::SlotRead { rt, offset } => {
+                stats.sysreg_reads += 1;
+                if rt == a64::XZR {
                     guest.set_word(v, a64::NOP);
                     None
+                } else {
+                    Some(stubs.sysreg_read(site, rt, offset)?)
                 }
-                TpMode::Stub => Some(stubs.tp_read(site, rt)?),
             }
-        } else if let Some(rt) = insn::msr_tpidr_el0(w) {
-            stats.tpidr_writes += 1;
-            let rt = u32::from(rt);
-            match tp_mode {
-                TpMode::Sme => {
-                    guest.set_word(v, a64::msr_tpidr2_el0(rt));
-                    None
-                }
-                TpMode::Stub => Some(stubs.tp_write(site, rt)?),
+            Rewrite::ZeroRead(rt) => {
+                stats.sysreg_reads += 1;
+                let replacement = if rt == a64::XZR {
+                    a64::NOP
+                } else {
+                    a64::movz_zero(rt)
+                };
+                guest.set_word(v, replacement);
+                None
             }
-        } else {
-            unreachable!()
+            Rewrite::Nop => {
+                stats.sysreg_writes += 1;
+                guest.set_word(v, a64::NOP);
+                None
+            }
         };
         if let Some(target) = target {
             scan.max_distance = scan.max_distance.max(site.abs_diff(target));
@@ -722,26 +841,37 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         }
     }
     stats.stub_bytes = 4 * stubs.words.len() as u64;
-
-    // The check: no instruction the image will execute reads or writes
-    // tpidr_el0.
+    // The check: no instruction the image will execute accesses tpidr_el0 or
+    // any rewritten system register (except tpidr2_el0 at sites just rewritten
+    // from tpidr_el0 in `--tp sme` mode).
+    let is_disallowed_sysreg = |w: u32| {
+        matches!(
+            classify(w),
+            Some(Rewrite::SlotRead { .. } | Rewrite::ZeroRead(_) | Rewrite::Nop)
+        )
+    };
     for &(start, size) in &code {
         let mut v = start;
         while v + 4 <= start + size {
-            if guest.word(v).is_some_and(a64::is_tpidr_el0_access) {
-                return Err(Error::TpidrEl0Left(guest.image_addr(v)));
+            if let Some(w) = guest.word(v) {
+                if a64::is_tpidr_el0_access(w) {
+                    return Err(Error::TpidrEl0Left(guest.image_addr(v)));
+                }
+                if is_disallowed_sysreg(w) && !sme_tp_sites.contains(&v) {
+                    return Err(Error::SysregLeft(guest.image_addr(v)));
+                }
             }
             v += 4;
         }
     }
-    if let Some(i) = stubs
-        .words
-        .iter()
-        .position(|&w| a64::is_tpidr_el0_access(w))
-    {
-        return Err(Error::TpidrEl0Left(stubs_base + 4 * i as u64));
+    for (i, &w) in stubs.words.iter().enumerate() {
+        if a64::is_tpidr_el0_access(w) {
+            return Err(Error::TpidrEl0Left(stubs_base + 4 * i as u64));
+        }
+        if is_disallowed_sysreg(w) {
+            return Err(Error::SysregLeft(stubs_base + 4 * i as u64));
+        }
     }
-
     // The guest ELF is the original file with code rewritten, then the stub
     // segment and the slot segment, each on its own file page. Its header
     // points at the moved program header table, in the image too.
@@ -1008,6 +1138,8 @@ mod tests {
                 svc: 1,
                 tpidr_reads: 2,
                 tpidr_writes: 1,
+                sysreg_reads: 0,
+                sysreg_writes: 0,
                 stub_bytes: 4 * (6 + 7 + 7),
                 fips_hash: false,
             }
@@ -1411,5 +1543,120 @@ mod tests {
             translate(&elf, TpMode::Stub),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    /// Rewrites CTR_EL0, MIDR/MPIDR/REVIDR, ID_AA64*, TPIDR2_EL0, SVCR, TCO,
+    /// smstart/smstop and msr TCO,#imm in both `--tp stub` and `--tp sme`
+    /// modes, including `xzr` targets, while leaving allowed registers alone.
+    #[test]
+    fn rewrites_sysregs_in_both_tp_modes() {
+        const SYSREG_CODE: [u32; 22] = [
+            0xd53b_0020, //  0: mrs x0, ctr_el0
+            0xd53b_003f, //  1: mrs xzr, ctr_el0
+            0xd538_0001, //  2: mrs x1, midr_el1
+            0xd538_00a2, //  3: mrs x2, mpidr_el1
+            0xd538_00c3, //  4: mrs x3, revidr_el1
+            0xd538_0404, //  5: mrs x4, id_aa64pfr0_el1
+            0xd538_04a5, //  6: mrs x5, id_aa64smfr0_el1
+            0xd538_0606, //  7: mrs x6, id_aa64isar0_el1
+            0xd538_0747, //  8: mrs x7, id_aa64mmfr2_el1
+            0xd538_077f, //  9: mrs xzr, id_aa64mmfr3_el1 (unimplemented ID_AA64*)
+            0xd538_0768, // 10: mrs x8, id_aa64mmfr3_el1 (unimplemented ID_AA64*)
+            0xd53b_d0a9, // 11: mrs x9, tpidr2_el0
+            0xd53b_d0bf, // 12: mrs xzr, tpidr2_el0
+            0xd51b_d0aa, // 13: msr tpidr2_el0, x10
+            0xd53b_424b, // 14: mrs x11, svcr
+            0xd51b_424c, // 15: msr svcr, x12
+            0xd53b_42ed, // 16: mrs x13, tco
+            0xd51b_42ee, // 17: msr tco, x14
+            0xd503_437f, // 18: smstart sm
+            0xd503_467f, // 19: smstop
+            0xd503_409f, // 20: msr tco, #0
+            0xd53b_e040, // 21: mrs x0, cntvct_el0 (left untouched)
+        ];
+
+        for mode in [TpMode::Stub, TpMode::Sme] {
+            let t = translate(&exec_with_code(&SYSREG_CODE), mode).unwrap();
+            assert_eq!(t.stats.sysreg_reads, 15);
+            assert_eq!(t.stats.sysreg_writes, 6);
+            assert_eq!(t.stats.stub_bytes, 8 * 12);
+
+            let image = anzu_image::read(&t.image).unwrap();
+            let text = &image.segments[0];
+            let stubs = image
+                .segments
+                .iter()
+                .find(|s| s.name == "__ANZU_STUBS")
+                .unwrap();
+            let out = words_at(&t.image, text.fileoff + CODE_AT, SYSREG_CODE.len());
+            let stub_words = words_at(&t.image, stubs.fileoff, (t.stats.stub_bytes / 4) as usize);
+            let site = |i: u64| text.vmaddr + CODE_AT + 4 * i;
+
+            let expected_slots: [(usize, u32, u64); 8] = [
+                (0, 0, slot::CTR_EL0),
+                (2, 1, slot::MIDR_EL1),
+                (3, 2, slot::MPIDR_EL1),
+                (4, 3, slot::REVIDR_EL1),
+                (5, 4, slot::ID_AA64PFR0_EL1),
+                (6, 5, slot::ID_AA64SMFR0_EL1),
+                (7, 6, slot::ID_AA64ISAR0_EL1),
+                (8, 7, slot::ID_AA64MMFR2_EL1),
+            ];
+            for (stub_idx, &(code_idx, rt, slot_off)) in expected_slots.iter().enumerate() {
+                let stub_addr = stubs.vmaddr + (stub_idx as u64) * 12;
+                assert_eq!(
+                    branch_target(site(code_idx as u64), out[code_idx]),
+                    stub_addr
+                );
+                let w = &stub_words[stub_idx * 3..stub_idx * 3 + 3];
+                assert_eq!(
+                    w[0],
+                    a64::adrp(rt, stub_addr, t.info.slots + slot_off).unwrap()
+                );
+                assert_eq!(
+                    w[1],
+                    a64::ldr_imm(rt, rt, (t.info.slots + slot_off) & 0xfff)
+                );
+                assert_eq!(
+                    branch_target(stub_addr + 8, w[2]),
+                    site(code_idx as u64 + 1)
+                );
+            }
+
+            // xzr reads become NOP in place.
+            assert_eq!(out[1], a64::NOP);
+            assert_eq!(out[9], a64::NOP);
+            assert_eq!(out[12], a64::NOP);
+            // Unimplemented ID_AA64*, TPIDR2_EL0, SVCR, TCO reads become `mov Xt, #0`.
+            assert_eq!(out[10], a64::movz_zero(8));
+            assert_eq!(out[11], a64::movz_zero(9));
+            assert_eq!(out[14], a64::movz_zero(11));
+            assert_eq!(out[16], a64::movz_zero(13));
+            // Writes and immediate PSTATE ops become NOP.
+            for idx in [13, 15, 17, 18, 19, 20] {
+                assert_eq!(out[idx], a64::NOP, "index {idx} in mode {mode:?}");
+            }
+            // Allowed system register read stays untouched.
+            assert_eq!(out[21], SYSREG_CODE[21]);
+        }
+    }
+
+    /// In `--tp sme` mode, guest `tpidr_el0` becomes `tpidr2_el0` while the
+    /// guest's own `tpidr2_el0` accesses are still zeroed/nopped out.
+    #[test]
+    fn sme_mode_separates_tpidr_el0_from_guest_tpidr2_el0() {
+        const MIXED: [u32; 4] = [
+            0xd53b_d041, // mrs x1, tpidr_el0   -> mrs x1, tpidr2_el0
+            0xd51b_d042, // msr tpidr_el0, x2   -> msr tpidr2_el0, x2
+            0xd53b_d0a3, // mrs x3, tpidr2_el0  -> mov x3, #0
+            0xd51b_d0a4, // msr tpidr2_el0, x4  -> nop
+        ];
+        let t = translate(&exec_with_code(&MIXED), TpMode::Sme).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let out = words_at(&t.image, image.segments[0].fileoff + CODE_AT, 4);
+        assert_eq!(out[0], a64::mrs_tpidr2_el0(1));
+        assert_eq!(out[1], a64::msr_tpidr2_el0(2));
+        assert_eq!(out[2], a64::movz_zero(3));
+        assert_eq!(out[3], a64::NOP);
     }
 }

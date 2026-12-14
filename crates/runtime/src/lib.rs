@@ -10,6 +10,7 @@
 //! Apple hosts.
 
 pub mod attrs;
+pub mod cgroupfs;
 pub mod cmsg;
 pub mod cpu;
 pub mod cred;
@@ -20,6 +21,7 @@ pub mod fdtable;
 pub mod futex;
 pub mod inotify;
 pub mod mm;
+pub mod netlink;
 pub mod pidfd;
 pub mod procfs;
 pub mod profile;
