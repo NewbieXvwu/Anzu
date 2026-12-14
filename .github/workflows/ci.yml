@@ -102,6 +102,7 @@ jobs:
           sudo apt-get install -y -qq e2fsprogs erofs-utils
           tools/fetch-system-image.py --source aosp --apex all --product --out work/images/survey
       - name: Translate every arm64 executable and library
+        shell: bash
         run: |
           cargo run --release -p anzu-cli -- translate --tree work/images/survey/rootfs --survey | tee "$RUNNER_TEMP/survey"
           echo "Largest libraries by file size"
