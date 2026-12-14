@@ -9,6 +9,7 @@
 
 use crate::mm::{Backing, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::signal::{SigInfo, sig, siginfo};
+use crate::uffd::Page;
 
 // Linux si_code values (asm-generic/siginfo.h).
 const SEGV_MAPERR: i32 = 1;
@@ -68,14 +69,40 @@ pub(super) fn classify(
     file.then(|| siginfo(sig::SIGBUS, BUS_ADRERR, [addr, 0, 0]))
 }
 
-/// [`classify`] against the calling process's mappings. Only for faults in
-/// guest code, which holds no runtime lock.
-pub(super) fn guest_fault(addr: u64, esr: u32) -> Option<SigInfo> {
-    let maps = super::vm::maps();
-    let region = maps
+/// What becomes of a fault in guest code.
+pub(super) enum Fault {
+    /// Deliver this Linux signal.
+    Signal(SigInfo),
+    /// A userfaultfd page that is filled now, or was being filled and the
+    /// fault waited: run the instruction again.
+    Retry,
+    /// Report what the host reported.
+    Host,
+}
+
+/// [`classify`] against the calling process's mappings, after
+/// userfaultfd: a permitted access to a registered page that is missing
+/// raises `SIGBUS` with `BUS_ADRERR`, as `UFFD_FEATURE_SIGBUS` does. Only
+/// for faults in guest code, which holds no runtime lock.
+pub(super) fn guest_fault(addr: u64, esr: u32) -> Fault {
+    let region = super::vm::maps()
         .find(addr)
         .map(|(_, r)| (r.prot, matches!(r.backing, Backing::File { .. })));
-    classify(addr, access(esr), region)
+    let access = access(esr);
+    if let (Some((prot, false)), Some(a)) = (region, access)
+        && allows(prot, a)
+    {
+        let registry = &super::task::process().uffd.registry;
+        match registry.state(addr) {
+            Page::Missing => return Fault::Signal(siginfo(sig::SIGBUS, BUS_ADRERR, [addr, 0, 0])),
+            Page::Installing | Page::Present => {
+                registry.wait(addr);
+                return Fault::Retry;
+            }
+            Page::Unregistered => {}
+        }
+    }
+    classify(addr, access, region).map_or(Fault::Host, Fault::Signal)
 }
 
 #[cfg(test)]

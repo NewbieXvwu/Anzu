@@ -32,6 +32,7 @@ use anzu_abi::errno::*;
 use anzu_abi::nr;
 
 use super::entry::{self, Frame};
+use super::fault::Fault;
 use super::task;
 use crate::signal::*;
 
@@ -486,12 +487,15 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     }
     let Some(s) = to_linux(d as u32) else { return };
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
-    let fault = (synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS))
-        .then(|| super::fault::guest_fault(info.si_addr as u64, mc.__es.__esr))
-        .flatten();
+    let fault = if synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS) {
+        super::fault::guest_fault(info.si_addr as u64, mc.__es.__esr)
+    } else {
+        Fault::Host
+    };
     let (s, linfo) = match fault {
-        Some(i) => (u32::from_le_bytes(i[0..4].try_into().unwrap()), i),
-        None => (s, linux_info(s, info)),
+        Fault::Signal(i) => (u32::from_le_bytes(i[0..4].try_into().unwrap()), i),
+        Fault::Retry => return,
+        Fault::Host => (s, linux_info(s, info)),
     };
     if synchronous {
         let deliverable = in_guest && actions().get(s).catches() && thread().mask & bit(s) == 0;

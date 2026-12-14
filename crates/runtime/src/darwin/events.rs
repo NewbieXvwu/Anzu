@@ -191,6 +191,7 @@ pub(super) fn read(f: &File, buf: u64, len: u64) -> Option<i64> {
         Object::TimerFd(t) => result(interruptible(|w| t.read(b, Some(w)))),
         Object::Epoll(_) => -EINVAL,
         Object::PropSock(p) => result(p.recv(b)),
+        Object::Userfaultfd(u) => super::uffd::read(u, len),
     })
 }
 
@@ -200,7 +201,7 @@ pub(super) fn write(f: &File, buf: u64, len: u64) -> Option<i64> {
     let b = unsafe { std::slice::from_raw_parts(buf as *const u8, len as usize) };
     Some(match f.object.as_ref()? {
         Object::EventFd(e) => result(interruptible(|w| e.write(b, Some(w)))),
-        Object::TimerFd(_) | Object::Epoll(_) => -EINVAL,
+        Object::TimerFd(_) | Object::Epoll(_) | Object::Userfaultfd(_) => -EINVAL,
         Object::PropSock(p) => result(p.send(b)),
     })
 }
@@ -210,6 +211,7 @@ pub(super) fn set_nonblock(f: &File, on: bool) {
     match &f.object {
         Some(Object::EventFd(e)) => e.set_nonblock(on),
         Some(Object::TimerFd(t)) => t.set_nonblock(on),
+        Some(Object::Userfaultfd(u)) => u.set_nonblock(on),
         _ => {}
     }
 }
