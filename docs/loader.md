@@ -91,6 +91,11 @@ executable pages from signed images.
   guest's `/` and runs the image of guest path `PATH`. A path resolves inside the root, absolute symbolic links included,
   and a translated file in `OUT/elf` shadows the original. `/dev/null`,
   `/dev/zero`, `/dev/random` and `/dev/urandom` are the host's.
+  `/dev/binder` is the runtime's binder device and `/dev/kmsg`, opened for
+  writing, the runtime's standard error. The runtime also serves
+  `/proc/self` (and a process's own `/proc/<pid>`), `attr/current` with
+  the default SELinux context, `/proc/sys/kernel/random/boot_id`, and a
+  permissive `/sys/fs/selinux` (`status`, `enforce`, `deny_unknown`).
 - **Mapping.** A guest `mmap` of a translated ELF at the file offset of an
   executable segment maps that segment of its image instead, after
   registering the image's signature; every other mapping comes from the
@@ -138,4 +143,4 @@ executable pages from signed images.
   epoll, with waits ended by another thread, a timer and a signal;
   `commands.list` runs `sh` pipelines, command substitution, `trap`,
   background jobs and a `#!` script; `services.list` (macOS only) starts
-  the image's `servicemanager` and asks it for its services with `service`.
+  the image's `servicemanager`, which becomes the binder context manager.
