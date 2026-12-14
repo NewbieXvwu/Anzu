@@ -7,7 +7,7 @@
 //! - `anzu translate [--tp stub|sme] ELF -o IMAGE [--elf GUEST]` translates
 //!   an ELF file into an Anzu image and, with `--elf`, writes the ELF file
 //!   the guest sees in its place (`docs/loader.md`).
-//! - `anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]`
+//! - `anzu translate [--tp stub|sme] --tree ROOT (-o OUT | --survey) [PATH...]`
 //!   translates every arm64 program and library under ROOT (or under the
 //!   given paths inside it) into `OUT/elf/PATH` and `OUT/image/PATH.anzu`.
 //! - `anzu run [--root DIR [--translated OUT]] [--uid N] [--gid N]
@@ -31,7 +31,7 @@ use anzu_elf::{ElfReport, Linkage};
 
 const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...
        anzu translate [--tp stub|sme] ELF -o IMAGE [--elf GUEST]
-       anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]
+       anzu translate [--tp stub|sme] --tree ROOT (-o OUT | --survey) [PATH...]
        anzu run [--root DIR [--translated OUT]] [--uid N] [--gid N] [--strace]
                 IMAGE [ARGS...]
        anzu props ROOT [-o DIR] [NAME...]";
@@ -113,6 +113,7 @@ fn props(args: &[String]) -> Result<(), String> {
 fn translate(args: &[String]) -> Result<(), String> {
     let mut tp = anzu_image::TpMode::Stub;
     let mut tree = None;
+    let mut survey = false;
     let mut output = None;
     let mut guest_elf = None;
     let mut paths = Vec::new();
@@ -128,15 +129,22 @@ fn translate(args: &[String]) -> Result<(), String> {
             }
             "-o" => output = Some(PathBuf::from(it.next().ok_or("-o wants a path")?)),
             "--elf" => guest_elf = Some(PathBuf::from(it.next().ok_or("--elf wants a path")?)),
+            "--survey" => survey = true,
             "--tree" => tree = Some(PathBuf::from(it.next().ok_or("--tree wants a directory")?)),
             _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}")),
             _ => paths.push(PathBuf::from(a)),
         }
     }
-    let output = output.ok_or(USAGE)?;
     if let Some(root) = tree {
-        return translate_tree(tp, &root, &paths, &output);
+        if survey == output.is_some() {
+            return Err(USAGE.into());
+        }
+        return translate_tree(tp, &root, &paths, output.as_deref());
     }
+    if survey {
+        return Err(USAGE.into());
+    }
+    let output = output.ok_or(USAGE)?;
     let [input] = paths.as_slice() else {
         return Err(USAGE.into());
     };
@@ -147,6 +155,7 @@ fn translate(args: &[String]) -> Result<(), String> {
     if let Some(path) = guest_elf {
         std::fs::write(&path, &t.elf).map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    report(input, data.len(), &t);
     eprintln!(
         "{}: {} svc, {} tpidr_el0 reads, {} writes; {} bytes of stubs{}",
         input.display(),
@@ -163,6 +172,24 @@ fn translate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn report(path: &Path, bytes: usize, t: &anzu_translate::Translation) {
+    let s = &t.scan;
+    let rewritten = t.stats.svc + t.stats.tpidr_reads + t.stats.tpidr_writes;
+    let left = s.metadata + s.mapped_data + s.literal + s.unknown;
+    let first = s
+        .first_distance
+        .map_or_else(|| "-".to_owned(), |n| n.to_string());
+    println!(
+        "{} bytes={bytes} rewritten={rewritten} left={left} metadata={} mapped_data={} literal={} unknown={} first_distance={first} max_distance={}",
+        path.display(),
+        s.metadata,
+        s.mapped_data,
+        s.literal,
+        s.unknown,
+        s.max_distance
+    );
+}
+
 /// Whether `data` starts like an arm64 ELF program or shared library.
 fn is_arm64_elf(data: &[u8]) -> bool {
     data.len() >= 20
@@ -173,11 +200,20 @@ fn is_arm64_elf(data: &[u8]) -> bool {
         && u16::from_le_bytes([data[18], data[19]]) == 183
 }
 
+/// Match the unpacked APEX directory directly below the image's apex root.
+fn legacy_vndk(rel: &Path) -> Option<&str> {
+    let mut path = rel.strip_prefix("apex").ok()?.iter();
+    let name = path.next()?.to_str()?;
+    let version = name.strip_prefix("com.android.vndk.v")?;
+    (path.next().is_some() && !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(name)
+}
+
 fn translate_tree(
     tp: anzu_image::TpMode,
     root: &Path,
     paths: &[PathBuf],
-    output: &Path,
+    output: Option<&Path>,
 ) -> Result<(), String> {
     let mut files = Vec::new();
     let starts: Vec<PathBuf> = if paths.is_empty() {
@@ -192,6 +228,7 @@ fn translate_tree(
         collect(start, &mut files).map_err(|e| format!("{}: {e}", start.display()))?;
     }
     files.sort();
+    let mut skipped = BTreeMap::<&str, u64>::new();
     let (mut done, mut failed, mut fips) = (0u64, 0u64, 0u64);
     for file in &files {
         let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -199,6 +236,10 @@ fn translate_tree(
             continue;
         }
         let rel = file.strip_prefix(root).expect("collected under the root");
+        if let Some(apex) = legacy_vndk(rel) {
+            *skipped.entry(apex).or_default() += 1;
+            continue;
+        }
         let t = match anzu_translate::translate(&data, tp) {
             Ok(t) => t,
             Err(e) => {
@@ -206,6 +247,12 @@ fn translate_tree(
                 failed += 1;
                 continue;
             }
+        };
+        done += 1;
+        fips += u64::from(t.stats.fips_hash);
+        let Some(output) = output else {
+            report(rel, data.len(), &t);
+            continue;
         };
         let elf = output.join("elf").join(rel);
         let mut image = output.join("image").join(rel).into_os_string();
@@ -223,10 +270,14 @@ fn translate_tree(
             .permissions();
         let elf = output.join("elf").join(rel);
         std::fs::set_permissions(&elf, perms).map_err(|e| format!("{}: {e}", elf.display()))?;
-        done += 1;
-        fips += u64::from(t.stats.fips_hash);
     }
-    eprintln!("{done} files translated ({fips} FIPS module hashes replaced), {failed} failed");
+    let legacy = skipped.values().sum::<u64>();
+    for (name, count) in skipped {
+        eprintln!("/apex/{name}: {count} legacy VNDK skipped");
+    }
+    eprintln!(
+        "{done} files translated ({fips} FIPS module hashes replaced), {legacy} legacy VNDK skipped, {failed} failed"
+    );
     if failed > 0 {
         return Err(format!("{failed} files could not be translated"));
     }
