@@ -87,6 +87,7 @@ dependencies = [
  "anzu-abi",
  "anzu-binder",
  "anzu-image",
+ "anzu-interp",
  "anzu-props",
  "libc",
  "mach2",

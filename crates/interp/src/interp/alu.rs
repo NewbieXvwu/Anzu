@@ -301,8 +301,30 @@ impl Aarch64Interp {
                 let opcode = (instr >> 10) & 0x3f;
                 if (instr >> 30) & 1 == 1 {
                     // Data-processing (1 source).
+                    if rm == 1 {
+                        // FEAT_PAuth 1-source instructions (`sf=1, opcode2=00001`):
+                        // PAC*/AUT* are identity with keys disabled; XPACI/XPACD
+                        // strip PAC bits regardless of key enable state.
+                        if !sf {
+                            return Step::Illegal;
+                        }
+                        match opcode {
+                            // PACIA/PACIB/PACDA/PACDB/AUTIA/AUTIB/AUTDA/AUTDB Xd, Xn|SP
+                            0b000000..=0b000111 => return Step::Next,
+                            // PACIZA/PACIZB/PACDZA/PACDZB/AUTIZA/AUTIZB/AUTDZA/AUTDZB Xd
+                            0b001000..=0b001111 if rn == 31 => return Step::Next,
+                            // XPACI / XPACD Xd
+                            0b010000 | 0b010001 if rn == 31 => {
+                                let data = opcode == 0b010001;
+                                let v = super::strip_pac(self.read_x(rd), data);
+                                self.write_x(rd, v);
+                                return Step::Next;
+                            }
+                            _ => return Step::Illegal,
+                        }
+                    }
                     if rm != 0 {
-                        return Step::Illegal; // opcode2: PAuth
+                        return Step::Illegal;
                     }
                     let width = if sf { 64 } else { 32 };
                     let x = mask_sf(self.read_x(rn), sf);
@@ -326,6 +348,10 @@ impl Aarch64Interp {
                         0b000010 => udiv(a, b, sf),
                         0b000011 => sdiv(a, b, sf),
                         0b001000..=0b001011 => shift_reg(a, opcode & 3, (b % width) as u32, sf),
+                        // PACGA Xd, Xn, Xm|SP (sf=1, opcode=001100): keys are
+                        // unadvertised; write 0 (preserving the architectural
+                        // zero low 32 bits).
+                        0b001100 if sf => 0,
                         0b010000..=0b010111 => {
                             // CRC32{B,H,W,X} / CRC32C{B,H,W,X}: only the X
                             // form takes sf=1.

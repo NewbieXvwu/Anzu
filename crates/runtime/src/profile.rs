@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use crate::cpu::{CpuModel, Features, HostCpu, INTERP_FEATURES};
+use crate::cpu::{CpuModel, Features, HostCpu, from_interp_features};
 
 /// Built-in base CPU feature profiles.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -133,8 +133,8 @@ const FEATURE_ALIASES: &[(&str, Features)] = &[
     ("asimd", Features::ASIMD),
     ("neon", Features::ASIMD),
     ("fp16", Features::FEAT_FP16),
-    ("fphp", Features::FEAT_FP16),
-    ("asimdhp", Features::FEAT_FP16),
+    ("fphp", Features::FEAT_FPHP),
+    ("asimdhp", Features::FEAT_ASIMDHP),
     ("aes", Features::FEAT_AES),
     ("pmull", Features::FEAT_PMULL),
     ("sha1", Features::FEAT_SHA1),
@@ -596,7 +596,12 @@ impl ProfilePolicy {
         table: ProfileTable,
         override_profile: Option<Profile>,
     ) -> Self {
-        Self::new(host, INTERP_FEATURES, table, override_profile)
+        Self::new(
+            host,
+            from_interp_features(anzu_interp::INTERP_FEATURES),
+            table,
+            override_profile,
+        )
     }
 
     /// Returns the active [`Profile`] for a process start (respecting
@@ -703,7 +708,7 @@ mod tests {
 
     fn fixed_m5_host() -> HostCpu {
         HostCpu {
-            features: INTERP_FEATURES
+            features: from_interp_features(anzu_interp::INTERP_FEATURES)
                 .union(Features::FEAT_PAUTH)
                 .union(Features::FEAT_SSBS)
                 .union(Features::FEAT_BTI)
@@ -786,7 +791,8 @@ mod tests {
     fn custom_profile_adds_and_removes_features() {
         let host = fixed_m5_host();
         // Start from default with an interpreter missing I8MM, then add +i8mm and remove -bf16.
-        let interp_no_i8mm = INTERP_FEATURES.difference(Features::FEAT_I8MM);
+        let interp_no_i8mm =
+            from_interp_features(anzu_interp::INTERP_FEATURES).difference(Features::FEAT_I8MM);
         let p = Profile::parse("default +i8mm -bf16").unwrap();
         let m = CpuModel::with_profile(host, interp_no_i8mm, &p).unwrap();
         assert_ne!(m.hwcap2() & HWCAP2_I8MM, 0);
