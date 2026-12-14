@@ -44,10 +44,9 @@ impl File {
     }
 }
 
-static TABLE: Mutex<Option<FdTable<Arc<File>>>> = Mutex::new(None);
-
+/// The calling process's descriptor table.
 fn with<R>(f: impl FnOnce(&mut FdTable<Arc<File>>) -> R) -> R {
-    f(TABLE.lock().unwrap().get_or_insert_with(FdTable::default))
+    f(&mut super::task::process().files.lock().unwrap())
 }
 
 fn set_host_cloexec(fd: RawFd, on: bool) {
@@ -68,7 +67,7 @@ pub fn init() -> Result<(), String> {
                 .map_err(|e| format!("errno {e}"))?;
         }
     }
-    *TABLE.lock().unwrap() = Some(t);
+    *super::task::process().files.lock().unwrap() = t;
     Ok(())
 }
 

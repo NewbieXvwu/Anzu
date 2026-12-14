@@ -2,9 +2,11 @@
 
 Every guest process and thread of one Android system lives inside one host
 process, on macOS and on iOS alike, since iOS gives an app neither `fork` nor
-a second process. Threads, per-thread state and in-process `execve` are
-implemented; per-process state and `fork` follow in the order below. Until
-then a guest `fork` on macOS is a host `fork`.
+a second process. Threads, in-process `execve` and the split between
+per-thread and per-process state (`Task` and `Process` in
+`crates/runtime/src/darwin/task.rs`) are implemented; `fork` follows in the
+order below. Until then a guest `fork` on macOS is a host `fork`, and there
+is one `Process`.
 
 ## Costs
 
@@ -89,8 +91,8 @@ The runtime records what the guest maps (`crates/runtime/src/mm.rs`): each
 range's protection, whether it is shared, and the file or name behind it,
 split and joined as Linux splits and joins its areas. Fork emulation saves
 the private writable ranges it lists, and `execve` unmaps what it lists.
-The runtime's own memory, such as host thread stacks, is not in it. Until
-`Process` exists there is one record.
+The runtime's own memory, such as host thread stacks, is not in it. Each
+`Process` has its own record.
 
 ## Credentials
 

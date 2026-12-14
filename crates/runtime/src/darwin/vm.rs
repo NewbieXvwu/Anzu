@@ -3,7 +3,7 @@
 //! Darwin has no POSIX call for.
 
 use std::os::fd::RawFd;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 use crate::mm::{Backing, Maps, PROT_EXEC, PROT_READ, PROT_WRITE, Region};
 use anzu_abi::errno::{EINVAL, ENOMEM};
@@ -92,13 +92,14 @@ pub fn move_pages(old: u64, old_len: u64, new_len: u64, to: Option<u64>) -> i64 
 /// The guest page size.
 pub(super) const PAGE: u64 = 0x4000;
 
-static MAPS: Mutex<Maps> = Mutex::new(Maps::new());
-
 /// The record of the guest's mappings. Callers hold it across the host
 /// call that changes a mapping, so that the record follows the host in the
 /// same order.
 pub(super) fn maps() -> MutexGuard<'static, Maps> {
-    MAPS.lock().unwrap_or_else(|e| e.into_inner())
+    super::task::process()
+        .maps
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Unmaps every mapping of the guest, for `execve`.

@@ -2,25 +2,24 @@
 //! The guest's credentials on Darwin: the system calls that read and change
 //! them, kept in the runtime ([`crate::cred`]) rather than the host's.
 
-use std::sync::Mutex;
-
 use anzu_abi::errno::{EFAULT, EINVAL, EPERM, ESRCH};
 use anzu_abi::nr;
 
 use crate::cred::{CAP_LAST_CAP, Creds, NGROUPS_MAX, SECBIT_KEEP_CAPS};
 
-static CREDS: Mutex<Option<Creds>> = Mutex::new(None);
-
 /// Starts the process with `creds`, or with the host's real ids.
 pub(super) fn init(creds: Option<Creds>) {
     // SAFETY: plain id calls.
     let creds = creds.unwrap_or_else(|| unsafe { Creds::new(libc::getuid(), libc::getgid()) });
-    *CREDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(creds);
+    with(|c| *c = creds);
 }
 
 pub(super) fn with<R>(f: impl FnOnce(&mut Creds) -> R) -> R {
-    let mut c = CREDS.lock().unwrap_or_else(|e| e.into_inner());
-    f(c.get_or_insert_with(|| Creds::new(0, 0)))
+    let mut c = super::task::process()
+        .creds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f(&mut c)
 }
 
 fn result(r: Result<(), i64>) -> i64 {
