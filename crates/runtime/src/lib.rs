@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Anzu's Linux ABI runtime: it maps a translated image (see
 //! `docs/loader.md`), builds the stack Linux would, enters guest code and
 //! answers the system calls the guest makes.
 //!
-//! The host-neutral parts (stack layout, errno values, uname, futex) build and
-//! test anywhere; the [`darwin`] backend loads and runs images on Apple
-//! hosts.
+//! The host-neutral parts (stack layout, errno values, uname, futex, wait
+//! queues, eventfd and epoll) build and test anywhere; the [`darwin`]
+//! backend loads and runs images on Apple hosts.
 
+pub mod epoll;
 pub mod errno;
+pub mod eventfd;
 pub mod futex;
 pub mod signal;
 pub mod stack;
 pub mod uname;
 pub mod vfs;
+pub mod waitq;
 
 #[cfg(target_vendor = "apple")]
 pub mod darwin;
