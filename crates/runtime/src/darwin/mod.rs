@@ -11,6 +11,7 @@ mod fs;
 mod futex;
 mod ids;
 mod process;
+mod props;
 mod signal;
 mod syscall;
 mod task;
@@ -333,6 +334,9 @@ pub fn run(
         format!("/{path}")
     };
     fs::init(root, exe, opts.cwd.clone().unwrap_or_else(|| "/".into()));
+    if opts.root.is_some() {
+        props::init(root_dir)?;
+    }
     files::init()?;
     ids::init(opts.creds.clone());
     if let Some(t) = translated {

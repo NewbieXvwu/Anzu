@@ -65,7 +65,7 @@ runtime, ART and i18n modules by default. `/linkerconfig` is empty in the
 image: `linkerconfig` generates `ld.config.txt` at boot, so the runtime has to
 run it or provide one. `/dev/__properties__` is empty too: `init` writes it
 at boot from the `property_contexts` and `build.prop` files, and
-`anzu props` builds the same files (`crates/props`), in the format of bionic
+`anzu props` and `anzu run` build the same files (`crates/props`), in the format of bionic
 and `system/core` on `android17-release`, the same as at the revisions in
 `art/sources.json`.
 

@@ -297,8 +297,13 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
     put(8, &s.st_ino.to_le_bytes());
     put(16, &u32::from(s.st_mode).to_le_bytes());
     put(20, &u32::from(s.st_nlink).to_le_bytes());
-    put(24, &s.st_uid.to_le_bytes());
-    put(28, &s.st_gid.to_le_bytes());
+    let (uid, gid) = if super::props::owns(s) {
+        (0, 0)
+    } else {
+        (s.st_uid, s.st_gid)
+    };
+    put(24, &uid.to_le_bytes());
+    put(28, &gid.to_le_bytes());
     put(32, &(s.st_rdev as u64).to_le_bytes());
     put(48, &s.st_size.to_le_bytes());
     put(56, &s.st_blksize.to_le_bytes());

@@ -26,6 +26,7 @@ GUEST_TESTS=dynamic:5 "$here/run.sh" "$dir" "$runner" || status=1
 printf '#!/bin/sh\nANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" "$@"\n' \
     "$anzu" "$root" "$out" > "$runner"
 "$here/commands.sh" "$dir" "$runner" || status=1
-# servicemanager needs the runtime's binder device, which qemu-user lacks.
+# servicemanager needs the runtime's binder device and getprop its
+# /dev/__properties__, which qemu-user lacks.
 COMMANDS=services "$here/commands.sh" "$dir" "$runner" || status=1
 exit $status

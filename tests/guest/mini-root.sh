@@ -3,7 +3,8 @@
 # Copies what the guest tests need out of an unpacked system image
 # (tools/fetch-system-image.py) into a small guest root: linker64, the
 # runtime APEX, the programs below, every interpreter and library they
-# need and the service contexts servicemanager reads.
+# need, the service contexts servicemanager reads and the files the
+# runtime builds system properties from.
 #   tests/guest/mini-root.sh ROOTFS OUT
 # READELF names a readelf (default: readelf). Nothing under OUT is
 # committed.
@@ -11,13 +12,17 @@ set -eu
 src=$1
 out=$2
 readelf=${READELF:-readelf}
-programs="system/bin/toybox system/bin/sh system/bin/servicemanager system/bin/service"
+programs="system/bin/toybox system/bin/sh system/bin/servicemanager system/bin/service
+    system/bin/getprop"
 mkdir -p "$out/apex" "$out/system/bin" "$out/system/lib64" "$out/data/local/tmp" \
     "$out/etc" "$out/system/etc/selinux"
 cp -a "$src/apex/com.android.runtime" "$out/apex/"
 cp -a "$src/system/bin/linker64" "$out/system/bin/"
 # servicemanager labels services from these.
 cp -a "$src/system/etc/selinux/plat_service_contexts" "$out/system/etc/selinux/"
+# The runtime builds /dev/__properties__ from these.
+cp -a "$src/system/etc/selinux/plat_property_contexts" "$out/system/etc/selinux/"
+cp -a "$src/system/build.prop" "$out/system/"
 printf 'one\ntwo\nthree\n' > "$out/data/local/tmp/lines.txt"
 printf '#!/system/bin/sh\necho "script $0 got $1"\n' > "$out/data/local/tmp/script.sh"
 chmod +x "$out/data/local/tmp/script.sh"

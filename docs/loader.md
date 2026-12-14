@@ -96,6 +96,10 @@ executable pages from signed images.
   `/proc/self` (and a process's own `/proc/<pid>`), `attr/current` with
   the default SELinux context, `/proc/sys/kernel/random/boot_id`, and a
   permissive `/sys/fs/selinux` (`status`, `enforce`, `deny_unknown`).
+  When the root has `system/etc/selinux/plat_property_contexts`, the
+  runtime builds `/dev/__properties__` from it and the root's `build.prop`
+  files at start; every guest maps the same pages, and the files are
+  root's, read-only.
 - **Mapping.** A guest `mmap` of a translated ELF at the file offset of an
   executable segment maps that segment of its image instead, after
   registering the image's signature; every other mapping comes from the
