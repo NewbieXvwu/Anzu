@@ -1,0 +1,21 @@
+MADV_DONTNEED: ok
+emptied pages read as zero: ok
+pages around them keep their data: ok
+emptied pages stay writable: ok
+MADV_DONTNEED on read-only memory: ok
+which reads as zero: ok
+unaligned address is EINVAL: ok
+a hole in the range is ENOMEM: ok
+shared memory keeps its data: ok
+other advice succeeds: ok
+MREMAP_DONTUNMAP: ok
+the pages moved: ok
+the old range reads as zero: ok
+both ranges are writable and separate: ok
+with MREMAP_FIXED: ok
+the old range keeps its protection: ok
+shared memory: ok
+shows through both ranges: ok
+a new length is EINVAL: ok
+without MREMAP_MAYMOVE is EINVAL: ok
+0 failures

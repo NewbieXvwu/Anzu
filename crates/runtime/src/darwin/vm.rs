@@ -13,8 +13,10 @@ use mach2::vm_statistics::{VM_FLAGS_FIXED, VM_FLAGS_OVERWRITE};
 /// Linux `mremap` with `MREMAP_MAYMOVE`: moves the pages of
 /// `old..old + old_len` to `to` (or anywhere) and grows the mapping to
 /// `new_len` with zero pages of the same protection. Lengths are
-/// page-aligned and `new_len > old_len` unless `to` is given.
-pub fn move_pages(old: u64, old_len: u64, new_len: u64, to: Option<u64>) -> i64 {
+/// page-aligned and `new_len > old_len` unless `to` is given. With `keep`,
+/// the old range stays mapped and shares the moved memory, for the caller
+/// to replace (`MREMAP_DONTUNMAP`).
+pub fn move_pages(old: u64, old_len: u64, new_len: u64, to: Option<u64>, keep: bool) -> i64 {
     let dest = match to {
         Some(d) => {
             if !d.is_multiple_of(0x4000) || (d < old + old_len && old < d + new_len) {
@@ -84,9 +86,29 @@ pub fn move_pages(old: u64, old_len: u64, new_len: u64, to: Option<u64>) -> i64 
             return -ENOMEM;
         }
     }
-    // SAFETY: the old range, now moved.
-    unsafe { libc::munmap(old as *mut _, old_len as usize) };
+    if !keep {
+        // SAFETY: the old range, now moved.
+        unsafe { libc::munmap(old as *mut _, old_len as usize) };
+    }
     dest as i64
+}
+
+/// Replaces `start..start + len` with fresh zero memory of protection
+/// `prot`, as Linux leaves private anonymous memory that `MADV_DONTNEED`
+/// or `MREMAP_DONTUNMAP` emptied.
+pub(super) fn zero(start: u64, len: u64, prot: u32) -> i64 {
+    // SAFETY: the guest's own private mapping, replaced in place.
+    let p = unsafe {
+        libc::mmap(
+            start as *mut _,
+            len as usize,
+            prot as i32,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED { -ENOMEM } else { 0 }
 }
 
 /// The guest page size.
