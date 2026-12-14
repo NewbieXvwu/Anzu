@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `fork` inside the one host process (docs/processes.md).
 //!
-//! The parent, a process with one thread, stops in its `clone`. The child
+//! The parent's other threads stop first, where they hold no runtime lock
+//! and leave guest memory alone, and the forking thread stops in its
+//! `clone`. The child
 //! runs on the parent's host thread, in the same memory, with a process
 //! and a task of its own. The parent's private memory is first copied by
 //! the kernel, copy-on-write: each private region that does not hold code
@@ -26,7 +28,7 @@ use std::arch::global_asm;
 use std::ffi::CString;
 use std::sync::Arc;
 
-use anzu_abi::errno::EINVAL;
+use anzu_abi::errno::{EAGAIN, EINVAL};
 use mach2::traps::mach_task_self;
 use mach2::vm_statistics::{VM_FLAGS_ANYWHERE, VM_FLAGS_FIXED, VM_FLAGS_OVERWRITE};
 
@@ -124,6 +126,8 @@ pub(super) struct Borrow {
     frames_top: u64,
     frames: Vec<u8>,
     shares_memory: bool,
+    /// Whether the parent's other threads were stopped.
+    stopped: bool,
     /// The parent's guest thread pointer slot.
     tp_slot: u64,
     /// The parent's host signal mask.
@@ -142,13 +146,18 @@ unsafe impl Send for Borrow {}
 
 /// `clone` for a new process (`fork`, or `vfork` when `CLONE_VM` is set)
 /// run in this host process; the child's id, once the child has ended or
-/// called `execve`. `None` when the caller's process has other threads,
-/// which this cannot stop yet.
-pub(super) fn fork(frame: &Frame, flags: u64, a: [u64; 6]) -> Option<i64> {
+/// called `execve`. The parent's other threads wait meanwhile.
+pub(super) fn fork(frame: &Frame, flags: u64, a: [u64; 6]) -> i64 {
     let me = task::this();
     let parent = me.process.clone();
-    if !parent.is_single_threaded() {
-        return None;
+    let stopped = !parent.is_single_threaded();
+    if stopped
+        && !task::stop_others(signal::wake, || {
+            signal::park();
+        })
+    {
+        // Another thread's execve or exit_group ends this one.
+        return -EAGAIN;
     }
     signal::route_all();
     let pid = task::next_tid();
@@ -174,6 +183,7 @@ pub(super) fn fork(frame: &Frame, flags: u64, a: [u64; 6]) -> Option<i64> {
         frames_top: frame as *const Frame as u64 + 816,
         frames: Vec::new(),
         shares_memory: flags & CLONE_VM != 0,
+        stopped,
         tp_slot: signal::tp_slot(),
         mask,
         ctx,
@@ -190,7 +200,7 @@ pub(super) fn fork(frame: &Frame, flags: u64, a: [u64; 6]) -> Option<i64> {
         // SAFETY: a guest pointer the caller passed for this flag.
         unsafe { *(a[2] as *mut i32) = r as i32 };
     }
-    Some(r)
+    r
 }
 
 /// The child's side of [`fork`], below the parent's saved frames, with
@@ -455,6 +465,9 @@ fn finish(b: Box<Borrow>, child: Arc<Process>, status: Option<i32>) -> ! {
     signal::reinstall_all();
     let buf = b.buf;
     let pid = i64::from(b.pid);
+    if b.stopped {
+        task::resume_others(&b.parent);
+    }
     drop(b);
     // SAFETY: the buffer anzu_fork_save filled; its frames are back.
     unsafe { anzu_fork_resume(&buf, pid) }

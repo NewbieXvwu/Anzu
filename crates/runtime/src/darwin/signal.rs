@@ -445,6 +445,20 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         }
         return;
     }
+    if d == WAKE && task::stop_requested(task) {
+        // Another thread forks. Guest code waits here, on the alternate
+        // stack, with its registers in the signal frame and every host
+        // signal blocked; host code waits at the system call's return,
+        // sooner for a futex wait.
+        if in_guest {
+            let old = block_all();
+            task::wait_while_stopped(task);
+            restore_mask(&old);
+        } else {
+            super::futex::signalled(task);
+            return;
+        }
+    }
     if d == WAKE {
         // Another thread queued a signal for this one: deliver it now in
         // guest code; in host code, the EINTR this caused is enough.
@@ -654,6 +668,11 @@ pub(super) fn syscall(frame: &mut Frame) {
         };
         if task::this().zap.load(Ordering::SeqCst) {
             exit_thread(0);
+        }
+        // A call another thread's fork interrupted goes on as if nothing
+        // happened, unless a signal is due meanwhile.
+        if park() && r == -EINTR && next_deliverable().is_none() {
+            continue;
         }
         if matches!(
             nr,
@@ -870,30 +889,6 @@ pub(super) fn current_context(frame: &Frame, x0: u64) -> Context {
     let mut c = frame_context(frame, return_pc(frame));
     c.x[0] = x0;
     c
-}
-
-/// Darwin `fork` for a guest `clone`. Host signals stay blocked until the
-/// child has dropped the pending signals it copied from its parent, so a
-/// signal sent to the new child as soon as it exists is not lost.
-pub(super) fn fork() -> Result<libc::pid_t, i64> {
-    let old = block_all();
-    // SAFETY: the guest has one thread and holds no runtime lock here.
-    let pid = unsafe { libc::fork() };
-    let r = match pid {
-        -1 => Err(-super::syscall::errno()),
-        0 => {
-            // Linux clears pending signals in the child.
-            pending().store(0, Ordering::SeqCst);
-            task::forked();
-            if let Err(e) = super::futex::init() {
-                eprintln!("anzu: {e}");
-            }
-            Ok(0)
-        }
-        pid => Ok(pid),
-    };
-    restore_mask(&old);
-    r
 }
 
 /// The guest thread pointer of the calling thread, at a system call.
@@ -1134,7 +1129,7 @@ extern "C" fn group_end(status: i32) -> ! {
     if task::process().is_first() {
         task::exit_host(status);
     }
-    if !task::zap_others(wake) {
+    if !task::zap_others(wake, park_here) {
         // Another thread's execve or exit_group ends this one.
         end_thread(0);
     }
@@ -1179,6 +1174,46 @@ extern "C" fn end_thread(status: i32) -> ! {
         }
         libc::pthread_exit(std::ptr::null_mut())
     }
+}
+
+/// Waits on the thread's host stack while another thread of its process
+/// has it stopped, so that its guest stack stays untouched; whether it
+/// waited. For runtime code on the guest stack that holds no lock.
+pub(super) fn park() -> bool {
+    let t = task::this();
+    if !task::stop_requested(t) {
+        return false;
+    }
+    let mut waited: u64 = t as *const task::Task as u64;
+    // SAFETY: the exit stack is free host stack of this thread, below the
+    // frames that started the guest; x20 and x21 are callee-saved, so they
+    // keep the stack pointer to return to across the call.
+    unsafe {
+        std::arch::asm!(
+            "mov x21, sp",
+            "mov sp, x20",
+            "blr {f}",
+            "mov sp, x21",
+            f = in(reg) park_on_host_stack as extern "C" fn(u64) -> u64,
+            inout("x20") t.exit_stack => _,
+            out("x21") _,
+            inout("x0") waited,
+            clobber_abi("C"),
+        )
+    }
+    waited != 0
+}
+
+extern "C" fn park_on_host_stack(task: u64) -> u64 {
+    // SAFETY: park passes the calling thread's task.
+    u64::from(task::wait_while_stopped(unsafe {
+        &*(task as *const task::Task)
+    }))
+}
+
+/// [`park`] for code already on the host stack.
+pub(super) fn park_here() {
+    task::wait_while_stopped(task::this());
 }
 
 /// Wakes `task` so that it notices it was zapped.

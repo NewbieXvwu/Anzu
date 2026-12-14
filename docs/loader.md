@@ -126,14 +126,14 @@ executable pages from signed images.
   target registers into the context Darwin resumes. In `--tp sme` mode it
   also sets `TPIDR2_EL0`.
 - **Processes.** `clone` without shared memory, and `vfork`'s
-  `CLONE_VM | CLONE_VFORK`, run the child inside the same host process; from
-  a process with several threads they are still Darwin's `fork`. `execve`
+  `CLONE_VM | CLONE_VFORK`, run the child inside the same host process,
+  with the parent's other threads stopped meanwhile. `execve`
   resolves the program in the guest root, follows `#!` lines, and replaces
   the program inside the same host process (`docs/processes.md`). `wait4`
-  reports runtime children, and converts statuses and signal numbers of
-  host ones.
+  reports runtime children.
 - **Test.** `tests/guest/signals.c` covers handlers, masks, the alternate
   stack, `sigsuspend`, restarts, `fork` with a copy of memory and a pipe,
-  and wait statuses;
+  and wait statuses; `tests/guest/pthreads.c` forks beside running and
+  blocked threads;
   `commands.list` runs `sh` pipelines, command substitution, `trap`,
   background jobs and a `#!` script.

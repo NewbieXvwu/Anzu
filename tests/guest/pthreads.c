@@ -2,7 +2,8 @@
 // bionic's threads on the runtime's futex: pthread_create and
 // pthread_join, mutexes and condition variables under contention, and
 // raw futex calls: a value mismatch, a timeout, a wake from another
-// thread, and a wait that a signal interrupts.
+// thread, and a wait that a signal interrupts; fork beside a running
+// thread, one blocked in read and one in a futex wait.
 #include <errno.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -87,6 +89,31 @@ static void wait_started(void) {
     nanosleep(&ts, NULL);
 }
 
+static atomic_long spins;
+static atomic_int stop_spinning;
+
+static void *spin(void *arg) {
+    (void)arg;
+    while (!atomic_load(&stop_spinning)) atomic_fetch_add(&spins, 1);
+    return NULL;
+}
+
+static int pipe_fds[2];
+static ssize_t got;
+static char got_byte;
+
+static void *read_pipe(void *arg) {
+    (void)arg;
+    atomic_store(&waiter_tid, gettid());
+    got = read(pipe_fds[0], &got_byte, 1);
+    return NULL;
+}
+
+static void pause_ms(long ms) {
+    struct timespec ts = {0, ms * 1000000};
+    nanosleep(&ts, NULL);
+}
+
 int main(void) {
     pthread_t t;
     void *ret = NULL;
@@ -143,5 +170,42 @@ int main(void) {
     pthread_join(t, NULL);
     check("its wait ends with EINTR after the handler",
           woken == -EINTR && caught_by == atomic_load(&waiter_tid));
+
+    // fork beside other threads: the child has only the forking thread, so
+    // what the others write does not change under it, and afterwards they
+    // go on as if nothing had happened.
+    pthread_t spinner, reader, waiter;
+    if (pipe(pipe_fds) != 0) return 1;
+    pthread_create(&spinner, NULL, spin, NULL);
+    atomic_store(&waiter_tid, 0);
+    pthread_create(&reader, NULL, read_pipe, NULL);
+    wait_started();
+    atomic_store(&word, 0);
+    atomic_store(&waiter_tid, 0);
+    pthread_create(&waiter, NULL, wait_on_word, NULL);
+    wait_started();
+    while (atomic_load(&spins) == 0) sched_yield();
+    pid_t pid = fork();
+    if (pid == 0) {
+        long before = atomic_load(&spins);
+        pause_ms(50);
+        _exit(atomic_load(&spins) == before ? 0 : 1);
+    }
+    int status = 0;
+    check("fork beside running threads",
+          pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0);
+    long seen = atomic_load(&spins);
+    pause_ms(20);
+    check("they run again after the child", atomic_load(&spins) > seen);
+    atomic_store(&stop_spinning, 1);
+    pthread_join(spinner, NULL);
+    if (write(pipe_fds[1], "x", 1) != 1) return 1;
+    pthread_join(reader, NULL);
+    check("a blocked read goes on", got == 1 && got_byte == 'x');
+    atomic_store(&word, 1);
+    futex(&word, FUTEX_WAKE_PRIVATE, 1, NULL);
+    pthread_join(waiter, NULL);
+    check("a futex wait goes on", woken == 0);
     return failures;
 }

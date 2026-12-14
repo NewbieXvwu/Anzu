@@ -6,12 +6,10 @@
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::Ordering;
 
 use anzu_abi::errno::*;
 
 use super::entry::Frame;
-use super::syscall::ret;
 use super::{files, fs, signal, task, translated};
 
 // linux/sched.h
@@ -36,39 +34,7 @@ pub(super) fn clone(frame: &Frame, a: [u64; 6]) -> i64 {
     if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM || flags & CLONE_SETTLS != 0 {
         return super::syscall::not_implemented_clone(flags);
     }
-    if let Some(r) = super::fork::fork(frame, flags, a) {
-        return r;
-    }
-    // A process with other threads still forks the host process.
-    match signal::fork() {
-        Err(e) => -e,
-        Ok(0) => {
-            // SAFETY: guest pointers the caller passed for these flags.
-            let me = unsafe { libc::getpid() };
-            unsafe {
-                if flags & CLONE_PARENT_SETTID != 0 {
-                    *(a[2] as *mut i32) = me;
-                }
-                if flags & CLONE_CHILD_SETTID != 0 {
-                    *(a[4] as *mut i32) = me;
-                }
-            }
-            if a[1] != 0 {
-                // The child starts on the stack it was given.
-                let mut ctx = signal::current_context(frame, 0);
-                ctx.sp = a[1];
-                signal::resume(ctx, frame.tpidr2);
-            }
-            0
-        }
-        Ok(pid) => {
-            if flags & CLONE_PARENT_SETTID != 0 {
-                // SAFETY: as above.
-                unsafe { *(a[2] as *mut i32) = pid };
-            }
-            pid.into()
-        }
-    }
+    super::fork::fork(frame, flags, a)
 }
 
 /// `clone(CLONE_THREAD | ...)`: a guest thread on a new host thread. The
@@ -247,7 +213,9 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         return -ENOEXEC;
     }
     // The point of no return: from here a failure ends the process.
-    if !task::zap_others(signal::wake) {
+    if !task::zap_others(signal::wake, || {
+        signal::park();
+    }) {
         signal::exit_thread(0);
     }
     signal::exec(Box::new(move |mask| {
@@ -272,21 +240,19 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
     }))
 }
 
-/// `wait4(pid, status, options, rusage)`: children of fork emulation from
-/// the runtime's record, host children (of a host `fork`) from the host.
-/// A process group selects every child.
+/// `wait4(pid, status, options, rusage)`, from the runtime's record of
+/// the children. A process group selects every child.
 pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     const WNOHANG: u64 = 1;
-    let Some(opts) = crate::signal::wait_options_to_darwin(options) else {
+    if crate::signal::wait_options_to_darwin(options).is_none() {
         return -EINVAL;
-    };
+    }
     let pid = pid as i32;
     let p = task::process();
     let selects = |c: &task::Child| pid <= 0 || c.pid == pid;
     let mut children = p.children.lock().unwrap();
     if !children.iter().any(selects) {
-        drop(children);
-        return host_wait4(pid, status, opts, rusage);
+        return -ECHILD;
     }
     loop {
         if let Some(i) = children
@@ -305,18 +271,10 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
             }
             return c.pid.into();
         }
-        if pid <= 0 {
-            drop(children);
-            let r = host_wait4(pid, status, opts | libc::WNOHANG, rusage);
-            if r > 0 {
-                return r;
-            }
-            children = p.children.lock().unwrap();
-        }
         if options & WNOHANG != 0 {
             return 0;
         }
-        if signal::deliverable_pending() || task::this().zap.load(Ordering::SeqCst) {
+        if signal::deliverable_pending() || task::interrupted() {
             return -EINTR;
         }
         // A host signal does not end the wait, so it looks again often.
@@ -326,16 +284,4 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
             .unwrap()
             .0;
     }
-}
-
-fn host_wait4(pid: i32, status: u64, opts: i32, rusage: u64) -> i64 {
-    let mut st = 0;
-    // struct rusage has the same layout on both.
-    // SAFETY: rusage is a guest pointer or null.
-    let r = ret(unsafe { libc::wait4(pid, &mut st, opts, rusage as *mut libc::rusage) }.into());
-    if r > 0 && status != 0 {
-        // SAFETY: a guest pointer to an int.
-        unsafe { *(status as *mut i32) = crate::signal::wait_status_to_linux(st) };
-    }
-    r
 }

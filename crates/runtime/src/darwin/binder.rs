@@ -6,6 +6,7 @@
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anzu_abi::errno::*;
 use anzu_binder::device::DEFAULT_SECURITY_CONTEXT;
@@ -16,6 +17,7 @@ use mach2::vm::{mach_vm_read_overwrite, mach_vm_write};
 
 use super::files::{self, File};
 use super::syscall::errno;
+use super::{signal, task};
 
 /// The device files, each with its own context manager, as on Android.
 const PATHS: [&str; 3] = ["/dev/binder", "/dev/hwbinder", "/dev/vndbinder"];
@@ -31,6 +33,28 @@ pub(super) struct Open {
 impl Drop for Open {
     fn drop(&mut self) {
         devices()[self.device].close(self.proc);
+    }
+}
+
+/// A thread's binder call, in its task, so that a signal, an `execve` or a
+/// fork can end a blocking read in it with `EINTR`.
+#[derive(Default)]
+pub(super) struct Waiting {
+    /// Set during the call; the signal handler reads it.
+    active: AtomicBool,
+    at: std::sync::Mutex<Option<(usize, Thread)>>,
+}
+
+impl Waiting {
+    pub fn active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+}
+
+/// Ends `t`'s blocking binder read, if it is in a binder call.
+pub(super) fn interrupt(t: &task::Task) {
+    if let Some((device, thread)) = *t.binder.at.lock().unwrap() {
+        devices()[device].interrupt(thread);
     }
 }
 
@@ -74,7 +98,15 @@ pub(super) fn ioctl(file: &File, request: u64, arg: u64) -> Option<i64> {
         proc,
         tid: super::syscall::gettid(),
     };
+    let t = task::this();
+    *t.binder.at.lock().unwrap() = Some((device, thread));
+    t.binder.active.store(true, Ordering::SeqCst);
+    // What came before the call began would find no wait to end.
+    if signal::deliverable_pending() || task::interrupted() {
+        devices()[device].interrupt(thread);
+    }
     let r = devices()[device].ioctl(thread, &mut Memory, request as u32, arg, nonblock);
+    t.binder.active.store(false, Ordering::SeqCst);
     Some(r.unwrap_or_else(|e| -e.errno()))
 }
 
