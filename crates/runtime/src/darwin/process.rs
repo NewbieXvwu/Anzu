@@ -206,11 +206,11 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return -e,
     };
-    if let Err(e) = super::can_start(&program) {
+    if let Err((errno, e)) = super::can_start(&program) {
         if super::syscall::strace() {
             eprintln!("anzu: execve {program}: {e}");
         }
-        return -ENOEXEC;
+        return -errno;
     }
     // The point of no return: from here a failure ends the process.
     if !task::zap_others(signal::wake, || {

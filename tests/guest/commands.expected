@@ -16,16 +16,25 @@ $ /system/bin/toybox sha256sum /data/local/tmp/lines.txt
 b6285c57e8797db5d4c51c80d6f11938afda9b11c6a003549709189e9b4b92a2  /data/local/tmp/lines.txt
 $ /system/bin/ls /system/lib64
 ld-android.so
+libapexsupport.so
+libbase.so
+libbinder.so
 libc++.so
 libc.so
 libcrypto.so
+libcutils.so
 libdl.so
 libdl_android.so
 liblog.so
 libm.so
 libpackagelistparser.so
 libpcre2.so
+libperfetto_c.so
 libselinux.so
+libtinyxml2.so
+libutils.so
+libvintf.so
+libvndksupport.so
 libz.so
 $ /system/bin/toybox seq 3
 1
