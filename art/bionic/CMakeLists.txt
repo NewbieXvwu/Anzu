@@ -53,7 +53,7 @@ target_compile_options(art_config INTERFACE
   "$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions;-Wno-invalid-offsetof>"
   -fno-omit-frame-pointer)
 target_include_directories(art_config INTERFACE
-  "${PROJECT_SOURCE_DIR}/include" "${GENERATED}"
+  "${PROJECT_SOURCE_DIR}/include" "${GENERATED}" "${AOSP_ROOT}/bionic/libc/platform"
   "${AOSP_ROOT}/art" "${AOSP_ROOT}/art/runtime" "${AOSP_ROOT}/art/libartbase"
   "${AOSP_ROOT}/art/libdexfile" "${AOSP_ROOT}/art/libdexfile/external/include"
   "${AOSP_ROOT}/art/libelffile" "${AOSP_ROOT}/art/libprofile"
