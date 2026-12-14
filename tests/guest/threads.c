@@ -3,7 +3,9 @@
 // pthread_create does, but without the futex calls pthread_create makes:
 // thread ids, the thread pointer, CLONE_PARENT_SETTID and
 // CLONE_CHILD_CLEARTID, two threads blocked in the runtime at once, tkill
-// to the calling thread, and exit of one thread.
+// to the calling thread, tgkill to another thread (blocked in the runtime,
+// and running guest code), and exit of one thread.
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,6 +80,29 @@ static void on_usr1(int sig) {
     caught_by = (int)sys(SYS_gettid, 0, 0, 0);
 }
 
+static volatile int usr2_by;
+
+static void on_usr2(int sig) {
+    (void)sig;
+    usr2_by = (int)sys(SYS_gettid, 0, 0, 0);
+}
+
+// Waits in read until another thread's signal interrupts it.
+static void blocked(void *arg) {
+    struct seen *s = arg;
+    s->tid = sys(SYS_gettid, 0, 0, 0);
+    s->got = sys(SYS_read, s->fd, (long)&s->byte, 1);
+}
+
+// Runs guest code until another thread's signal arrives.
+static void spinning(void *arg) {
+    struct seen *s = arg;
+    s->tid = sys(SYS_gettid, 0, 0, 0);
+    while (usr2_by != s->tid) {
+    }
+    s->got = 1;
+}
+
 static void body(void *arg) {
     struct seen *s = arg;
     s->tid = sys(SYS_gettid, 0, 0, 0);
@@ -87,6 +112,14 @@ static void body(void *arg) {
     // Blocks in the runtime until the first thread writes.
     s->got = sys(SYS_read, s->fd, (long)&s->byte, 1);
     s->tkill = sys(SYS_tkill, s->tid, SIGUSR1, 0);
+}
+
+static int wait_for(volatile long *v) {
+    for (int i = 0; i < 5000 && *v == 0; i++) {
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    return *v != 0;
 }
 
 static int wait_cleared(volatile int *ctid) {
@@ -130,6 +163,31 @@ int main(void) {
     check("CLONE_CHILD_CLEARTID", wait_cleared(&ctid));
     check("read in the thread", s.got == 1 && s.byte == 'x');
     check("tkill to itself", s.tkill == 0 && caught_by == tid);
+
+    // tgkill to a thread blocked in the runtime: its read fails with EINTR
+    // (no SA_RESTART) once its handler has run.
+    sa.sa_handler = on_usr2;
+    sigaction(SIGUSR2, &sa, NULL);
+    static struct seen b;
+    int p2[2];
+    check("second pipe", pipe(p2) == 0);
+    b.fd = p2[0];
+    ctid = -1;
+    long t2 = raw_clone(flags, stack + size, &ptid, tls, (int *)&ctid, blocked, &b);
+    check("second thread", t2 > 0 && wait_for(&b.tid));
+    nanosleep(&ts, NULL);
+    check("tgkill to a blocked thread", tgkill(getpid(), (int)t2, SIGUSR2) == 0);
+    check("its call is interrupted", wait_cleared(&ctid) && b.got == -EINTR && usr2_by == t2);
+
+    // tgkill to a thread running guest code.
+    static struct seen c;
+    usr2_by = 0;
+    ctid = -1;
+    long t3 = raw_clone(flags, stack + size, &ptid, tls, (int *)&ctid, spinning, &c);
+    check("third thread", t3 > 0 && wait_for(&c.tid));
+    check("tgkill to a running thread", tgkill(getpid(), (int)t3, SIGUSR2) == 0);
+    check("its handler runs", wait_cleared(&ctid) && c.got == 1 && usr2_by == t3);
+
     uint64_t mine;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(mine));
     check("this thread's pointer is its own", mine != (uint64_t)tls);

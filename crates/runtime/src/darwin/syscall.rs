@@ -288,7 +288,8 @@ pub(super) fn not_implemented_clone(flags: u64) -> i64 {
     not_implemented(nr::CLONE)
 }
 
-/// `tkill` or `tgkill` to a later thread of this process.
+/// `tkill` or `tgkill` to a later thread of this process: queued for it,
+/// and delivered when it next runs guest code or returns from the runtime.
 fn thread_kill(tid: i32, sig: u32) -> i64 {
     if sig == 0 {
         return 0;
@@ -296,16 +297,14 @@ fn thread_kill(tid: i32, sig: u32) -> i64 {
     if !(1..=crate::signal::NSIG).contains(&sig) {
         return -EINVAL;
     }
-    if tid != gettid() {
-        // Directing a signal at another thread needs a wake-up the host
-        // thread does not block; it comes with the threads' own signals.
-        return not_implemented(nr::TGKILL);
-    }
     // SAFETY: plain process queries.
     let (pid, uid) = unsafe { (libc::getpid(), libc::getuid()) };
     let info = crate::signal::siginfo_sent(sig, crate::signal::SI_TKILL, pid as u32, uid);
-    super::signal::queue(sig, info);
-    0
+    if tid == gettid() {
+        super::signal::queue(sig, info);
+        return 0;
+    }
+    super::task::with_live(tid, |t| super::signal::queue_to(t, sig, info)).map_or(-ESRCH, |()| 0)
 }
 
 pub(super) fn not_implemented(nr: u32) -> i64 {

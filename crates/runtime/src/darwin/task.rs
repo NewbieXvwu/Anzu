@@ -28,6 +28,12 @@ pub(super) struct Task {
     /// Where `CLONE_CHILD_CLEARTID` or `set_tid_address` asked for a zero
     /// when the thread exits.
     pub clear_tid: AtomicU64,
+    /// The host thread it runs on.
+    pub host: usize,
+    /// Free host stack the thread ends on, so that it no longer uses the
+    /// guest stack once it has cleared `clear_tid`: below the frames that
+    /// started the guest, which never return.
+    pub exit_stack: u64,
     pub signals: TaskSignals,
 }
 
@@ -37,6 +43,9 @@ impl Task {
             in_host: AtomicU32::new(1),
             tid: AtomicI32::new(tid),
             clear_tid: AtomicU64::new(0),
+            // SAFETY: a plain thread query.
+            host: unsafe { libc::pthread_self() } as usize,
+            exit_stack: stack_pointer() & !15,
             signals: TaskSignals::default(),
         }
     }
@@ -44,6 +53,14 @@ impl Task {
     pub fn tid(&self) -> i32 {
         self.tid.load(Ordering::Relaxed)
     }
+}
+
+#[inline(never)]
+fn stack_pointer() -> u64 {
+    let sp: u64;
+    // SAFETY: reads the stack pointer.
+    unsafe { std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
+    sp
 }
 
 /// Live guest threads of this process, by thread id.
@@ -119,6 +136,16 @@ pub(super) fn start(tid: i32, clear_tid: u64) -> Result<(), String> {
     let task = Task::new(tid);
     task.clear_tid.store(clear_tid, Ordering::Relaxed);
     install(task).map(drop)
+}
+
+/// Runs `f` on the live guest thread `tid` of this process, which stays
+/// live until `f` returns.
+pub(super) fn with_live<R>(tid: i32, f: impl FnOnce(&Task) -> R) -> Option<R> {
+    let threads = THREADS.lock().unwrap();
+    let task = *threads.as_ref()?.get(&tid)?;
+    // SAFETY: a task leaves the table before it is freed, and the lock
+    // keeps it in the table.
+    Some(f(unsafe { &*(task as *const Task) }))
 }
 
 /// Whether `tid` names a live guest thread of this process.
