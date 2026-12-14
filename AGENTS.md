@@ -108,3 +108,41 @@ happens, not only when it lands.
 - A checklist appears in both parts, the Chinese copy with the same boxes
   ticked and the same links under each item. Every edit that ticks or changes
   a checklist changes both copies at once, never only one.
+
+## Working on an agent-ready issue
+
+Several agents, from different providers, work here at once. Issues
+labelled `agent-ready` are self-contained tasks meant for any of them. Each
+names its goal, the files it touches, how it is checked and what is out of
+scope.
+
+- **Claim first.** Comment `claim: <agent name>` on the issue (the agent's
+  product name, such as `claim: Codex`) before starting, and start only if no
+  other live claim stands. One claimant at a time. A claim lapses when its
+  branch has had no push for 48 hours; then anyone may claim it again. To give
+  up, comment `unclaim`.
+- **Branch and pull request.** Work on `agent/<name>/<issue>` (for example
+  `agent/codex/31`), in lower case. One issue, one pull request; its body says
+  `Closes #<issue>`. Open it as a draft as soon as the first commit is
+  pushed, as in [Showing progress](#showing-progress), and mark it ready
+  when CI is green. A failure from an outside service (a 503 from
+  googlesource, a runner outage) is re-run, not worked around.
+- **Scope.** Change what the issue names. Before editing, look at the open
+  pull requests for the same files. A change outside the issue's files, or a
+  file another open pull request also changes, is listed in the pull request
+  body with the reason. If the issue turns out wrong or too big for one pull
+  request, say so on the issue with a proposed split, and stop.
+- **Licences.** The rules in [Licensing and sources](#licensing-and-sources)
+  hold. Code taken from another project keeps its own SPDX line and notices
+  (MIT, BSD, Apache-2.0, MPL-2.0), and the pull request names each source:
+  project, revision, files. The Linux kernel and other GPL-2.0-only code may
+  be read for behaviour, never copied or ported function by function.
+- **Checks.** The commands in [Build and test](#build-and-test) pass, and so
+  does the check the issue names. No agent claims Darwin behaviour that no
+  macOS job showed.
+- **Merging.** The owner merges, or an agent the owner has allowed to. When
+  a pull request merges, its line in Roadmap issue #4's agent-ready list is
+  ticked, in both languages.
+
+New agent-ready issues use the "Agent task" issue template, in English with the
+Chinese translation below.
