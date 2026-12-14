@@ -125,11 +125,42 @@ impl Aarch64Interp {
                     match (instr >> 10) & 3 {
                         0b00 if !vector => self.exec_atomic(instr, mem),
                         0b10 => self.exec_single(instr, mem, Addr::Register),
-                        _ => Step::Illegal, // LDRAA/LDRAB (PAuth)
+                        0b01 | 0b11 => self.exec_ldra(instr, mem),
+                        _ => Step::Illegal,
                     }
                 }
             }
         }
+    }
+
+    /// `LDRAA`/`LDRAB` (authenticated 64-bit load, optional pre-index
+    /// writeback). With PAuth keys disabled, authenticates as identity and
+    /// loads 64 bits from `Xn|SP + SignExtend(S:imm9, 64) * 8`.
+    fn exec_ldra<M: Memory>(&mut self, instr: u32, mem: &mut M) -> Step {
+        // Fixed bits: 1111_1000 M S 1 imm9 W 1 Rn Rt.
+        if instr & 0xFF20_0400 != 0xF820_0400 {
+            return Step::Illegal;
+        }
+        let rt = reg_field(instr, 0);
+        let rn = reg_field(instr, 5);
+        let wback = (instr >> 11) & 1 == 1;
+        let s = u64::from((instr >> 22) & 1);
+        let imm9 = u64::from((instr >> 12) & 0x1ff);
+        let off = sign_extend((s << 9) | imm9, 10) << 3;
+        let addr = self.read_sp(rn).wrapping_add(off as u64);
+        let mut buf = [0u8; 8];
+        if let Err(fault) = mem.read(addr, &mut buf) {
+            return Step::Fault {
+                addr: fault,
+                write: false,
+            };
+        }
+        let val = u64::from_le_bytes(buf);
+        self.write_x(rt, val);
+        if wback {
+            self.write_sp(rn, addr);
+        }
+        Step::Next
     }
 
     /// Single-register loads/stores (GPR or SIMD&FP) in every addressing
