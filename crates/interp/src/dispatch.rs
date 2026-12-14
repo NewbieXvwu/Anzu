@@ -622,17 +622,23 @@ fn decode_branch_sys(pc: u64, instr: u32) -> (DecodedOp, bool) {
                 (DecodedOp::Sys(instr), is_isb)
             }
             _ => {
-                if instr & 0xFE1F_FC1F != 0xD61F_0000 {
+                if (instr >> 16) & 0x1f != 0x1f {
                     (DecodedOp::Illegal(instr), true)
                 } else {
+                    let opc = (instr >> 21) & 0xf;
+                    let op3 = (instr >> 10) & 0x3f;
                     let rn = ((instr >> 5) & 0x1f) as u8;
-                    let op = match (instr >> 21) & 0xf {
-                        0b0000 => DecodedOp::Br { rn },
-                        0b0001 => DecodedOp::Blr {
-                            rn,
-                            next: pc.wrapping_add(4),
-                        },
-                        0b0010 => DecodedOp::Ret { rn },
+                    let op4 = instr & 0x1f;
+                    let next = pc.wrapping_add(4);
+                    let op = match (opc, op3, op4) {
+                        (0b0000, 0, 0)
+                        | (0b0000, 0b000010 | 0b000011, 31)
+                        | (0b1000, 0b000010 | 0b000011, _) => DecodedOp::Br { rn },
+                        (0b0001, 0, 0)
+                        | (0b0001, 0b000010 | 0b000011, 31)
+                        | (0b1001, 0b000010 | 0b000011, _) => DecodedOp::Blr { rn, next },
+                        (0b0010, 0, 0) => DecodedOp::Ret { rn },
+                        (0b0010, 0b000010 | 0b000011, 31) if rn == 31 => DecodedOp::Ret { rn: 30 },
                         _ => DecodedOp::Illegal(instr),
                     };
                     (op, true)

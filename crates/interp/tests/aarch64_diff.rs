@@ -219,6 +219,11 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         feature: Some(Features::WFXT),
         sysctls: &["hw.optional.arm.FEAT_WFxT"],
     },
+    ExtensionSpec {
+        name: "pauth",
+        feature: None,
+        sysctls: &["hw.optional.arm.FEAT_PAuth"],
+    },
 ];
 
 struct WordEntry {
@@ -394,6 +399,22 @@ enum Class {
     Skip,
 }
 
+fn is_branch_reg(word: u32) -> bool {
+    if word >> 25 != 0b1101011 || (word >> 16) & 0x1f != 0x1f {
+        return false;
+    }
+    let opc = (word >> 21) & 0xf;
+    let op3 = (word >> 10) & 0x3f;
+    let rn = (word >> 5) & 0x1f;
+    let op4 = word & 0x1f;
+    matches!(
+        (opc, op3, op4),
+        (0b0000..=0b0010, 0, 0)
+            | (0b0000 | 0b0001, 0b000010 | 0b000011, 31)
+            | (0b1000 | 0b1001, 0b000010 | 0b000011, _)
+    ) || (opc == 0b0010 && matches!(op3, 0b000010 | 0b000011) && rn == 31 && op4 == 31)
+}
+
 fn classify(word: u32) -> (Class, u32) {
     let op0 = (word >> 25) & 0xf;
     if op0 & 0b0101 == 0b0100 {
@@ -408,8 +429,15 @@ fn classify(word: u32) -> (Class, u32) {
             }
             0b001 | 0b101 => (Class::Branch, (word & 0xFFF8_001F) | (2 << 5)),
             0b010 if (word >> 24) & 3 == 0 => (Class::Branch, (word & 0xFF00_001F) | (2 << 5)),
-            0b110 if word & 0xFE1F_FC1F == 0xD61F_0000 && (word >> 21) & 0xf <= 2 => {
-                (Class::BranchReg, word)
+            0b110 if is_branch_reg(word) => (Class::BranchReg, word),
+            // Safe EL0 HINT instructions (NOP, YIELD, SEV, SEVL, DGH, XPACLRI,
+            // PACI*/AUTI*, ESB, PSB, TSB, CSDB, CLRBHB, BTI*, CHKFEAT, and
+            // unallocated hints). Exclude WFE/WFI which can stall or trap.
+            0b110
+                if word & 0xFFFF_F01F == 0xD503_201F
+                    && !matches!(word, 0xD503_205F | 0xD503_207F) =>
+            {
+                (Class::Plain, word)
             }
             // MSR DIT, #0/#1 and MRS/MSR of DIT.
             0b110
@@ -472,6 +500,10 @@ fn unpredictable(word: u32) -> bool {
         0b11 if (word >> 24) & 1 == 0 && (word >> 21) & 1 == 0 => {
             let wback = (word >> 10) & 1 == 1;
             !vector && wback && rn != 31 && rn == rt
+        }
+        0b11 if word & 0xFF20_0400 == 0xF820_0400 => {
+            let wback = (word >> 11) & 1 == 1;
+            wback && rn != 31 && rn == rt
         }
         0b00 if !vector => {
             let o2 = (word >> 23) & 1;
@@ -1295,6 +1327,10 @@ mod darwin_diff {
             used |= 1 << r;
             used |= 1 << ((r + 1) & 0x1f);
         }
+        if word & 0xFFFF_F01F == 0xD503_201F {
+            // Implicit operands for XPACLRI/PACI*SP/AUTI*SP/PACIA1716/CHKFEAT.
+            used |= (1 << 16) | (1 << 17) | (1 << 30);
+        }
         used
     }
 
@@ -1311,6 +1347,7 @@ mod darwin_diff {
         cases: u64,
         words: u64,
         skipped: u64,
+        pacga_samples: Vec<String>,
     }
 
     impl Report {
@@ -1325,6 +1362,7 @@ mod darwin_diff {
                 cases: 0,
                 words: 0,
                 skipped: 0,
+                pacga_samples: Vec::new(),
             }
         }
 
@@ -1369,8 +1407,30 @@ mod darwin_diff {
         emu_dit: bool,
     ) -> Option<String> {
         let mut out = String::new();
+        // PACGA has no SCTLR_EL1 enable bit: on Apple Silicon (FEAT_PACIMP)
+        // the host computes a key-dependent 32-bit MAC into Xd[63:32] and
+        // zeroes Xd[31:0], which a software interpreter without APGAKey_EL1
+        // cannot reproduce. Verify Xd[31:0] == 0 and every other register.
+        let pacga_rd = if word & 0xFFE0_FC00 == 0x9AC0_3000 {
+            Some((word & 0x1f) as usize)
+        } else {
+            None
+        };
         for i in 0..31 {
-            if i as u32 != r && i != 18 && nat.x[i] != emu.x[i] {
+            if i as u32 == r || i == 18 {
+                continue;
+            }
+            if pacga_rd == Some(i) {
+                if (nat.x[i] & 0xffff_ffff) != 0 || (emu.x[i] & 0xffff_ffff) != 0 {
+                    let _ = writeln!(
+                        out,
+                        "  x{i} (pacga low32): in={:#x} native={:#x} interp={:#x}",
+                        input.x[i], nat.x[i], emu.x[i]
+                    );
+                }
+                continue;
+            }
+            if nat.x[i] != emu.x[i] {
                 let _ = writeln!(
                     out,
                     "  x{i}: in={:#x} native={:#x} interp={:#x}",
@@ -1575,7 +1635,14 @@ mod darwin_diff {
                     st.sp &= !0xf;
                 }
                 if class == Class::BranchReg {
-                    st.x[((word >> 5) & 0x1f) as usize] = slot_addr + 8;
+                    let reg = if matches!(word, 0xD65F_0BFF | 0xD65F_0FFF) {
+                        30
+                    } else {
+                        ((word >> 5) & 0x1f) as usize
+                    };
+                    if reg < 31 {
+                        st.x[reg] = slot_addr + 8;
+                    }
                 }
 
                 for chunk in data.chunks_mut(8) {
@@ -1664,6 +1731,17 @@ mod darwin_diff {
                 nat.fpsr = ctx.fpsr as u32;
                 nat.v = ctx.v;
                 let nat_dit = ((ctx.dit >> 24) & 1) != 0;
+                if word & 0xFFE0_FC00 == 0x9AC0_3000 && report.pacga_samples.len() < 4 {
+                    let rd = (word & 0x1f) as usize;
+                    let rn = ((word >> 5) & 0x1f) as usize;
+                    let rm = ((word >> 16) & 0x1f) as usize;
+                    let xn = if rn == 31 { 0 } else { st.x[rn] };
+                    let xm = if rm == 31 { st.sp } else { st.x[rm] };
+                    let out_v = if rd == 31 { 0 } else { nat.x[rd] };
+                    report.pacga_samples.push(format!(
+                        "{word:08x} {asm}: xn={xn:#x} xm={xm:#x} -> native={out_v:#018x}"
+                    ));
+                }
                 if let Some(msg) = diff_states(
                     word,
                     asm,
@@ -1743,6 +1821,12 @@ mod darwin_diff {
             "({} total test cases across {} words, {} skipped)",
             report.cases, report.words, report.skipped
         );
+        if !report.pacga_samples.is_empty() {
+            println!("PACGA host observations:");
+            for sample in &report.pacga_samples {
+                println!("  {sample}");
+            }
+        }
 
         for (mn, (n, examples)) in &report.by_mnemonic {
             eprintln!("== {mn}: {n} mismatches");

@@ -735,6 +735,74 @@ fn page_boundary_fallthrough_checks_lookup_but_mid_page_split_does_not() {
 }
 
 #[test]
+fn dispatcher_handles_pauth_branches_and_rejects_eretaa() {
+    let mut mem = SparseMem::new();
+    let mut sysregs = DefaultSysRegs::default();
+    let mut disp = Dispatcher::new();
+
+    const ENTRY: u64 = 0x4000;
+    const CALLEE: u64 = 0x8000;
+    const TRANSLATED: u64 = 0xC000;
+
+    // ENTRY: blraaz x1 -> CALLEE; then braa x2, sp -> TRANSLATED.
+    mem.write_insns(
+        ENTRY,
+        &[
+            0xD63F_083F, // blraaz x1
+            0xD71F_085F, // braa x2, sp
+        ],
+    );
+    // CALLEE: add x0, x0, #7; retaa (returns to ENTRY + 4 via X30).
+    mem.write_insns(
+        CALLEE,
+        &[
+            0x9100_1C00, // add x0, x0, #7
+            0xD65F_0BFF, // retaa
+        ],
+    );
+
+    let mut cpu = Interpreter::new(ENTRY, 0x10000);
+    cpu.x_mut()[0] = 35;
+    cpu.x_mut()[1] = CALLEE;
+    cpu.x_mut()[2] = TRANSLATED;
+
+    let mut lookups = Vec::new();
+    let exit = disp.run_until_translated(
+        &mut cpu,
+        &mut mem,
+        &mut sysregs,
+        |pc| {
+            lookups.push(pc);
+            pc == TRANSLATED
+        },
+        |_, _, _, _| panic!("unexpected syscall"),
+    );
+    assert_eq!(exit, Exit::Translated { pc: TRANSLATED });
+    assert_eq!(cpu.x()[0], 42);
+    assert_eq!(cpu.pc(), TRANSLATED);
+    assert_eq!(lookups, vec![ENTRY, CALLEE, ENTRY + 4, TRANSLATED]);
+
+    // ERETAA must decode as Undefined in the block cache too.
+    const BAD: u64 = 0x14000;
+    mem.write_insns(BAD, &[0xD69F_0BFF]);
+    let mut cpu2 = Interpreter::new(BAD, 0x10000);
+    let exit2 = disp.run_until_translated(
+        &mut cpu2,
+        &mut mem,
+        &mut sysregs,
+        |_| false,
+        |_, _, _, _| panic!("unexpected syscall"),
+    );
+    assert_eq!(
+        exit2,
+        Exit::Undefined {
+            pc: BAD,
+            insn: 0xD69F_0BFF
+        }
+    );
+}
+
+#[test]
 fn dispatcher_executes_hbc_bc_cond() {
     let mut mem = SparseMem::new();
     let mut sysregs = DefaultSysRegs::default();

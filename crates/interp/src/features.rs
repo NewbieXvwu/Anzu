@@ -136,7 +136,7 @@ pub const INTERP_ID_REGS: IdRegs = IdRegs {
     id_aa64pfr0_el1: 0x0001_0000_0011_0011,
     id_aa64isar0_el1: 0x0021_1001_1021_2120,
     id_aa64isar1_el1: 0x0010_1011_0021_1002,
-    id_aa64isar2_el1: 0x0010_1000_0000_0002,
+    id_aa64isar2_el1: 0x0010_0000_0010_0002,
     id_aa64mmfr2_el1: 1 << 32,
 };
 

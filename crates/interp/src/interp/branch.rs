@@ -95,17 +95,39 @@ impl Aarch64Interp {
         }
     }
 
-    /// Unconditional branch (register): `BR`/`BLR`/`RET`. The PAuth forms
-    /// (`BRAA`, `RETAA`, …), `ERET` and `DRPS` are UNDEFINED here.
+    /// Unconditional branch (register): `BR`/`BLR`/`RET` and the PAuth forms
+    /// (`BRAA`/`BRAB`/`BRAAZ`/`BRABZ`, `BLRAA`/`BLRAB`/`BLRAAZ`/`BLRABZ`,
+    /// `RETAA`/`RETAB`) executing as plain branches with keys disabled.
+    /// `ERET`/`ERETAA`/`ERETAB` and `DRPS` remain UNDEFINED at EL0.
     fn exec_branch_reg(&mut self, instr: u32) -> Step {
-        if instr & 0xFE1F_FC1F != 0xD61F_0000 {
-            return Step::Illegal; // op2 != 11111, op3 != 0, or op4 != 0
+        if (instr >> 16) & 0x1f != 0x1f {
+            return Step::Illegal; // op2 != 11111
         }
-        let target = self.read_x(reg_field(instr, 5));
-        match (instr >> 21) & 0xf {
-            0b0000 | 0b0010 => {}
-            0b0001 => self.x[30] = self.pc.wrapping_add(4),
+        let opc = (instr >> 21) & 0xf;
+        let op3 = (instr >> 10) & 0x3f;
+        let rn = reg_field(instr, 5);
+        let op4 = instr & 0x1f;
+
+        let (target_reg, link) = match (opc, op3, op4) {
+            // Plain BR / BLR / RET.
+            (0b0000 | 0b0010, 0, 0) => (rn, false),
+            (0b0001, 0, 0) => (rn, true),
+            // BRAAZ / BRABZ (Z=0, op3=00001M, op4=11111).
+            (0b0000, 0b000010 | 0b000011, 31) => (rn, false),
+            // BLRAAZ / BLRABZ (Z=0, op3=00001M, op4=11111).
+            (0b0001, 0b000010 | 0b000011, 31) => (rn, true),
+            // RETAA / RETAB (Z=0, op3=00001M, Rn=11111, op4=11111) -> X30.
+            (0b0010, 0b000010 | 0b000011, 31) if rn == 31 => (30, false),
+            // BRAA / BRAB (Z=1, op3=00001M, Rm in op4).
+            (0b1000, 0b000010 | 0b000011, _) => (rn, false),
+            // BLRAA / BLRAB (Z=1, op3=00001M, Rm in op4).
+            (0b1001, 0b000010 | 0b000011, _) => (rn, true),
             _ => return Step::Illegal,
+        };
+
+        let target = self.read_x(target_reg);
+        if link {
+            self.x[30] = self.pc.wrapping_add(4);
         }
         self.pc = target;
         Step::Branched
@@ -149,11 +171,18 @@ impl Aarch64Interp {
                     return Step::Illegal;
                 }
                 match crn {
-                    // HINT space: NOP, YIELD, WFE, WFI, SEV, SEVL, and every
-                    // hint a newer extension allocated (PACIASP/AUTIASP/BTI/
-                    // XPACLRI/…) — architecturally NOPs on a CPU without the
-                    // feature.
-                    0b0010 => Step::Next,
+                    // HINT space: NOP, YIELD, WFE, WFI, SEV, SEVL, BTI*, CSDB,
+                    // ESB, PSB, TSB, CLRBHB, CHKFEAT, and PAuth hint forms
+                    // (PACI*SP/AUTI*SP/PACIBZ/…) execute as NOPs with PAuth
+                    // keys and BTI disabled, except XPACLRI (HINT #7, CRm=0,
+                    // op2=7), which strips PAC bits from X30 regardless of key
+                    // enable state.
+                    0b0010 => {
+                        if crm == 0 && op2 == 7 {
+                            self.x[30] = super::strip_pac(self.x[30], false);
+                        }
+                        Step::Next
+                    }
                     // Barriers.
                     0b0011 => match op2 {
                         0b010 => {

@@ -557,6 +557,13 @@ fn start_inner(
     let args: Vec<&[u8]> = args.iter().map(AsRef::as_ref).collect();
     let env: Vec<&[u8]> = env.iter().map(AsRef::as_ref).collect();
     let st = crate::stack::build(top, &args, &env, &aux, random, b"aarch64");
+    *task::process().exec.lock().unwrap() = task::Exec {
+        cmdline: args
+            .iter()
+            .flat_map(|a| a.iter().copied().chain([0]))
+            .collect(),
+        start_stack: st.sp,
+    };
     // SAFETY: [sp, top) lies in the stack mapping.
     unsafe {
         std::ptr::copy_nonoverlapping(st.bytes.as_ptr(), st.sp as *mut u8, st.bytes.len());

@@ -10,7 +10,7 @@ system image running in the Android Emulator on the Mac.
 | **M1** First program | A minimal runtime runs a static arm64 Linux program, translated to Mach-O, on macOS with the right output. |
 | **M2** Dynamic linking | The image's `linker64` and bionic run, and with them dynamic programs such as `sh` and `toybox`. |
 | **M3** ART | art-darwin's patches on Android 17's ART: `dalvikvm` runs a Java hello world on macOS against the image's boot classpath. Can run alongside M1 and M2. |
-| **M4** Two processes | binder and a `servicemanager` stand-in: two ART VMs in one host process, one calling the other's service over AIDL. |
+| **M4** Two processes | binder and a `servicemanager` stand-in, and ART for bionic running translated as a guest library: two ART VMs in one host process, one calling the other's service over AIDL. |
 | **M5** Headless boot | `init`, a zygote stand-in and `system_server` bring the system services up until `sys.boot_completed`. |
 | **M6** Screen | Graphics ([design](graphics.md)) and shell app: the launcher on screen on macOS, and it responds to clicks. |
 | **M7** Device | A signed IPA that sideloads and boots on an iPhone or iPad, built for an AOSP and a LineageOS image of the same Android version. |
