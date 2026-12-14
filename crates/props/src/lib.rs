@@ -26,6 +26,7 @@ pub mod build_prop;
 pub mod contexts;
 pub mod info;
 pub mod root;
+pub mod service;
 
 use area::{Area, AreaError, VALUE_MAX};
 
