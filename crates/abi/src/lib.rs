@@ -10,6 +10,7 @@ pub mod errno;
 mod syscalls;
 /// Android arm64 structures, flags and Binder protocol numbers.
 pub mod uapi;
+pub mod uffd;
 
 pub use syscalls::{TABLE as SYSCALLS, nr};
 
@@ -125,5 +126,40 @@ mod tests {
         assert_eq!(BR_TRANSACTION, 0x8040_7202);
         assert_eq!(BR_TRANSACTION_SEC_CTX, 0x8048_7202);
         assert_eq!(BR_ATTEMPT_ACQUIRE, 0x8018_720b);
+    }
+
+    #[test]
+    fn arm64_uffd_layouts_and_numbers() {
+        use uffd::*;
+        assert_eq!(size_of::<uffdio_api>(), 24);
+        assert_eq!(offset_of!(uffdio_api, features), 8);
+        assert_eq!(offset_of!(uffdio_api, ioctls), 16);
+        assert_eq!(size_of::<uffdio_range>(), 16);
+        assert_eq!(size_of::<uffdio_register>(), 32);
+        assert_eq!(offset_of!(uffdio_register, mode), 16);
+        assert_eq!(offset_of!(uffdio_register, ioctls), 24);
+        assert_eq!(size_of::<uffdio_copy>(), 40);
+        assert_eq!(offset_of!(uffdio_copy, mode), 24);
+        assert_eq!(offset_of!(uffdio_copy, copy), 32);
+        assert_eq!(size_of::<uffdio_zeropage>(), 32);
+        assert_eq!(offset_of!(uffdio_zeropage, mode), 16);
+        assert_eq!(offset_of!(uffdio_zeropage, zeropage), 24);
+        assert_eq!(size_of::<uffdio_writeprotect>(), 24);
+        assert_eq!(size_of::<uffdio_continue>(), 32);
+        assert_eq!(size_of::<uffdio_poison>(), 32);
+        assert_eq!(size_of::<uffdio_move>(), 40);
+        assert_eq!(UFFDIO_API, 0xc018_aa3f);
+        assert_eq!(UFFDIO_REGISTER, 0xc020_aa00);
+        assert_eq!(UFFDIO_UNREGISTER, 0x8010_aa01);
+        assert_eq!(UFFDIO_WAKE, 0x8010_aa02);
+        assert_eq!(UFFDIO_COPY, 0xc028_aa03);
+        assert_eq!(UFFDIO_ZEROPAGE, 0xc020_aa04);
+        assert_eq!(UFFDIO_MOVE, 0xc028_aa05);
+        assert_eq!(UFFDIO_WRITEPROTECT, 0xc018_aa06);
+        assert_eq!(UFFDIO_CONTINUE, 0xc020_aa07);
+        assert_eq!(UFFDIO_POISON, 0xc020_aa08);
+        assert_eq!(UFFD_API, 0xAA);
+        assert_eq!(UFFD_FEATURE_SIGBUS, 1 << 7);
+        assert_eq!(UFFD_USER_MODE_ONLY, 1);
     }
 }
