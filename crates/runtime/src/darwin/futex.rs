@@ -218,6 +218,36 @@ pub(super) fn syscall(a: [u64; 6]) -> i64 {
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE | FUTEX_WAKE_OP => FutexArg4::Count(a[3] as u32),
         _ => FutexArg4::None,
     };
+    let FutexArg4::Relative(ts) = arg4 else {
+        return attempt(a, arg4);
+    };
+    // A fork or a late relay message may interrupt the host wait without
+    // a guest handler. Charge that time against the original interval.
+    let Ok(timeout) = ts.to_duration() else {
+        return -EINVAL;
+    };
+    let start = Instant::now();
+    let mut remaining = ts;
+    loop {
+        let r = attempt(a, FutexArg4::Relative(remaining));
+        if r != -EINTR
+            || super::signal::deliverable_pending()
+            || task::this().zap.load(Ordering::SeqCst)
+        {
+            return r;
+        }
+        super::signal::park();
+        let left = timeout.saturating_sub(start.elapsed());
+        remaining = Timespec {
+            tv_sec: left.as_secs() as i64,
+            tv_nsec: left.subsec_nanos().into(),
+        };
+    }
+}
+
+fn attempt(a: [u64; 6], arg4: FutexArg4) -> i64 {
+    let op = a[1] as u32;
+    let cmd = op & FUTEX_CMD_MASK;
     // A shared futex in a property area meets the runtime's wake there.
     let (uaddr, uaddr2) = if op & FUTEX_PRIVATE_FLAG == 0 {
         (

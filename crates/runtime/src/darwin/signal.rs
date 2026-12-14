@@ -752,7 +752,11 @@ pub(super) fn syscall(frame: &mut Frame) {
     }
     let pc = return_pc(frame);
     let mut ctx = frame_context(frame, pc);
-    if r == -EINTR && restartable(nr) && a.flags & SA_RESTART != 0 {
+    // Timed futex waits use Linux restart-block semantics: a caught
+    // signal exposes EINTR even under SA_RESTART. An internal wake with
+    // no handler still retries above.
+    let timed_futex = nr == nr::FUTEX && args[3] != 0;
+    if r == -EINTR && restartable(nr) && !timed_futex && a.flags & SA_RESTART != 0 {
         // Back to the svc, with x0 as the call had it.
         ctx.pc = pc - 4;
         ctx.x[0] = args[0];
