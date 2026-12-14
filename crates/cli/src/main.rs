@@ -10,13 +10,17 @@
 //! - `anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]`
 //!   translates every arm64 program and library under ROOT (or under the
 //!   given paths inside it) into `OUT/elf/PATH` and `OUT/image/PATH.anzu`.
-//! - `anzu run [--root DIR [--translated OUT]] [--strace] IMAGE [ARGS...]`
+//! - `anzu run [--root DIR [--translated OUT]] [--uid N] [--gid N]
+//!   [--strace] IMAGE [ARGS...]`
 //!   runs a signed image (Apple hosts only). With `--translated`, IMAGE is
 //!   the program's guest path. The guest's environment comes from
 //!   `ANZU_GUEST_ENV` (entries separated by `:`), or is anzu's own with
 //!   `--inherit-env`. `execve` in the guest runs anzu again with
 //!   `--cwd DIR`, `--sigmask HEX`, `--sigign HEX`, `--fds LIST`,
-//!   `--inherit-env` and `--argv0 NAME` to carry the process's state over.
+//!   `--cred LINE`, `--inherit-env` and `--argv0 NAME` to carry the
+//!   process's state over. `--uid N` starts the guest with user id N and
+//!   group id N (or `--gid`) in place of the host's; `--uid 0` is root,
+//!   with every capability.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,7 +31,8 @@ use anzu_elf::{ElfReport, Linkage};
 const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...
        anzu translate [--tp stub|sme] ELF -o IMAGE [--elf GUEST]
        anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]
-       anzu run [--root DIR [--translated OUT]] [--strace] IMAGE [ARGS...]";
+       anzu run [--root DIR [--translated OUT]] [--uid N] [--gid N] [--strace]
+                IMAGE [ARGS...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -189,6 +194,9 @@ fn run(mut args: &[String]) -> String {
     let mut sigmask = 0;
     let mut sigign = None;
     let mut fds = None;
+    let mut creds = None;
+    let mut uid = None;
+    let mut gid = None;
     let mut inherit_env = false;
     let mut strace = std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1");
     let mut argv0 = None;
@@ -226,6 +234,15 @@ fn run(mut args: &[String]) -> String {
             "--cwd" => cwd = Some(value.clone()),
             "--argv0" => argv0 = Some(value.clone()),
             "--fds" => fds = Some(value.clone()),
+            "--cred" => match anzu_runtime::cred::Creds::decode(value) {
+                Some(c) => creds = Some(c),
+                None => return format!("--cred {value}: not a credential line"),
+            },
+            "--uid" | "--gid" => match value.parse::<u32>() {
+                Ok(v) if flag == "--uid" => uid = Some(v),
+                Ok(v) => gid = Some(v),
+                Err(e) => return format!("{flag} {value}: {e}"),
+            },
             "--sigmask" => match hex(value) {
                 Ok(v) => sigmask = v,
                 Err(e) => return e,
@@ -241,6 +258,9 @@ fn run(mut args: &[String]) -> String {
     let Some(program) = args.first() else {
         return USAGE.into();
     };
+    if gid.is_some() && uid.is_none() {
+        return "--gid needs --uid".into();
+    }
     anzu_runtime::darwin::set_strace(strace);
     // The guest's argv[0] is --argv0, else the guest path with
     // --translated, else the image name without the .anzu suffix.
@@ -279,6 +299,7 @@ fn run(mut args: &[String]) -> String {
         sigmask,
         sigign,
         fds,
+        creds: creds.or(uid.map(|u| anzu_runtime::cred::Creds::new(u, gid.unwrap_or(u)))),
     };
     match anzu_runtime::darwin::run(program, &argv, &env, &opts) {
         Ok(never) => match never {},

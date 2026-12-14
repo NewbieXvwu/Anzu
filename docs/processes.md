@@ -86,6 +86,15 @@ the private writable ranges it lists, and `execve` unmaps what it lists.
 The runtime's own memory, such as host thread stacks, is not in it. Until
 `Process` exists there is one record.
 
+## Credentials
+
+User and group ids, supplementary groups, capabilities and securebits are
+the runtime's (`crates/runtime/src/cred.rs`), changed by Linux's rules, so
+`init` can drop to other users and keep chosen capabilities while the host
+process keeps its own ids. A program starts with the host's real ids, or
+those `anzu run --uid` gives; root starts with every capability. File
+permission checks are still the host's.
+
 ## Descriptors and binder
 
 Each `Process` maps guest descriptors to open files, so two processes can
@@ -101,8 +110,8 @@ for the whole host process, and binder's thread ids are the runtime's tids.
 
 1. Per-thread state (done).
 2. Guest threads and `futex` (done).
-3. The guest's own descriptor table and the record of mappings (done);
-   credentials and working directory per process.
+3. The guest's own descriptor table, the record of mappings, and
+   credentials (done).
 4. In-process `execve`, then `clone` without `CLONE_VM` and `wait4` on
    runtime pids; host `fork` and host `execve` leave the runtime.
 5. The image's `servicemanager` and a client in one host process, over

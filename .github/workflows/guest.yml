@@ -35,6 +35,7 @@ jobs:
             target/guest/binder
             target/guest/threads
             target/guest/pthreads
+            target/guest/creds
             target/guest/dynamic
 
   # A small guest root out of an AOSP build (docs/system-image.md) for the

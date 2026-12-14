@@ -270,6 +270,8 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
     let (fds, kept) = super::files::for_exec();
     push(b"--fds");
     push(fds.as_bytes());
+    push(b"--cred");
+    push(super::ids::for_exec().as_bytes());
     if exec.strace {
         push(b"--strace");
     }
