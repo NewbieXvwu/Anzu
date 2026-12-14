@@ -1,33 +1,82 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Linux first, macOS last: host-neutral checks run on Linux, and the guest
+# workflow, whose macOS job is the only part that needs a Mac, starts only
+# once they pass. Pull requests run macOS 26; macOS 15 runs once a day.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  # 03:47 UTC: night in the Americas and Europe, where most macOS runner use
+  # is; an odd minute, since scheduled runs bunch up at the top of the hour.
+  schedule:
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: macOS runner for the guest workflow
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
 
 permissions:
   contents: read
+
+# A newer push to a pull request cancels its older run; runs on main finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Whether the pull request touches anything but documentation and
+  # templates. Everything else always counts as code.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo code=true >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git diff --name-only "$BASE"...HEAD > "$RUNNER_TEMP/changed"
+          cat "$RUNNER_TEMP/changed"
+          if grep -Ev '(\.md$|^docs/|^LICENSES/|^LICENSE$|^\.github/ISSUE_TEMPLATE/)' "$RUNNER_TEMP/changed" >/dev/null; then
+            echo code=true >> "$GITHUB_OUTPUT"
+          else
+            echo code=false >> "$GITHUB_OUTPUT"
+          fi
+
   rust:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # Installs the toolchain rust-toolchain.toml pins.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Install imagefs test tools
-        if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs erofs-utils fakeroot
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: python3 -m py_compile tools/*.py
+
+  guest:
+    needs: [changes, rust]
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/guest.yml
+    with:
+      macos: ${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}

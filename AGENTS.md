@@ -42,7 +42,18 @@ cargo test
 ```
 
 CI runs the same on Linux and on arm64 macOS. Code must stay warning-free
-under those flags. `rust-toolchain.toml` pins the Rust version; moving to a
+under those flags.
+
+macOS runners are scarce, so CI is Linux first. A macOS job holds only what
+needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
+host build); anything that runs on Linux (`ubuntu-24.04`, or
+`ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
+the Linux jobs. Pull requests and `main` run macOS 26; macOS 15 runs once a
+day on a schedule. A newer push to a pull request cancels its older runs,
+and a pull request that changes only documentation or templates skips the
+macOS jobs.
+
+`rust-toolchain.toml` pins the Rust version; moving to a
 new stable release is a one-line pull request that also raises
 `rust-version` in `Cargo.toml`.
 

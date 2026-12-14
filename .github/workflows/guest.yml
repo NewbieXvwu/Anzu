@@ -1,13 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Builds the guest test programs, checks them under qemu-user (real Linux
-# semantics) and runs them translated on arm64 macOS.
+# semantics) and runs them translated on arm64 macOS. The CI workflow calls
+# it once its Linux checks pass; the macOS job starts only after qemu-user
+# agrees, and it holds everything else that needs a Mac.
 name: guest
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
+    inputs:
+      macos:
+        type: string
+        default: macos-26
   workflow_dispatch:
+    inputs:
+      macos:
+        description: macOS runner
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
 
 permissions:
   contents: read
@@ -94,13 +104,12 @@ jobs:
           GUEST_ROOT=work/mini-root GUEST_COMMANDS=1 tests/guest/qemu.sh target/guest
 
   macos:
-    needs: [build, image]
+    needs: [build, image, qemu]
     strategy:
-      fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: ["${{ inputs.macos || 'macos-26' }}"]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
@@ -115,8 +124,13 @@ jobs:
           key: mini-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tools/fetch-system-image.py') }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
+      # The Darwin-only code the Linux job cannot build or test.
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
       - run: cargo build -p anzu-cli
+        if: ${{ !cancelled() }}
       - name: Run translated programs
+        if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
       - name: Run programs from the system image through linker64
