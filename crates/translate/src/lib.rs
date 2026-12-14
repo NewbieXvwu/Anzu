@@ -1216,6 +1216,44 @@ mod tests {
     }
 
     #[test]
+    fn widely_separated_code_needs_independent_stub_ranges() {
+        let mut f = exec_with_code(&CODE);
+        let far = BASE + (1 << 29);
+        f[56] = 2;
+        let mut extra = Vec::new();
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: elf::PF_R.0 | elf::PF_X.0,
+            p_offset: PAGE,
+            p_vaddr: far,
+            p_filesz: 4,
+            p_memsz: PAGE,
+            p_align: PAGE,
+        }
+        .write(&mut extra);
+        f[120..176].copy_from_slice(&extra);
+        f.resize(PAGE as usize, 0);
+        f.extend_from_slice(&CODE[1].to_le_bytes());
+        let t = translate(&f, TpMode::Stub).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let headers = image.program_headers(&t.image).unwrap();
+        for (site, off) in [(BASE + CODE_AT + 4, CODE_AT + 4), (far, PAGE)] {
+            let target = branch_target(site, words_at(&t.elf, off, 1)[0]);
+            let stub = image.bytes_at(&t.image, target, 24).unwrap();
+            let ph = headers
+                .iter()
+                .find(|p| p.p_type == elf::PT_LOAD.0 && p.p_vaddr == target)
+                .unwrap();
+            assert_eq!(stub, &t.elf[ph.p_offset as usize..][..24]);
+            assert_eq!(
+                branch_target(target + 20, words_at(stub, 20, 1)[0]),
+                site + 4
+            );
+        }
+        assert!(t.elf.len() < 10 * PAGE as usize);
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
