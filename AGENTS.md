@@ -144,5 +144,5 @@ scope.
   a pull request merges, its line in Roadmap issue #4's agent-ready list is
   ticked, in both languages.
 
-New agent-ready issues use the "Agent task" issue form, in English with the
+New agent-ready issues use the "Agent task" issue template, in English with the
 Chinese translation below.
