@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anzu_abi::errno::*;
 use anzu_abi::nr;
 
-use super::fs;
+use super::{files, fs};
 use crate::errno::from_darwin;
 
 static STRACE: AtomicBool = AtomicBool::new(false);
@@ -71,23 +71,27 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     if flags & LINUX_MAP_NORESERVE != 0 {
         f |= libc::MAP_NORESERVE;
     }
-    let fd = if flags & LINUX_MAP_ANONYMOUS != 0 {
+    let file = if flags & LINUX_MAP_ANONYMOUS != 0 {
         f |= libc::MAP_ANON;
-        -1
+        None
     } else {
-        fd as i32
+        match files::get(fd as i32) {
+            Ok(file) => Some(file),
+            Err(e) => return -e,
+        }
     };
+    let fd = file.as_ref().map_or(-1, |f| f.fd());
     let noreplace = flags & LINUX_MAP_FIXED_NOREPLACE != 0 && flags & LINUX_MAP_FIXED == 0;
-    if fd >= 0
+    if let Some(file) = &file
         && !noreplace
-        && let Some(r) = super::binder::mmap(fd, addr, len, prot, flags & LINUX_MAP_FIXED != 0)
+        && let Some(r) = super::binder::mmap(file, addr, len, prot, flags & LINUX_MAP_FIXED != 0)
     {
         return r;
     }
     let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
-    if fd >= 0
+    if let Some(file) = &file
         && !noreplace
-        && let Some(r) = super::translated::mmap(fd, addr, len, host_prot, f, off)
+        && let Some(r) = super::translated::mmap(file, addr, len, host_prot, f, off)
     {
         return r;
     }
@@ -121,16 +125,22 @@ const LINUX_O_NONBLOCK: u64 = 0o4000;
 const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 
 fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
+    let min = i32::try_from(arg).unwrap_or(-1);
+    match cmd {
+        0 => return files::dup(fd, min, false),
+        LINUX_F_DUPFD_CLOEXEC => return files::dup(fd, min, true),
+        1 => return files::cloexec(fd),
+        2 => return files::set_cloexec(fd, arg & 1 != 0),
+        _ => {}
+    }
+    let file = match files::get(fd) {
+        Ok(f) => f,
+        Err(e) => return -e,
+    };
+    let fd = file.fd();
     // SAFETY: none of these commands take a pointer.
     unsafe {
         match cmd {
-            0 => super::fs::duplicated(fd, ret(libc::fcntl(fd, libc::F_DUPFD, arg as i32).into())),
-            LINUX_F_DUPFD_CLOEXEC => super::fs::duplicated(
-                fd,
-                ret(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as i32).into()),
-            ),
-            1 => ret(libc::fcntl(fd, libc::F_GETFD).into()),
-            2 => ret(libc::fcntl(fd, libc::F_SETFD, arg as i32).into()),
             3 => {
                 let r = libc::fcntl(fd, libc::F_GETFL);
                 if r == -1 {
@@ -276,6 +286,15 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
 }
 
 /// The calling guest thread's id.
+/// Runs `f` on the host descriptor of guest descriptor `fd`, holding its
+/// file open meanwhile; `-EBADF` if `fd` is not open.
+fn on_fd(fd: u64, f: impl FnOnce(i32) -> i64) -> i64 {
+    match i32::try_from(fd).map_err(|_| EBADF).and_then(files::get) {
+        Ok(file) => f(file.fd()),
+        Err(e) => -e,
+    }
+}
+
 pub(super) fn gettid() -> i32 {
     super::task::this().tid()
 }
@@ -347,19 +366,27 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
     // address space, used as the corresponding Linux call would use them.
     unsafe {
         match nr {
-            nr::WRITE => ret(libc::write(a[0] as i32, a[1] as *const _, a[2] as usize) as i64),
-            nr::READ => ret(libc::read(a[0] as i32, a[1] as *mut _, a[2] as usize) as i64),
-            nr::WRITEV => ret(libc::writev(a[0] as i32, a[1] as *const _, a[2] as i32) as i64),
-            nr::READV => ret(libc::readv(a[0] as i32, a[1] as *const _, a[2] as i32) as i64),
-            nr::CLOSE => fs::close(a[0] as i32),
-            nr::FSTAT => {
+            nr::WRITE => on_fd(a[0], |fd| {
+                ret(libc::write(fd, a[1] as *const _, a[2] as usize) as i64)
+            }),
+            nr::READ => on_fd(a[0], |fd| {
+                ret(libc::read(fd, a[1] as *mut _, a[2] as usize) as i64)
+            }),
+            nr::WRITEV => on_fd(a[0], |fd| {
+                ret(libc::writev(fd, a[1] as *const _, a[2] as i32) as i64)
+            }),
+            nr::READV => on_fd(a[0], |fd| {
+                ret(libc::readv(fd, a[1] as *const _, a[2] as i32) as i64)
+            }),
+            nr::CLOSE => files::close(a[0] as i32),
+            nr::FSTAT => on_fd(a[0], |fd| {
                 let mut s: libc::stat = std::mem::zeroed();
-                let r = ret(libc::fstat(a[0] as i32, &mut s).into());
+                let r = ret(libc::fstat(fd, &mut s).into());
                 if r == 0 {
                     linux_stat(&s, a[1] as *mut u8);
                 }
                 r
-            }
+            }),
             nr::EXIT => super::signal::exit_thread(a[0] as i32 & 0xff),
             nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
             nr::GETPID => libc::getpid().into(),
@@ -475,7 +502,10 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::PRCTL => prctl(a[0]),
-            nr::IOCTL => super::binder::ioctl(a[0] as i32, a[1], a[2]).unwrap_or(-ENOTTY),
+            nr::IOCTL => match files::get(a[0] as i32) {
+                Ok(f) => super::binder::ioctl(&f, a[1], a[2]).unwrap_or(-ENOTTY),
+                Err(e) => -e,
+            },
             nr::OPENAT => fs::openat(a[0] as i32, a[1], a[2], a[3]),
             nr::NEWFSTATAT => fs::newfstatat(a[0] as i32, a[1], a[2], a[3]),
             nr::FACCESSAT => fs::faccessat(a[0] as i32, a[1], a[2], 0),
@@ -483,18 +513,12 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::READLINKAT => fs::readlinkat(a[0] as i32, a[1], a[2], a[3]),
             nr::GETDENTS64 => fs::getdents64(a[0] as i32, a[1], a[2]),
             nr::LSEEK => fs::lseek(a[0] as i32, a[1], a[2]),
-            nr::PREAD64 => ret(libc::pread(
-                a[0] as i32,
-                a[1] as *mut _,
-                a[2] as usize,
-                a[3] as libc::off_t,
-            ) as i64),
-            nr::PWRITE64 => ret(libc::pwrite(
-                a[0] as i32,
-                a[1] as *const _,
-                a[2] as usize,
-                a[3] as libc::off_t,
-            ) as i64),
+            nr::PREAD64 => on_fd(a[0], |fd| {
+                ret(libc::pread(fd, a[1] as *mut _, a[2] as usize, a[3] as libc::off_t) as i64)
+            }),
+            nr::PWRITE64 => on_fd(a[0], |fd| {
+                ret(libc::pwrite(fd, a[1] as *const _, a[2] as usize, a[3] as libc::off_t) as i64)
+            }),
             nr::FSTATFS => fs::fstatfs(a[0] as i32, a[1]),
             nr::STATFS => fs::statfs(a[0], a[1]),
             nr::GETCWD => fs::getcwd(a[0], a[1]),
@@ -505,7 +529,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::RENAMEAT => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], 0),
             nr::RENAMEAT2 => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], a[4]),
             nr::SYMLINKAT => fs::symlinkat(a[0], a[1] as i32, a[2]),
-            nr::DUP => fs::duplicated(a[0] as i32, ret(libc::dup(a[0] as i32).into())),
+            nr::DUP => files::dup(a[0] as i32, 0, false),
             nr::DUP3 => fs::dup3(a[0] as i32, a[1] as i32, a[2]),
             nr::PIPE2 => fs::pipe2(a[0], a[1]),
             // No network or property service yet.

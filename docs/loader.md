@@ -129,7 +129,7 @@ executable pages from signed images.
   `CLONE_VM | CLONE_VFORK`, are Darwin's `fork` (macOS only). `execve`
   resolves the program in the guest root, follows `#!` lines, and runs
   `anzu run` again with the guest's environment, working directory, signal
-  mask and ignored signals. `wait4` converts statuses and signal numbers.
+  mask, ignored signals and the descriptors that are not close-on-exec. `wait4` converts statuses and signal numbers.
 - **Test.** `tests/guest/signals.c` covers handlers, masks, the alternate
   stack, `sigsuspend`, restarts, `fork` and wait statuses;
   `commands.list` runs `sh` pipelines, command substitution, `trap`,

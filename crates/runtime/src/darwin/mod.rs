@@ -4,6 +4,7 @@
 
 mod binder;
 mod entry;
+mod files;
 mod fs;
 mod process;
 mod signal;
@@ -294,6 +295,9 @@ pub struct Options<'a> {
     pub sigmask: u64,
     /// The signals it starts ignoring; when `None`, those the host ignores.
     pub sigign: Option<u64>,
+    /// The descriptors an `execve` passed (`guest=host,...`); when `None`,
+    /// the program gets copies of the host's standard streams.
+    pub fds: Option<String>,
 }
 
 /// Loads the image at `path` and runs it with `args` (the first is the
@@ -313,6 +317,7 @@ pub fn run(
         format!("/{path}")
     };
     fs::init(root, exe, opts.cwd.clone().unwrap_or_else(|| "/".into()));
+    files::init(opts.fds.as_deref())?;
     process::set_exec(process::Exec {
         exe: std::env::current_exe()
             .and_then(std::fs::canonicalize)

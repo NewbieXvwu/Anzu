@@ -133,13 +133,21 @@ fn lib(guest: &str) -> Option<Arc<Lib>> {
     l
 }
 
-/// Maps file `fd` at `off` the way a translated file is mapped, if `fd` is
-/// a translated file and `off` starts one of its code or slot segments.
+/// Maps `file` at `off` the way a translated file is mapped, if it is a
+/// translated file and `off` starts one of its code or slot segments.
 /// `prot` and `flags` are Darwin values. Returns the result as `mmap` would.
-pub fn mmap(fd: i32, addr: u64, len: u64, prot_: i32, flags: i32, off: u64) -> Option<i64> {
+pub(super) fn mmap(
+    file: &super::files::File,
+    addr: u64,
+    len: u64,
+    prot_: i32,
+    flags: i32,
+    off: u64,
+) -> Option<i64> {
     DIR.get()?;
-    let guest = super::fs::guest_path(fd)?;
-    let lib = lib(&guest)?;
+    let guest = file.path.as_deref()?;
+    let fd = file.fd();
+    let lib = lib(guest)?;
     let (_, seg) = lib
         .loads
         .iter()

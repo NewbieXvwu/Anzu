@@ -267,6 +267,9 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
     push(b"--sigign");
     push(format!("{ignored:x}").as_bytes());
     push(b"--inherit-env");
+    let (fds, kept) = super::files::for_exec();
+    push(b"--fds");
+    push(fds.as_bytes());
     if exec.strace {
         push(b"--strace");
     }
@@ -283,7 +286,9 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
     let mut ev: Vec<*const libc::c_char> = envp.iter().map(|e| e.as_ptr()).collect();
     ev.push(std::ptr::null());
     // SAFETY: NULL-terminated arrays of valid C strings.
-    ret(unsafe { libc::execve(av[0], av.as_ptr(), ev.as_ptr()) }.into())
+    let r = ret(unsafe { libc::execve(av[0], av.as_ptr(), ev.as_ptr()) }.into());
+    super::files::exec_failed(&kept);
+    r
 }
 
 /// `wait4(pid, status, options, rusage)`.

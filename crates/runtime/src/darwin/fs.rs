@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! File system calls. Paths resolve through [`crate::vfs::Root`]; guest
-//! file descriptors are still host ones, and the runtime remembers the guest
-//! path of each one it opened, for `*at` calls, `fchdir` and
-//! `/proc/self/fd`.
+//! File system calls. Paths resolve through [`crate::vfs::Root`]; each
+//! open file remembers its guest path ([`super::files`]), for `*at` calls,
+//! `fchdir` and `/proc/self/fd`.
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirEntryExt, FileTypeExt};
@@ -13,6 +11,7 @@ use std::sync::Mutex;
 
 use anzu_abi::errno::*;
 
+use super::files;
 use super::syscall::{errno, linux_stat, ret};
 use crate::vfs::{Resolved, Root};
 
@@ -21,7 +20,8 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 
-struct Dir {
+/// A directory's entries, read once, and the position in them.
+pub(super) struct Dir {
     entries: Vec<(u64, u8, Vec<u8>)>,
     pos: usize,
 }
@@ -30,8 +30,6 @@ struct Fs {
     root: Root,
     cwd: String,
     exe: String,
-    paths: HashMap<i32, String>,
-    dirs: HashMap<i32, Dir>,
 }
 
 static FS: Mutex<Option<Fs>> = Mutex::new(None);
@@ -39,18 +37,12 @@ static FS: Mutex<Option<Fs>> = Mutex::new(None);
 /// Makes `root` the guest's file system; `exe` is the program's guest path
 /// and `cwd` its working directory.
 pub fn init(root: Root, exe: String, cwd: String) {
-    *FS.lock().unwrap() = Some(Fs {
-        root,
-        cwd,
-        exe,
-        paths: HashMap::new(),
-        dirs: HashMap::new(),
-    });
+    *FS.lock().unwrap() = Some(Fs { root, cwd, exe });
 }
 
-/// The guest path `fd` was opened at, if the runtime opened it.
+/// The guest path `fd` was opened at, if it has one.
 pub fn guest_path(fd: i32) -> Option<String> {
-    with(|fs| fs.paths.get(&fd).cloned())
+    files::get(fd).ok()?.path.clone()
 }
 
 /// Resolves an absolute guest path, following every link.
@@ -78,8 +70,6 @@ fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {
         root: Root::new("/", None),
         cwd: "/".to_owned(),
         exe: String::new(),
-        paths: HashMap::new(),
-        dirs: HashMap::new(),
     });
     f(fs)
 }
@@ -111,7 +101,7 @@ impl Fs {
         if path.starts_with('/') || dirfd == AT_FDCWD {
             return Ok(self.cwd.clone());
         }
-        self.paths.get(&dirfd).cloned().ok_or(EBADF)
+        files::get(dirfd)?.path.clone().ok_or(ENOTDIR)
     }
 
     fn target(&self, dirfd: i32, path: &str, follow: bool) -> Result<Target, i64> {
@@ -133,7 +123,10 @@ impl Fs {
             }
             Some(fd) if fd.starts_with("/fd/") => {
                 let n: i32 = fd[4..].parse().map_err(|_| ENOENT)?;
-                let p = self.paths.get(&n).cloned().ok_or(ENOENT)?;
+                let p = files::get(n)
+                    .ok()
+                    .and_then(|f| f.path.clone())
+                    .ok_or(ENOENT)?;
                 return if follow {
                     self.root.resolve("/", &p, true).map(Target::File)
                 } else {
@@ -224,37 +217,14 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::Dir) => return -EACCES,
             Err(e) => return -e,
         };
+        let host = f & !libc::O_CLOEXEC | libc::O_CLOEXEC;
         // SAFETY: a plain open of a host path.
-        let fd = unsafe { libc::open(cstr(&r.host).as_ptr(), f, mode as libc::c_uint) };
+        let fd = unsafe { libc::open(cstr(&r.host).as_ptr(), host, mode as libc::c_uint) };
         if fd < 0 {
             return errno();
         }
-        fs.paths.insert(fd, r.guest);
-        fd.into()
+        files::install_host(fd, Some(r.guest), f & libc::O_CLOEXEC != 0)
     })
-}
-
-pub fn close(fd: i32) -> i64 {
-    super::binder::closing(fd);
-    with(|fs| {
-        fs.paths.remove(&fd);
-        fs.dirs.remove(&fd);
-    });
-    // SAFETY: closing a descriptor the guest names.
-    ret(unsafe { libc::close(fd) }.into())
-}
-
-/// Records that `new` refers to what `old` does (dup, F_DUPFD, dup3).
-pub fn duplicated(old: i32, new: i64) -> i64 {
-    if new >= 0 {
-        super::binder::duplicated(old, new as i32);
-        with(|fs| {
-            if let Some(p) = fs.paths.get(&old).cloned() {
-                fs.paths.insert(new as i32, p);
-            }
-        });
-    }
-    new
 }
 
 pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
@@ -262,21 +232,7 @@ pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
     if old == new || flags & !O_CLOEXEC != 0 {
         return -EINVAL;
     }
-    super::binder::closing(new);
-    with(|fs| {
-        fs.paths.remove(&new);
-        fs.dirs.remove(&new);
-    });
-    // SAFETY: plain descriptor calls.
-    let r = unsafe { libc::dup2(old, new) };
-    if r < 0 {
-        return errno();
-    }
-    if flags & O_CLOEXEC != 0 {
-        // SAFETY: as above.
-        unsafe { libc::fcntl(new, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-    duplicated(old, r.into())
+    files::dup3(old, new, flags & O_CLOEXEC != 0)
 }
 
 pub fn pipe2(fds: u64, flags: u64) -> i64 {
@@ -285,22 +241,30 @@ pub fn pipe2(fds: u64, flags: u64) -> i64 {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -EINVAL;
     }
-    let mut p = [0i32; 2];
-    // SAFETY: p has room for two descriptors.
-    if unsafe { libc::pipe(p.as_mut_ptr()) } < 0 {
+    let mut h = [0i32; 2];
+    // SAFETY: h has room for two descriptors.
+    if unsafe { libc::pipe(h.as_mut_ptr()) } < 0 {
         return errno();
     }
-    for fd in p {
-        // SAFETY: fresh descriptors.
-        unsafe {
-            if flags & O_CLOEXEC != 0 {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            if flags & O_NONBLOCK != 0 {
-                libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
-            }
+    if flags & O_NONBLOCK != 0 {
+        for fd in h {
+            // SAFETY: a fresh descriptor.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
         }
     }
+    let cloexec = flags & O_CLOEXEC != 0;
+    let r = files::install_host(h[0], None, cloexec);
+    if r < 0 {
+        // SAFETY: the write end nobody else has.
+        unsafe { libc::close(h[1]) };
+        return r;
+    }
+    let w = files::install_host(h[1], None, cloexec);
+    if w < 0 {
+        files::close(r as i32);
+        return w;
+    }
+    let p = [r as i32, w as i32];
     // SAFETY: the guest passed room for two ints.
     unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), fds as *mut i32, 2) };
     0
@@ -313,8 +277,12 @@ pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
     };
     let mut s: libc::stat = unsafe { std::mem::zeroed() };
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        let file = match files::get(dirfd) {
+            Ok(f) => f,
+            Err(e) => return -e,
+        };
         // SAFETY: s is a valid out-buffer.
-        let r = ret(unsafe { libc::fstat(dirfd, &mut s) }.into());
+        let r = ret(unsafe { libc::fstat(file.fd(), &mut s) }.into());
         if r == 0 {
             linux_stat(&s, buf as *mut u8);
         }
@@ -420,47 +388,50 @@ fn dtype(t: std::fs::FileType) -> u8 {
 }
 
 pub fn getdents64(fd: i32, buf: u64, count: u64) -> i64 {
-    with(|fs| {
-        if !fs.dirs.contains_key(&fd) {
-            let Some(guest) = fs.paths.get(&fd) else {
-                return -EBADF;
-            };
-            let host = fs.root.host_path(guest);
-            let rd = match std::fs::read_dir(&host) {
-                Ok(rd) => rd,
-                Err(_) => return -ENOTDIR,
-            };
-            let mut entries = vec![(0, 4, b".".to_vec()), (0, 4, b"..".to_vec())];
-            for e in rd.flatten() {
-                let t = e.file_type().map(dtype).unwrap_or(0);
-                entries.push((e.ino(), t, e.file_name().as_bytes().to_vec()));
-            }
-            fs.dirs.insert(fd, Dir { entries, pos: 0 });
+    let file = match files::get(fd) {
+        Ok(f) => f,
+        Err(e) => return -e,
+    };
+    let mut dir = file.dir.lock().unwrap();
+    if dir.is_none() {
+        let Some(guest) = &file.path else {
+            return -ENOTDIR;
+        };
+        let host = with(|fs| fs.root.host_path(guest));
+        let rd = match std::fs::read_dir(&host) {
+            Ok(rd) => rd,
+            Err(_) => return -ENOTDIR,
+        };
+        let mut entries = vec![(0, 4, b".".to_vec()), (0, 4, b"..".to_vec())];
+        for e in rd.flatten() {
+            let t = e.file_type().map(dtype).unwrap_or(0);
+            entries.push((e.ino(), t, e.file_name().as_bytes().to_vec()));
         }
-        let dir = fs.dirs.get_mut(&fd).unwrap();
-        let mut out = Vec::new();
-        while let Some((ino, t, name)) = dir.entries.get(dir.pos) {
-            // struct linux_dirent64: ino, off, reclen, type, name, padding
-            let reclen = (19 + name.len() + 1).next_multiple_of(8);
-            if out.len() + reclen > count as usize {
-                break;
-            }
-            let start = out.len();
-            out.extend_from_slice(&ino.to_le_bytes());
-            out.extend_from_slice(&((dir.pos + 1) as i64).to_le_bytes());
-            out.extend_from_slice(&(reclen as u16).to_le_bytes());
-            out.push(*t);
-            out.extend_from_slice(name);
-            out.resize(start + reclen, 0);
-            dir.pos += 1;
+        *dir = Some(Dir { entries, pos: 0 });
+    }
+    let dir = dir.as_mut().unwrap();
+    let mut out = Vec::new();
+    while let Some((ino, t, name)) = dir.entries.get(dir.pos) {
+        // struct linux_dirent64: ino, off, reclen, type, name, padding
+        let reclen = (19 + name.len() + 1).next_multiple_of(8);
+        if out.len() + reclen > count as usize {
+            break;
         }
-        if out.is_empty() && dir.pos < dir.entries.len() {
-            return -EINVAL;
-        }
-        // SAFETY: the guest passed a buffer of `count` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), buf as *mut u8, out.len()) };
-        out.len() as i64
-    })
+        let start = out.len();
+        out.extend_from_slice(&ino.to_le_bytes());
+        out.extend_from_slice(&((dir.pos + 1) as i64).to_le_bytes());
+        out.extend_from_slice(&(reclen as u16).to_le_bytes());
+        out.push(*t);
+        out.extend_from_slice(name);
+        out.resize(start + reclen, 0);
+        dir.pos += 1;
+    }
+    if out.is_empty() && dir.pos < dir.entries.len() {
+        return -EINVAL;
+    }
+    // SAFETY: the guest passed a buffer of `count` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), buf as *mut u8, out.len()) };
+    out.len() as i64
 }
 
 pub fn lseek(fd: i32, off: u64, whence: u64) -> i64 {
@@ -472,18 +443,18 @@ pub fn lseek(fd: i32, off: u64, whence: u64) -> i64 {
         4 => libc::SEEK_HOLE,
         _ => return -EINVAL,
     };
-    let rewound = with(|fs| match fs.dirs.get_mut(&fd) {
-        Some(d) if w == libc::SEEK_SET => {
-            d.pos = off as usize;
-            true
-        }
-        _ => false,
-    });
-    if rewound {
+    let file = match files::get(fd) {
+        Ok(f) => f,
+        Err(e) => return -e,
+    };
+    if let Some(d) = file.dir.lock().unwrap().as_mut()
+        && w == libc::SEEK_SET
+    {
+        d.pos = off as usize;
         return off as i64;
     }
     // SAFETY: a plain lseek.
-    ret(unsafe { libc::lseek(fd, off as libc::off_t, w) })
+    ret(unsafe { libc::lseek(file.fd(), off as libc::off_t, w) })
 }
 
 fn linux_statfs(s: &libc::statfs, out: u64) {
@@ -508,9 +479,13 @@ fn linux_statfs(s: &libc::statfs, out: u64) {
 }
 
 pub fn fstatfs(fd: i32, buf: u64) -> i64 {
+    let file = match files::get(fd) {
+        Ok(f) => f,
+        Err(e) => return -e,
+    };
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: s is a valid out-buffer.
-    let r = ret(unsafe { libc::fstatfs(fd, &mut s) }.into());
+    let r = ret(unsafe { libc::fstatfs(file.fd(), &mut s) }.into());
     if r == 0 {
         linux_statfs(&s, buf);
     }
@@ -571,14 +546,16 @@ pub fn chdir(path: u64) -> i64 {
 }
 
 pub fn fchdir(fd: i32) -> i64 {
-    with(|fs| {
-        let Some(g) = fs.paths.get(&fd).cloned() else {
-            return -EBADF;
-        };
-        match fs.root.resolve("/", &g, true) {
-            Ok(r) => set_cwd(fs, r),
-            Err(e) => -e,
-        }
+    let g = match files::get(fd) {
+        Ok(f) => match &f.path {
+            Some(p) => p.clone(),
+            None => return -ENOTDIR,
+        },
+        Err(e) => return -e,
+    };
+    with(|fs| match fs.root.resolve("/", &g, true) {
+        Ok(r) => set_cwd(fs, r),
+        Err(e) => -e,
     })
 }
 

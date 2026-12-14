@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // File-system calls in the guest root (tests/guest/root): paths and links
-// resolve inside it, directories list, files are created and removed.
+// resolve inside it, directories list, files are created and removed, and
+// descriptors keep their numbers and flags.
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -97,5 +99,38 @@ int main(void) {
     fd = open("/dev/null", O_WRONLY);
     check("/dev/null", fd >= 0 && write(fd, "x", 1) == 1);
     close(fd);
+
+    // Descriptor numbers and flags, which the runtime keeps itself.
+    int lowest = open("/etc/greeting.txt", O_RDONLY);
+    close(lowest);
+    fd = open("/etc/greeting.txt", O_RDONLY | O_CLOEXEC);
+    check("lowest free descriptor", fd == lowest);
+    check("O_CLOEXEC sets FD_CLOEXEC", fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    check("F_SETFD clears it", fcntl(fd, F_SETFD, 0) == 0 && fcntl(fd, F_GETFD) == 0);
+    int high = fcntl(fd, F_DUPFD_CLOEXEC, 40);
+    check("F_DUPFD_CLOEXEC from 40", high == 40 && fcntl(high, F_GETFD) == FD_CLOEXEC);
+    check("dup shares the offset", lseek(fd, 6, SEEK_SET) == 6 && lseek(high, 0, SEEK_CUR) == 6);
+    memset(buf, 0, sizeof buf);
+    check("read through the copy", read(high, buf, 4) == 4 && strcmp(buf, "from") == 0);
+    close(fd);
+    memset(buf, 0, sizeof buf);
+    check("copy outlives the original", read(high, buf, 4) == 4 && strcmp(buf, " the") == 0);
+    check("dup3 onto a chosen number", dup3(high, 60, 0) == 60 && fcntl(60, F_GETFD) == 0);
+    close(high);
+    close(60);
+    errno = 0;
+    check("closed descriptor gives EBADF", read(60, buf, 1) < 0 && errno == EBADF);
+    errno = 0;
+    check("close twice gives EBADF", close(60) < 0 && errno == EBADF);
+    int p[2];
+    check("pipe", pipe2(p, O_CLOEXEC) == 0 && fcntl(p[0], F_GETFD) == FD_CLOEXEC);
+    check("pipe carries bytes", write(p[1], "pq", 2) == 2 && read(p[0], buf, 2) == 2 &&
+                                    memcmp(buf, "pq", 2) == 0);
+    close(p[0]);
+    close(p[1]);
+    fflush(stdout);
+    int out = dup(1);
+    check("standard output survives being closed", close(1) == 0 && dup2(out, 1) == 1);
+    close(out);
     return failures;
 }
