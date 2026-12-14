@@ -61,6 +61,7 @@ class AndroidLocalUnwinder {
   AndroidLocalUnwinder() = default;
   AndroidLocalUnwinder(const std::vector<std::string>&, const std::vector<std::string>&) {}
   void set_use_global_elf_cache(bool) {}
+  bool Unwind(AndroidUnwinderData&) { return false; }
   bool Unwind(void*, AndroidUnwinderData&) { return false; }
   bool Unwind(pid_t, AndroidUnwinderData&) { return false; }
 };
