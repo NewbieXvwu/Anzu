@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Adds what the image's own ART needs to a guest root made by mini-root.sh:
-the ART, i18n, Conscrypt and statsd APEXes and every system library their
-ELF files link against. Nothing under OUT is committed.
+the ART, i18n, Conscrypt and statsd APEXes, the system libraries ART loads
+with dlopen, and every system library these link against. Nothing under OUT is committed.
 
     tests/guest/art-root.py ROOTFS OUT
 """
@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 
+# System libraries ART loads with dlopen.
+DLOPENED = ["libartpalette-system.so"]
 APEXES = ["com.android.art", "com.android.i18n", "com.android.conscrypt", "com.android.os.statsd"]
 
 
@@ -43,6 +45,11 @@ def main():
                 p = os.path.join(top, name)
                 if not os.path.islink(p) and is_elf(p):
                     todo.append(p)
+    for lib in DLOPENED:
+        there = os.path.join(out, "system/lib64", lib)
+        if not os.path.lexists(there):
+            shutil.copy2(os.path.realpath(os.path.join(src, "system/lib64", lib)), there)
+        todo.append(there)
     seen, missing = set(), set()
     while todo:
         p = todo.pop()
