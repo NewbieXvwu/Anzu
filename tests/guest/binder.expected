@@ -1,0 +1,17 @@
+open and map: ok
+version: ok
+writable map refused: ok
+max threads: ok
+context manager: ok
+nothing to read: ok
+second process: ok
+one context manager: ok
+call waits for its reply: ok
+call arrives: ok
+data: ok
+security context: ok
+descriptor: ok
+reply sent: ok
+reply arrives: ok
+unknown ioctl: ok
+close: ok

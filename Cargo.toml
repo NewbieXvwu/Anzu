@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 anzu-abi = { path = "crates/abi" }
+anzu-binder = { path = "crates/binder" }
 anzu-elf = { path = "crates/elf" }
 anzu-image = { path = "crates/image" }
 anzu-runtime = { path = "crates/runtime" }

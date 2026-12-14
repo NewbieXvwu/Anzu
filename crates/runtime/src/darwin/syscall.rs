@@ -78,6 +78,12 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         fd as i32
     };
     let noreplace = flags & LINUX_MAP_FIXED_NOREPLACE != 0 && flags & LINUX_MAP_FIXED == 0;
+    if fd >= 0
+        && !noreplace
+        && let Some(r) = super::binder::mmap(fd, addr, len, prot, flags & LINUX_MAP_FIXED != 0)
+    {
+        return r;
+    }
     let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
     if fd >= 0
         && !noreplace
@@ -270,6 +276,13 @@ pub(super) fn linux_stat(s: &libc::stat, out: *mut u8) {
 }
 
 /// `clone` with flags the runtime cannot honour yet.
+/// The calling guest thread's id: the process id, while each guest
+/// process has one thread.
+pub(super) fn gettid() -> i32 {
+    // SAFETY: a plain process query.
+    unsafe { libc::getpid() }
+}
+
 pub(super) fn not_implemented_clone(flags: u64) -> i64 {
     if STRACE.load(Ordering::Relaxed) {
         eprintln!("anzu: clone flags {flags:#x} are not supported");
@@ -331,7 +344,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 r
             }
             nr::EXIT | nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
-            nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => libc::getpid().into(),
+            nr::GETPID | nr::SET_TID_ADDRESS => libc::getpid().into(),
+            nr::GETTID => gettid().into(),
             nr::GETPPID => libc::getppid().into(),
             nr::GETPGID => ret(libc::getpgid(a[0] as i32).into()),
             nr::SETPGID => ret(libc::setpgid(a[0] as i32, a[1] as i32).into()),
@@ -424,7 +438,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::PRCTL => prctl(a[0]),
-            nr::IOCTL => -ENOTTY,
+            nr::IOCTL => super::binder::ioctl(a[0] as i32, a[1], a[2]).unwrap_or(-ENOTTY),
             nr::OPENAT => fs::openat(a[0] as i32, a[1], a[2], a[3]),
             nr::NEWFSTATAT => fs::newfstatat(a[0] as i32, a[1], a[2], a[3]),
             nr::FACCESSAT => fs::faccessat(a[0] as i32, a[1], a[2], 0),
