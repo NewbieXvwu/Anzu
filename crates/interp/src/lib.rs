@@ -8,6 +8,28 @@
 //! trait (with [`HostMemory`] reading/writing host memory directly and using
 //! real host atomics for exclusives and LSE instructions) and [`SysRegHandler`]
 //! callback for runtime-owned system registers.
+//!
+//! ## PAuth, BTI, and the hint space
+//!
+//! Darwin disables the `IA`/`IB`/`DA`/`DB` Pointer Authentication keys in plain
+//! `arm64` processes and Anzu never advertises `HWCAP_PACA`, `HWCAP_PACG`, or
+//! `HWCAP2_BTI` (and never maps `PROT_BTI`). The interpreter mirrors that host
+//! behaviour:
+//!
+//! - Every `HINT #imm` encoding (`0..=127`, including `PACI*SP`, `AUTI*SP`,
+//!   `PACIBZ`, `BTI*`, `CSDB`, `ESB`, `PSB`, `TSB`, `CLRBHB`, `CHKFEAT`) is a
+//!   NOP, except `XPACLRI` (`HINT #7`), which strips PAC bits from `X30`
+//!   regardless of key enable state.
+//! - Non-hint PAuth instructions (`PAC*`/`AUT*` 1-source forms, `BRAA*`/
+//!   `BLRAA*`/`RETAA`/`RETAB`, and `LDRAA`/`LDRAB` with optional pre-index
+//!   writeback; `ERETAA`/`ERETAB` remain undefined at EL0) execute as with keys
+//!   disabled: identity for `PAC*`/`AUT*`, plain branch or load, and
+//!   architectural `Strip` for `XPACI`/`XPACD`. `PACGA` writes zero (clearing
+//!   the architectural zero low 32 bits; Darwin's secret per-process `APGAKey` /
+//!   `FEAT_PACIMP` MAC is not exposed to the interpreter and `HWCAP_PACG` stays
+//!   unadvertised).
+//! - BTI performs no landing-pad (`PSTATE.BTYPE`) checks because Anzu never
+//!   maps `PROT_BTI` pages.
 
 pub mod dispatch;
 pub mod features;

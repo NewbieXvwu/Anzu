@@ -3559,3 +3559,75 @@ b3430287 bfi x7, x20, #61, #1
 6eddff59 bfmlalt v25.4s, v26.8h, v29.8h
 0fe7f08f bfmlalb v15.4s, v4.8h, v7.h[2]
 0f74fbac bfdot v12.2s, v29.4h, v20.2h[3]
+# [pauth]
+d503201f nop
+d503203f yield
+d503209f sev
+d50320bf sevl
+d50320df dgh
+d50320ff xpaclri
+d503211f pacia1716
+d503215f pacib1716
+d503219f autia1716
+d50321df autib1716
+d503221f esb
+d503223f psb csync
+d503225f tsb csync
+d503229f csdb
+d50322df clrbhb
+d503231f paciaz
+d503233f paciasp
+d503235f pacibz
+d503237f pacibsp
+d503239f autiaz
+d50323bf autiasp
+d50323df autibz
+d50323ff autibsp
+d503241f bti
+d503245f bti c
+d503249f bti j
+d50324df bti jc
+d503251f chkfeat x16
+d5032fff hint #127
+dac10020 pacia x0, x1
+dac103e0 pacia x0, sp
+dac10462 pacib x2, x3
+dac108a4 pacda x4, x5
+dac10ce6 pacdb x6, x7
+dac11020 autia x0, x1
+dac113e0 autia x0, sp
+dac11462 autib x2, x3
+dac118a4 autda x4, x5
+dac11ce6 autdb x6, x7
+dac123e0 paciza x0
+dac127e1 pacizb x1
+dac12be2 pacdza x2
+dac12fe3 pacdzb x3
+dac133e0 autiza x0
+dac137e1 autizb x1
+dac13be2 autdza x2
+dac13fe3 autdzb x3
+dac143e0 xpaci x0
+dac147e1 xpacd x1
+9ac23020 pacga x0, x1, x2
+9adf3020 pacga x0, x1, sp
+d61f083f braaz x1
+d61f0c5f brabz x2
+d63f087f blraaz x3
+d63f0c9f blrabz x4
+d71f0822 braa x1, x2
+d71f083f braa x1, sp
+d71f0c43 brab x2, x3
+d73f0864 blraa x3, x4
+d73f0c85 blrab x4, x5
+d65f0bff retaa
+d65f0fff retab
+f8200420 ldraa x0, [x1]
+f8202420 ldraa x0, [x1, #16]
+f87fe420 ldraa x0, [x1, #-16]
+f8203c20 ldraa x0, [x1, #24]!
+f87fdc20 ldraa x0, [x1, #-24]!
+f8a04462 ldrab x2, [x3, #32]
+f8ffc462 ldrab x2, [x3, #-32]
+f8a05c62 ldrab x2, [x3, #40]!
+f8a02fe2 ldrab x2, [sp, #16]!

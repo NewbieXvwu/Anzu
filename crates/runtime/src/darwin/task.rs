@@ -212,7 +212,7 @@ impl Process {
         {
             let mut c = parent.children.lock().unwrap();
             if let Some(child) = c.iter_mut().find(|c| c.pid == pid) {
-                child.status = Some(status);
+                child.status = Some((status, super::ids::with(|c| c.uid)));
             }
         }
         parent.child_ended.notify_all();
@@ -223,8 +223,8 @@ impl Process {
 /// A child of a process, live or ended.
 pub(super) struct Child {
     pub pid: i32,
-    /// The Linux wait status once it has ended.
-    pub status: Option<i32>,
+    /// The Linux wait status and real uid at exit, for wait4 and waitid.
+    pub status: Option<(i32, u32)>,
 }
 
 /// The live guest processes, by process id.
