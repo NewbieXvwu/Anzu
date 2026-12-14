@@ -8,13 +8,14 @@ header addresses relative to its window, and relocation compares and
 moves the low 32 bits and rebases native pointers on the runtime's
 window.
 ---
- art/dex2oat/linker/image_writer.cc  |  3 ++-
- art/runtime/gc/heap.h               |  4 +++-
- art/runtime/gc/space/image_space.cc | 25 ++++++++++++++++---------
+ art/dex2oat/linker/image_writer.cc  |  3 +-
+ art/runtime/class_linker.cc         | 47 +++++++++++++++++++++++++++++
+ art/runtime/gc/heap.h               |  4 ++-
+ art/runtime/gc/space/image_space.cc | 25 +++++++++------
  art/runtime/oat/image-inl.h         |  2 +-
- art/runtime/oat/image.cc            |  3 ++-
- art/runtime/oat/image.h             | 17 ++++++++++++-----
- 6 files changed, 36 insertions(+), 18 deletions(-)
+ art/runtime/oat/image.cc            |  3 +-
+ art/runtime/oat/image.h             | 17 ++++++++---
+ 7 files changed, 83 insertions(+), 18 deletions(-)
 
 diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
 index cfd76803ac6e59a202ce73123c5126e33138bef7..12d35eca4cd8fb4df0480399ad8f041655eb6ece 100644
@@ -30,6 +31,64 @@ index cfd76803ac6e59a202ce73123c5126e33138bef7..12d35eca4cd8fb4df0480399ad8f0416
        image_objects_offset_begin_(0),
        image_infos_(oat_filenames.size()),
        jni_stub_map_(JniStubKeyHash(compiler_options.GetInstructionSet()),
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+index eaff8061e114ae394a7a89d31a1cad5e28b41653..f7395a93b5549a2382838d16f8d6608ee8d3eff3 100644
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -1426,6 +1426,53 @@ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
+   quick_generic_jni_trampoline_ = default_oat_header.GetQuickGenericJniTrampoline();
+   quick_to_interpreter_bridge_trampoline_ = default_oat_header.GetQuickToInterpreterBridge();
+   nterp_trampoline_ = default_oat_header.GetNterpTrampoline();
++#ifdef __APPLE__
++  if (!runtime->IsAotCompiler()) {
++    // Darwin only runs signed code, and an oat file is not signed. A boot image
++    // carries no compiled code here, only the oat file's trampolines: point
++    // every method at the runtime's own stubs instead.
++    const void* const oat_stubs[] = {
++        quick_resolution_trampoline_, quick_imt_conflict_trampoline_,
++        quick_generic_jni_trampoline_, quick_to_interpreter_bridge_trampoline_,
++        nterp_trampoline_, jni_dlsym_lookup_trampoline_, jni_dlsym_lookup_critical_trampoline_};
++    const void* const runtime_stubs[] = {
++        GetQuickResolutionStub(), GetQuickImtConflictStub(), GetQuickGenericJniStub(),
++        GetQuickToInterpreterBridge(), interpreter::GetNterpEntryPoint(),
++        GetJniDlsymLookupStub(), GetJniDlsymLookupCriticalStub()};
++    static_assert(std::size(oat_stubs) == std::size(runtime_stubs));
++    auto to_runtime_stub = [&](const void* code) {
++      for (size_t i = 0; i < std::size(oat_stubs); ++i) {
++        if (code == oat_stubs[i]) {
++          return runtime_stubs[i];
++        }
++      }
++      return code;
++    };
++    const PointerSize pointer_size = image_pointer_size_;
++    for (gc::space::ImageSpace* space : spaces) {
++      space->GetImageHeader().VisitPackedArtMethods(
++          [&](ArtMethod& method) REQUIRES_SHARED(Locks::mutator_lock_) {
++            method.SetEntryPointFromQuickCompiledCodePtrSize(
++                to_runtime_stub(method.GetEntryPointFromQuickCompiledCodePtrSize(pointer_size)),
++                pointer_size);
++            // A native method's data is its JNI lookup stub until it is linked.
++            if (!method.IsRuntimeMethod() && method.IsNative()) {
++              method.SetDataPtrSize(to_runtime_stub(method.GetDataPtrSize(pointer_size)),
++                                    pointer_size);
++            }
++          },
++          space->Begin(),
++          pointer_size);
++    }
++    quick_resolution_trampoline_ = runtime_stubs[0];
++    quick_imt_conflict_trampoline_ = runtime_stubs[1];
++    quick_generic_jni_trampoline_ = runtime_stubs[2];
++    quick_to_interpreter_bridge_trampoline_ = runtime_stubs[3];
++    nterp_trampoline_ = runtime_stubs[4];
++    jni_dlsym_lookup_trampoline_ = runtime_stubs[5];
++    jni_dlsym_lookup_critical_trampoline_ = runtime_stubs[6];
++  }
++#endif
+   if (kIsDebugBuild) {
+     // Check that the other images use the same trampoline.
+     for (size_t i = 1; i < oat_files.size(); ++i) {
 diff --git a/art/runtime/gc/heap.h b/art/runtime/gc/heap.h
 index ca1246bcd830a8bdf8abd8b606380570869c9a12..192fb680b2eeef99821fe5f32e11024fca70fb05 100644
 --- a/art/runtime/gc/heap.h

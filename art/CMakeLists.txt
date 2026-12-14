@@ -147,10 +147,12 @@ list(FILTER runtime_sources EXCLUDE REGEX "\\.S$")
 list(FILTER runtime_sources EXCLUDE REGEX "/exec_utils\\.cc$")
 art_enum_source(runtime_enums art/runtime art_operator_srcs)
 add_library(art_runtime_cpp OBJECT ${runtime_sources} ${runtime_enums}
-  "${DARWIN}/platform/exec_utils_darwin.cc" "${DARWIN}/platform/intrinsics_names.cc"
-  "${DARWIN}/platform/odr_statslog_darwin.cc")
+  "${DARWIN}/platform/exec_utils_darwin.cc" "${DARWIN}/platform/odr_statslog_darwin.cc")
 add_dependencies(art_runtime_cpp art_asm_header)
 target_link_libraries(art_runtime_cpp PRIVATE art_config artprofile artelf nativeloader)
+# dex2oat gets this operator from the optimizing compiler instead.
+add_library(art_runtime_intrinsic_names OBJECT "${DARWIN}/platform/intrinsics_names.cc")
+target_link_libraries(art_runtime_intrinsic_names PRIVATE art_config)
 
 add_library(art_darwin_platform STATIC "${DARWIN}/platform/futex_darwin.cc"
   "${DARWIN}/platform/thread_niceness_darwin.cc")
@@ -197,7 +199,8 @@ add_library(art_runtime_asm OBJECT ${apple_asm})
 # Linked strictly: never -undefined dynamic_lookup, which would hide missing
 # runtime pieces until a call reaches them.
 add_library(art_runtime SHARED
-  $<TARGET_OBJECTS:art_runtime_cpp> $<TARGET_OBJECTS:art_runtime_asm>)
+  $<TARGET_OBJECTS:art_runtime_cpp> $<TARGET_OBJECTS:art_runtime_asm>
+  $<TARGET_OBJECTS:art_runtime_intrinsic_names>)
 target_link_libraries(art_runtime PRIVATE art_config artprofile artelf nativeloader
   nativehelper art_darwin_platform art_lz4 sigchain)
 set_target_properties(art_runtime PROPERTIES OUTPUT_NAME art)
