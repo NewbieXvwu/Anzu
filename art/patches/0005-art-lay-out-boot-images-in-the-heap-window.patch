@@ -9,19 +9,56 @@ moves the low 32 bits and rebases native pointers on the runtime's
 window. On Darwin, which only runs signed code, image methods use the
 runtime's stubs in place of the oat file's trampolines.
 ---
- art/dex2oat/linker/image_writer.cc  |  3 +-
+ art/dex2oat/linker/image_writer.cc  | 11 ++++---
  art/runtime/class_linker.cc         | 47 +++++++++++++++++++++++++++++
  art/runtime/gc/heap.h               |  4 ++-
  art/runtime/gc/space/image_space.cc | 25 +++++++++------
+ art/runtime/lock_word.h             | 12 ++++++++
  art/runtime/oat/image-inl.h         |  2 +-
  art/runtime/oat/image.cc            |  3 +-
  art/runtime/oat/image.h             | 17 ++++++++---
- 7 files changed, 83 insertions(+), 18 deletions(-)
+ 8 files changed, 99 insertions(+), 22 deletions(-)
 
 diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
-index cfd76803ac6e59a202ce73123c5126e33138bef7..12d35eca4cd8fb4df0480399ad8f041655eb6ece 100644
+index cfd76803ac6e59a202ce73123c5126e33138bef7..56d92f633d0b9508837a22ee6c8deba61b4bccce 100644
 --- a/art/dex2oat/linker/image_writer.cc
 +++ b/art/dex2oat/linker/image_writer.cc
+@@ -683,7 +683,7 @@ void ImageWriter::SetImageBinSlot(ObjPtr<mirror::Object> object, BinSlot bin_slo
+   if (UseCompactObjectHeader()) {
+     bin_slots_.insert(std::make_pair(object.Ptr(), bin_slot.Uint32Value()));
+   } else {
+-    object->SetLockWord(LockWord::FromForwardingAddress(bin_slot.Uint32Value()),
++    object->SetLockWord(LockWord::FromImageBinSlot(bin_slot.Uint32Value()),
+                         /*as_volatile=*/false);
+     DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+   }
+@@ -819,7 +819,7 @@ bool ImageWriter::IsImageBinSlotAssigned(ObjPtr<mirror::Object> object) const {
+     return false;
+   } else if (kIsDebugBuild) {
+     LockWord lock_word = object->GetLockWord(false);
+-    size_t offset = lock_word.ForwardingAddress();
++    size_t offset = lock_word.ImageBinSlot();
+     BinSlot bin_slot(offset);
+     size_t oat_index = GetOatIndex(object);
+     const ImageInfo& image_info = GetImageInfo(oat_index);
+@@ -841,7 +841,7 @@ ImageWriter::BinSlot ImageWriter::GetImageBinSlot(ObjPtr<mirror::Object> object,
+     offset = it->second;
+   } else {
+     LockWord lock_word = object->GetLockWord(false);
+-    offset = lock_word.ForwardingAddress();  // TODO: ForwardingAddress should be uint32_t
++    offset = lock_word.ImageBinSlot();
+   }
+ 
+   DCHECK_LE(offset, std::numeric_limits<uint32_t>::max());
+@@ -864,7 +864,7 @@ void ImageWriter::UpdateImageBinSlotOffset(ObjPtr<mirror::Object> object,
+     DCHECK(it != bin_slots_.end());
+     it->second = new_bin_slot.Uint32Value();
+   } else {
+-    object->SetLockWord(LockWord::FromForwardingAddress(new_bin_slot.Uint32Value()),
++    object->SetLockWord(LockWord::FromImageBinSlot(new_bin_slot.Uint32Value()),
+                         /*as_volatile=*/false);
+     DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+   }
 @@ -3863,7 +3863,8 @@ ImageWriter::ImageWriter(const CompilerOptions& compiler_options,
            (compiler_options_.IsBootImage() || compiler_options_.IsBootImageExtension())),
        boot_image_begin_(Runtime::Current()->GetHeap()->GetBootImagesStartAddress()),
@@ -180,6 +217,29 @@ index 27e81b60c53bfd70247cb57c2e1cef52de488668..d0802d6c7eaa036d63840c98890171a5
    if (!fixup_image) {
      // Nothing to fix up.
      return;
+diff --git a/art/runtime/lock_word.h b/art/runtime/lock_word.h
+index 351b183cb7ddcc096089bb130479bd375df30736..0e061f616c3b0945ebc3d3ab4ad84c96a7197299 100644
+--- a/art/runtime/lock_word.h
++++ b/art/runtime/lock_word.h
+@@ -156,6 +156,18 @@ class LockWord {
+     return LockWord((reference >> kForwardingAddressShift) | kStateForwardingAddressShifted);
+   }
+ 
++  // The image writer keeps an image bin slot, not an address, in the forwarding
++  // address field, so it bypasses the heap reference encoding.
++  static LockWord FromImageBinSlot(uint32_t bin_slot) {
++    DCHECK_ALIGNED(bin_slot, (1 << kStateSize));
++    return LockWord((bin_slot >> kForwardingAddressShift) | kStateForwardingAddressShifted);
++  }
++
++  uint32_t ImageBinSlot() const {
++    DCHECK_EQ(GetState(), kForwardingAddress);
++    return static_cast<uint32_t>(value_ << kForwardingAddressShift);
++  }
++
+   static LockWord FromHashCode(uint32_t hash_code, uint32_t gc_state) {
+     CHECK_LE(hash_code, static_cast<uint32_t>(kMaxHash));
+     // DCHECK_EQ(gc_bits & kGCStateMaskToggled, 0U);
 diff --git a/art/runtime/oat/image-inl.h b/art/runtime/oat/image-inl.h
 index b87bcb23130a530b9814ee4f83fcbc3c4b2890b4..c44b934bd1564b098c4f449ddcd5669eb641bafc 100644
 --- a/art/runtime/oat/image-inl.h
