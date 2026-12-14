@@ -553,7 +553,7 @@ impl<B: Backend> DrmFile<B> {
         let mut poll_rings_mask: u64 = 0;
         let mut debug_name: Option<String> = None;
 
-        for chunk in raw_params.chunks_exact(CONTEXT_SET_PARAM_SIZE) {
+        for chunk in raw_params.as_chunks::<CONTEXT_SET_PARAM_SIZE>().0 {
             // Layout of `struct drm_virtgpu_context_set_param` (16 bytes):
             //   0..8:  param (u64)
             //   8..16: value (u64)
