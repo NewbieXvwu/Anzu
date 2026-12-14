@@ -2,6 +2,7 @@
 // fork(2), vfork(2), wait4(2): exercise a suspended parent without
 // requiring it to run alongside its pre-exec child.
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/wait.h>
@@ -57,6 +58,18 @@ int main(void) {
         _exit(errno == ENOENT ? 23 : 99);
     }
     check("vfork failed exec", reap(child, child, 23));
+    // execve(2): pathname errors precede executable format checks.
+    check("missing parent", execve("/missing/program", args, args + 1) == -1 && errno == ENOENT);
+    check("empty path", execve("", args, args + 1) == -1 && errno == ENOENT);
+    check("directory", execve("/etc", args, args + 1) == -1 && errno == EACCES);
+    check("not executable", execve("/etc/greeting.txt", args, args + 1) == -1 && errno == EACCES);
+    check("not a directory", execve("/etc/greeting.txt/x", args, args + 1) == -1 && errno == ENOTDIR);
+    check("link cycle", execve("/etc/loop", args, args + 1) == -1 && errno == ELOOP);
+    const char script[] = "#!/no-such-interpreter\n";
+    int fd = open("/forks-script", O_CREAT | O_WRONLY | O_EXCL, 0755);
+    if (fd < 0 || write(fd, script, sizeof(script) - 1) != sizeof(script) - 1 || close(fd)) return 1;
+    check("missing interpreter", execve("/forks-script", args, args + 1) == -1 && errno == ENOENT);
+    unlink("/forks-script");
 
     pid_t first = fork();
     if (first == 0) _exit(31);
