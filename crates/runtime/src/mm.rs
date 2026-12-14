@@ -358,6 +358,15 @@ mod tests {
     }
 
     #[test]
+    fn empty_changes_leave_a_mapping_intact() {
+        let mut m = Maps::new();
+        m.map(10 * P, 2 * P, anon(RW));
+        assert!(m.protect(11 * P, 0, PROT_READ));
+        assert!(m.name(11 * P, 0, Some("empty")));
+        assert_eq!(layout(&m), [(10, 12, RW)]);
+    }
+
+    #[test]
     fn protect_needs_the_whole_range_mapped() {
         let mut m = Maps::new();
         m.map(10 * P, 2 * P, anon(RW));
