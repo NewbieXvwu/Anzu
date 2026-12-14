@@ -152,3 +152,23 @@ scope.
 
 New agent-ready issues use the "Agent task" issue template, in English with the
 Chinese translation below.
+
+## Unattended loop
+
+An agent that works through issues on its own, one after another, runs this
+loop in a lane the owner gives it.
+
+- **Lanes.** Each agent-ready issue carries one lane label (`lane:cpu`,
+  `lane:runtime`). An agent takes issues with its own lane's label. If its
+  lane has nothing it can take, it may take an unclaimed issue from another
+  lane.
+- **One name.** The agent uses one name, such as `gemini-cpu`, in its claim
+  comments, branch names and the pull request's `Agent:` line.
+- **Review first.** Before starting new work, it answers review comments and
+  fixes failing CI on its own open pull requests.
+- **Two at most.** It has at most two open pull requests at a time.
+- **Next issue.** It takes the lowest-numbered issue in its lane that is
+  unclaimed and whose dependencies have merged.
+- **Blocked.** When it is blocked, or the issue is unclear, it comments on
+  the issue or pull request with what it needs and moves on. It does not
+  guess.
