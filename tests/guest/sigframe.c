@@ -47,6 +47,8 @@ static void check(const char *what, int ok) {
 #endif
 
 #define FPSIMD_MAGIC_VAL 0x46508001U
+#define SVE_MAGIC_VAL 0x53564501U
+#define EXTRA_MAGIC_VAL 0x45585401U
 
 struct k_sigaction {
     uintptr_t handler;
@@ -65,6 +67,20 @@ struct a64_fpsimd {
     uint32_t fpsr;
     uint32_t fpcr;
     __uint128_t vregs[32];
+};
+
+struct a64_sve {
+    struct a64_ctx head;
+    uint16_t vl;
+    uint16_t flags;
+    uint16_t reserved[2];
+};
+
+struct a64_extra {
+    struct a64_ctx head;
+    uint64_t datap;
+    uint32_t size;
+    uint32_t reserved[3];
 };
 
 static volatile sig_atomic_t saw_layout_ok;
@@ -126,22 +142,37 @@ __attribute__((naked)) static void frame_probe_handler(void) {
         "b frame_probe_inner\n");
 }
 
+static void scan_ctx_list(unsigned char *p, size_t limit, struct a64_fpsimd **fp_out,
+                          struct a64_sve **sve_out, int depth) {
+    if (depth > 2) return;
+    size_t off = 0;
+    while (off + sizeof(struct a64_ctx) <= limit) {
+        struct a64_ctx *ctx = (struct a64_ctx *)(p + off);
+        if (ctx->magic == 0) break;
+        if (ctx->size < sizeof(struct a64_ctx) || off + ctx->size > limit) break;
+        if (ctx->magic == FPSIMD_MAGIC_VAL && ctx->size >= sizeof(struct a64_fpsimd)) {
+            *fp_out = (struct a64_fpsimd *)ctx;
+        } else if (ctx->magic == SVE_MAGIC_VAL && ctx->size >= sizeof(struct a64_sve)) {
+            *sve_out = (struct a64_sve *)ctx;
+        } else if (ctx->magic == EXTRA_MAGIC_VAL && ctx->size >= sizeof(struct a64_extra)) {
+            struct a64_extra *ex = (struct a64_extra *)ctx;
+            if (ex->datap != 0 && ex->size >= sizeof(struct a64_ctx)) {
+                scan_ctx_list((unsigned char *)(uintptr_t)ex->datap, ex->size, fp_out, sve_out,
+                              depth + 1);
+            }
+        }
+        off += ctx->size;
+    }
+}
+
 static void reg_modify_handler(int sig, siginfo_t *info, void *uc_raw) {
     (void)sig;
     (void)info;
     ucontext_t *uc = (ucontext_t *)uc_raw;
-    unsigned char *p = (unsigned char *)uc->uc_mcontext.__reserved;
-    size_t off = 0;
     struct a64_fpsimd *fp = NULL;
-    while (off + sizeof(struct a64_ctx) <= sizeof(uc->uc_mcontext.__reserved)) {
-        struct a64_ctx *ctx = (struct a64_ctx *)(p + off);
-        if (ctx->magic == 0) break;
-        if (ctx->magic == FPSIMD_MAGIC_VAL && ctx->size >= sizeof(*fp)) {
-            fp = (struct a64_fpsimd *)ctx;
-            break;
-        }
-        off += ctx->size;
-    }
+    struct a64_sve *sve = NULL;
+    scan_ctx_list((unsigned char *)uc->uc_mcontext.__reserved,
+                  sizeof(uc->uc_mcontext.__reserved), &fp, &sve, 0);
     if (fp) {
         uint64_t vlo = (uint64_t)fp->vregs[0];
         uint64_t vhi = (uint64_t)(fp->vregs[0] >> 64);
@@ -149,7 +180,13 @@ static void reg_modify_handler(int sig, siginfo_t *info, void *uc_raw) {
                               uc->uc_mcontext.regs[20] == 0x44443333ULL &&
                               (uc->uc_mcontext.pstate & 0xf0000000ULL) == 0xa0000000ULL &&
                               vlo == 0x01020304ULL && vhi == 0x05060708ULL;
-        fp->vregs[0] = ((__uint128_t)0xdeadbeefULL << 64) | 0xcafebabeULL;
+        __uint128_t new_v0 = ((__uint128_t)0xdeadbeefULL << 64) | 0xcafebabeULL;
+        fp->vregs[0] = new_v0;
+        // On SVE-enabled Linux/qemu-user kernels, sigreturn restores v0..v31
+        // from sve_context when present with register payload (z0 starts at +16).
+        if (sve && sve->vl >= 16 && sve->head.size >= sizeof(*sve) + 16) {
+            memcpy((unsigned char *)sve + sizeof(*sve), &new_v0, sizeof(new_v0));
+        }
     }
     uc->uc_mcontext.regs[0] = 0x12345678ULL;
     uc->uc_mcontext.regs[19] = 0x55667788ULL;
@@ -290,10 +327,10 @@ int main(void) {
         "movk x19, #0x2222, lsl #16\n"
         "mov x20, #0x3333\n"
         "movk x20, #0x4444, lsl #16\n"
-        "mov x9, #0x0102\n"
-        "movk x9, #0x0304, lsl #16\n"
-        "mov x10, #0x0506\n"
-        "movk x10, #0x0708, lsl #16\n"
+        "mov x9, #0x0304\n"
+        "movk x9, #0x0102, lsl #16\n"
+        "mov x10, #0x0708\n"
+        "movk x10, #0x0506, lsl #16\n"
         "fmov d0, x9\n"
         "ins v0.d[1], x10\n"
         "mov x9, #0xa0000000\n"
