@@ -22,6 +22,7 @@ static void check(const char *what, int ok) {
 
 static volatile sig_atomic_t hits, last_sig, last_code, on_alt, chld;
 static volatile pid_t last_pid;
+static volatile uid_t child_uid;
 static char altstack[64 << 10];
 
 static void handler(int sig, siginfo_t *info, void *uc) {
@@ -35,7 +36,9 @@ static void handler(int sig, siginfo_t *info, void *uc) {
              (uintptr_t)&here < (uintptr_t)altstack + sizeof altstack;
 }
 
-static void on_chld(int sig) {
+static void on_chld(int sig, siginfo_t *info, void *uc) {
+    (void)uc;
+    child_uid = info->si_uid;
     (void)sig;
     chld++;
 }
@@ -123,8 +126,8 @@ int main(void) {
     // its parent; exit status and SIGCHLD.
     struct sigaction sc;
     memset(&sc, 0, sizeof sc);
-    sc.sa_handler = on_chld;
-    sc.sa_flags = SA_RESTART;
+    sc.sa_sigaction = on_chld;
+    sc.sa_flags = SA_SIGINFO | SA_RESTART;
     sigaction(SIGCHLD, &sc, NULL);
     volatile int on_stack = 1;
     pid_t parent = getpid();
@@ -138,7 +141,7 @@ int main(void) {
     pid_t w = waitpid(pid, &status, 0);
     check("fork and exit status", w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
     check("fork child has a copy of memory", copied == 1 && on_stack == 1);
-    check("SIGCHLD", chld >= 1);
+    check("SIGCHLD", chld >= 1 && child_uid == getuid());
 
     // A pipe carries what the child wrote, then reads end of file once
     // the child is gone.
@@ -205,7 +208,7 @@ int main(void) {
     check("read restarted after SIGCHLD", n == 1 && c == 'x' && chld > before);
 
     // Without SA_RESTART the read fails with EINTR.
-    sc.sa_flags = 0;
+    sc.sa_flags = SA_SIGINFO;
     sigaction(SIGCHLD, &sc, NULL);
     pthread_create(&t, NULL, poke, NULL);
     n = read(fds[0], &c, 1);
