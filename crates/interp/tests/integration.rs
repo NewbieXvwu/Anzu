@@ -12,7 +12,7 @@ use anzu_interp::sysreg::{
 };
 use anzu_interp::{
     CpuState, DefaultSysRegs, Exit, Features, HostMemory, INTERP_FEATURES, INTERP_ID_REGS,
-    Interpreter, SysRegHandler,
+    Interpreter, Memory, SysRegHandler,
 };
 
 #[repr(C, align(64))]
@@ -397,4 +397,315 @@ fn exported_features_and_id_regs_agree() {
         sysregs.read(ID_AA64MMFR2_EL1),
         Some(INTERP_ID_REGS.id_aa64mmfr2_el1)
     );
+}
+
+struct BufMem {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl BufMem {
+    fn new(base: u64, size: usize) -> Self {
+        Self {
+            base,
+            bytes: vec![0; size],
+        }
+    }
+
+    fn write_insns(&mut self, addr: u64, insns: &[u32]) {
+        for (i, w) in insns.iter().enumerate() {
+            self.write(addr + (i as u64) * 4, &w.to_le_bytes()).unwrap();
+        }
+    }
+}
+
+impl Memory for BufMem {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), u64> {
+        let end = addr.checked_add(buf.len() as u64).ok_or(addr)?;
+        if addr < self.base || end > self.base + self.bytes.len() as u64 {
+            return Err(addr);
+        }
+        let off = (addr - self.base) as usize;
+        buf.copy_from_slice(&self.bytes[off..off + buf.len()]);
+        Ok(())
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), u64> {
+        let end = addr.checked_add(data.len() as u64).ok_or(addr)?;
+        if addr < self.base || end > self.base + self.bytes.len() as u64 {
+            return Err(addr);
+        }
+        let off = (addr - self.base) as usize;
+        self.bytes[off..off + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+}
+
+#[test]
+fn hint_space_all_immediates_and_xpaclri() {
+    let mut mem = BufMem::new(0x1000, 0x1000);
+    let mut sysregs = DefaultSysRegs::default();
+
+    for imm7 in 0u32..128 {
+        let insn = 0xD503_201F | (imm7 << 5);
+        let mut cpu = Interpreter::new(0x1000, 0x2000);
+        cpu.x_mut()[0] = 0x1122_3344_5566_7788;
+        cpu.x_mut()[16] = 0xABCD_0001_0000_0001;
+        cpu.x_mut()[17] = 0x55AA_1234_5678_9ABC;
+        cpu.x_mut()[30] = 0x2345_6700_0001_2340; // bit 55 = 0, top bits non-zero
+        cpu.set_nzcv(0xA000_0000);
+        let before = cpu.state();
+
+        let exit = cpu.step_insn(insn, &mut mem, &mut sysregs);
+        assert_eq!(exit, None, "HINT #{imm7} ({insn:#010x}) failed");
+        assert_eq!(cpu.pc(), 0x1004);
+        assert_eq!(cpu.nzcv(), before.nzcv);
+        assert_eq!(cpu.sp(), before.sp);
+        assert_eq!(cpu.x()[16], before.x[16]);
+        assert_eq!(cpu.x()[17], before.x[17]);
+
+        if imm7 == 7 {
+            // XPACLRI strips bits 63:47 (sign-extending bit 55 = 0) from X30.
+            assert_eq!(cpu.x()[30], 0x0000_6700_0001_2340);
+        } else {
+            assert_eq!(cpu.x()[30], before.x[30], "HINT #{imm7} modified X30");
+        }
+    }
+
+    // XPACLRI with bit 55 = 1 sign-extends 1s into bits 63:47.
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[30] = 0x1281_2345_6789_ABCD;
+    assert_eq!(cpu.step_insn(0xD503_20FF, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[30], 0xFFFF_A345_6789_ABCD);
+}
+
+#[test]
+fn pauth_data_processing_pac_aut_xpac_and_pacga() {
+    let mut mem = BufMem::new(0x1000, 0x1000);
+    let mut sysregs = DefaultSysRegs::default();
+
+    // All 16 PAC* / AUT* 1-source forms execute as identity with keys disabled.
+    let identity_words: &[u32] = &[
+        0xDAC1_0020, // pacia x0, x1
+        0xDAC1_03E0, // pacia x0, sp
+        0xDAC1_0420, // pacib x0, x1
+        0xDAC1_0820, // pacda x0, x1
+        0xDAC1_0C20, // pacdb x0, x1
+        0xDAC1_1020, // autia x0, x1
+        0xDAC1_13E0, // autia x0, sp
+        0xDAC1_1420, // autib x0, x1
+        0xDAC1_1820, // autda x0, x1
+        0xDAC1_1C20, // autdb x0, x1
+        0xDAC1_23E0, // paciza x0
+        0xDAC1_27E0, // pacizb x0
+        0xDAC1_2BE0, // pacdza x0
+        0xDAC1_2FE0, // pacdzb x0
+        0xDAC1_33E0, // autiza x0
+        0xDAC1_37E0, // autizb x0
+        0xDAC1_3BE0, // autdza x0
+        0xDAC1_3FE0, // autdzb x0
+    ];
+    for &insn in identity_words {
+        let mut cpu = Interpreter::new(0x1000, 0x2000);
+        cpu.x_mut()[0] = 0xDEAD_BEEF_1234_5678;
+        cpu.x_mut()[1] = 0xCAFE_BABE_0000_0042;
+        assert_eq!(cpu.step_insn(insn, &mut mem, &mut sysregs), None);
+        assert_eq!(cpu.x()[0], 0xDEAD_BEEF_1234_5678, "{insn:#010x}");
+        assert_eq!(cpu.x()[1], 0xCAFE_BABE_0000_0042);
+        assert_eq!(cpu.pc(), 0x1004);
+    }
+
+    // Invalid Rn != 31 for Z-forms and XPAC*, or sf == 0, must be Undefined.
+    for &bad in &[
+        0xDAC1_2020, // paciza with rn=1
+        0xDAC1_4020, // xpaci with rn=1
+        0xDAC1_4420, // xpacd with rn=1
+        0x5AC1_0020, // sf=0 pacia
+        0x1AC2_3020, // sf=0 pacga
+    ] {
+        let mut cpu = Interpreter::new(0x1000, 0x2000);
+        assert_eq!(
+            cpu.step_insn(bad, &mut mem, &mut sysregs),
+            Some(Exit::Undefined {
+                pc: 0x1000,
+                insn: bad
+            })
+        );
+    }
+
+    // XPACI clears/sign-extends bits 63:47 from bit 55; XPACD preserves top byte 63:56.
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[0] = 0xAB12_3456_789A_BCDE; // bit 55 = 0, top byte = 0xAB
+    cpu.x_mut()[1] = 0xAB92_3456_789A_BCDE; // bit 55 = 1, top byte = 0xAB
+    cpu.x_mut()[2] = 0xAB12_3456_789A_BCDE; // bit 55 = 0, top byte = 0xAB
+    cpu.x_mut()[3] = 0xAB92_3456_789A_BCDE; // bit 55 = 1, top byte = 0xAB
+    assert_eq!(cpu.step_insn(0xDAC1_43E0, &mut mem, &mut sysregs), None); // xpaci x0
+    assert_eq!(cpu.step_insn(0xDAC1_43E1, &mut mem, &mut sysregs), None); // xpaci x1
+    assert_eq!(cpu.step_insn(0xDAC1_47E2, &mut mem, &mut sysregs), None); // xpacd x2
+    assert_eq!(cpu.step_insn(0xDAC1_47E3, &mut mem, &mut sysregs), None); // xpacd x3
+    assert_eq!(cpu.x()[0], 0x0000_3456_789A_BCDE);
+    assert_eq!(cpu.x()[1], 0xFFFF_B456_789A_BCDE);
+    assert_eq!(cpu.x()[2], 0xAB00_3456_789A_BCDE);
+    assert_eq!(cpu.x()[3], 0xABFF_B456_789A_BCDE);
+
+    // PACGA writes 0 (preserving the architectural zero low 32 bits).
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[0] = 0xFFFF_FFFF_FFFF_FFFF;
+    cpu.x_mut()[1] = 0x1234_5678_9ABC_DEF0;
+    cpu.x_mut()[2] = 0x0FED_CBA9_8765_4321;
+    assert_eq!(cpu.step_insn(0x9AC2_3020, &mut mem, &mut sysregs), None); // pacga x0, x1, x2
+    assert_eq!(cpu.x()[0], 0);
+    cpu.x_mut()[0] = 0x1111_2222_3333_4444;
+    assert_eq!(cpu.step_insn(0x9ADF_3020, &mut mem, &mut sysregs), None); // pacga x0, x1, sp
+    assert_eq!(cpu.x()[0], 0);
+}
+
+#[test]
+fn pauth_branches_and_bti_no_landing_pad_checks() {
+    let mut mem = BufMem::new(0x1000, 0x1000);
+    let mut sysregs = DefaultSysRegs::default();
+
+    // BRAAZ / BRABZ / BRAA / BRAB jump to Xn without modifying X30.
+    for &(insn, rn) in &[
+        (0xD61F_083F, 1usize), // braaz x1
+        (0xD61F_0C5F, 2),      // brabz x2
+        (0xD71F_0822, 1),      // braa x1, x2
+        (0xD71F_083F, 1),      // braa x1, sp
+        (0xD71F_0C43, 2),      // brab x2, x3
+    ] {
+        let mut cpu = Interpreter::new(0x1000, 0x2000);
+        cpu.x_mut()[rn] = 0x1400;
+        cpu.x_mut()[30] = 0x9999;
+        assert_eq!(cpu.step_insn(insn, &mut mem, &mut sysregs), None);
+        assert_eq!(cpu.pc(), 0x1400, "{insn:#010x}");
+        assert_eq!(cpu.x()[30], 0x9999);
+    }
+
+    // BLRAAZ / BLRABZ / BLRAA / BLRAB set X30 = pc + 4 and branch to old Xn.
+    for &(insn, rn) in &[
+        (0xD63F_087F, 3usize), // blraaz x3
+        (0xD63F_0C9F, 4),      // blrabz x4
+        (0xD73F_0864, 3),      // blraa x3, x4
+        (0xD73F_0C85, 4),      // blrab x4, x5
+        (0xD63F_0BDF, 30),     // blraaz x30 (reads old X30 before linking)
+    ] {
+        let mut cpu = Interpreter::new(0x1000, 0x2000);
+        cpu.x_mut()[rn] = 0x1500;
+        assert_eq!(cpu.step_insn(insn, &mut mem, &mut sysregs), None);
+        assert_eq!(cpu.pc(), 0x1500, "{insn:#010x}");
+        assert_eq!(cpu.x()[30], 0x1004);
+    }
+
+    // RETAA / RETAB branch to X30 (even though their Rn field is 31).
+    for &insn in &[0xD65F_0BFF, 0xD65F_0FFF] {
+        let mut cpu = Interpreter::new(0x1000, 0x2000);
+        cpu.x_mut()[30] = 0x1600;
+        assert_eq!(cpu.step_insn(insn, &mut mem, &mut sysregs), None);
+        assert_eq!(cpu.pc(), 0x1600, "{insn:#010x}");
+    }
+
+    // ERETAA, ERETAB, and malformed RETAA (Rn != 31) remain Undefined at EL0.
+    for &bad in &[0xD69F_0BFF, 0xD69F_0FFF, 0xD65F_0BDF] {
+        let mut cpu = Interpreter::new(0x1000, 0x2000);
+        assert_eq!(
+            cpu.step_insn(bad, &mut mem, &mut sysregs),
+            Some(Exit::Undefined {
+                pc: 0x1000,
+                insn: bad
+            })
+        );
+    }
+
+    // BTI: indirect branch directly to a non-BTI instruction (ADD X0, X0, #1)
+    // executes with no landing-pad fault, and BTI c/j/jc are NOPs.
+    let target = 0x1200u64;
+    mem.write_insns(
+        0x1000,
+        &[
+            0xD61F_083F, // braaz x1 -> 0x1200 (not a BTI landing pad)
+        ],
+    );
+    mem.write_insns(
+        target,
+        &[
+            0x9100_0400, // add x0, x0, #1
+            0xD503_245F, // bti c
+            0xD503_249F, // bti j
+            0xD503_24DF, // bti jc
+            0xD420_0000, // brk #0
+        ],
+    );
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    cpu.x_mut()[0] = 41;
+    cpu.x_mut()[1] = target;
+    assert_eq!(cpu.run(&mut mem, &mut sysregs), Exit::Brk { imm: 0 });
+    assert_eq!(cpu.x()[0], 42);
+}
+
+#[test]
+fn pauth_ldraa_and_ldrab_with_and_without_writeback() {
+    let mut mem = BufMem::new(0x1000, 0x2000);
+    let mut sysregs = DefaultSysRegs::default();
+
+    let base = 0x2000u64;
+    mem.write(base, &0x1111_1111_1111_1111u64.to_le_bytes())
+        .unwrap();
+    mem.write(base + 16, &0x2222_2222_2222_2222u64.to_le_bytes())
+        .unwrap();
+    mem.write(base - 16, &0x3333_3333_3333_3333u64.to_le_bytes())
+        .unwrap();
+    mem.write(base + 24, &0x4444_4444_4444_4444u64.to_le_bytes())
+        .unwrap();
+    mem.write(base - 24, &0x5555_5555_5555_5555u64.to_le_bytes())
+        .unwrap();
+    mem.write(base - 4096, &0x6666_6666_6666_6666u64.to_le_bytes())
+        .unwrap();
+
+    // Offset forms (W=0): base register unchanged.
+    let mut cpu = Interpreter::new(0x1000, base);
+    cpu.x_mut()[1] = base;
+    assert_eq!(cpu.step_insn(0xF820_0420, &mut mem, &mut sysregs), None); // ldraa x0, [x1]
+    assert_eq!(cpu.x()[0], 0x1111_1111_1111_1111);
+    assert_eq!(cpu.x()[1], base);
+
+    assert_eq!(cpu.step_insn(0xF820_2420, &mut mem, &mut sysregs), None); // ldraa x0, [x1, #16]
+    assert_eq!(cpu.x()[0], 0x2222_2222_2222_2222);
+    assert_eq!(cpu.x()[1], base);
+
+    assert_eq!(cpu.step_insn(0xF87F_E420, &mut mem, &mut sysregs), None); // ldraa x0, [x1, #-16]
+    assert_eq!(cpu.x()[0], 0x3333_3333_3333_3333);
+    assert_eq!(cpu.x()[1], base);
+
+    // Minimum signed offset: -4096 (S=1, imm9=0 -> 0xF8E0_0420 for ldrab x0, [x1, #-4096]).
+    assert_eq!(cpu.step_insn(0xF8E0_0420, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[0], 0x6666_6666_6666_6666);
+
+    // Pre-index writeback forms (W=1): base register (Xn or SP) updated.
+    assert_eq!(cpu.step_insn(0xF820_3C20, &mut mem, &mut sysregs), None); // ldraa x0, [x1, #24]!
+    assert_eq!(cpu.x()[0], 0x4444_4444_4444_4444);
+    assert_eq!(cpu.x()[1], base + 24);
+
+    cpu.x_mut()[1] = base;
+    assert_eq!(cpu.step_insn(0xF87F_DC20, &mut mem, &mut sysregs), None); // ldraa x0, [x1, #-24]!
+    assert_eq!(cpu.x()[0], 0x5555_5555_5555_5555);
+    assert_eq!(cpu.x()[1], base - 24);
+
+    // SP base with writeback: ldrab x2, [sp, #16]!
+    assert_eq!(cpu.step_insn(0xF8A0_2FE2, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[2], 0x2222_2222_2222_2222);
+    assert_eq!(cpu.sp(), base + 16);
+
+    // Faulting writeback load leaves both Rt and Rn untouched.
+    cpu.x_mut()[0] = 0xAAAA;
+    cpu.x_mut()[1] = 0xDEAD_0000;
+    assert_eq!(
+        cpu.step_insn(0xF820_3C20, &mut mem, &mut sysregs),
+        Some(Exit::Fault {
+            addr: 0xDEAD_0018,
+            write: false,
+            misaligned: false,
+        })
+    );
+    assert_eq!(cpu.x()[0], 0xAAAA);
+    assert_eq!(cpu.x()[1], 0xDEAD_0000);
 }
