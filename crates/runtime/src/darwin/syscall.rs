@@ -683,21 +683,87 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             }
             nr::CLOCK_GETTIME | nr::CLOCK_GETRES => match clock(a[0]) {
                 Some(id) => {
-                    let ts = a[1] as *mut libc::timespec;
-                    if nr == nr::CLOCK_GETTIME {
-                        ret(libc::clock_gettime(id, ts).into())
-                    } else if ts.is_null() {
+                    if nr == nr::CLOCK_GETRES && a[1] == 0 {
                         0
+                    } else if a[1] == 0 {
+                        -EFAULT
                     } else {
-                        ret(libc::clock_getres(id, ts).into())
+                        let mut ts = libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 0,
+                        };
+                        let r = if nr == nr::CLOCK_GETTIME {
+                            ret(libc::clock_gettime(id, &mut ts).into())
+                        } else {
+                            ret(libc::clock_getres(id, &mut ts).into())
+                        };
+                        if r == 0 {
+                            let mut bytes = [0u8; 16];
+                            bytes[0..8].copy_from_slice(&ts.tv_sec.to_ne_bytes());
+                            bytes[8..16].copy_from_slice(&ts.tv_nsec.to_ne_bytes());
+                            guest::output(a[1], &bytes, 0)
+                        } else {
+                            r
+                        }
                     }
                 }
                 None => -EINVAL,
             },
             nr::GETTIMEOFDAY => {
-                ret(libc::gettimeofday(a[0] as *mut _, std::ptr::null_mut()).into())
+                if a[0] != 0 {
+                    let mut tv = libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                    };
+                    let r = ret(libc::gettimeofday(&mut tv, std::ptr::null_mut()).into());
+                    if r != 0 {
+                        return r;
+                    }
+                    let mut bytes = [0u8; 16];
+                    bytes[0..8].copy_from_slice(&tv.tv_sec.to_ne_bytes());
+                    bytes[8..16].copy_from_slice(&(tv.tv_usec as i64).to_ne_bytes());
+                    if guest::write(a[0], &bytes) != bytes.len() {
+                        return -EFAULT;
+                    }
+                }
+                if a[1] != 0 {
+                    let tz = [0u8; 8];
+                    if guest::write(a[1], &tz) != tz.len() {
+                        return -EFAULT;
+                    }
+                }
+                0
             }
-            nr::NANOSLEEP => ret(libc::nanosleep(a[0] as *const _, a[1] as *mut _).into()),
+            nr::NANOSLEEP => {
+                if a[0] == 0 {
+                    return -EFAULT;
+                }
+                let mut raw = [0u8; 16];
+                if guest::read(a[0], &mut raw) != raw.len() {
+                    return -EFAULT;
+                }
+                let req = libc::timespec {
+                    tv_sec: i64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+                    tv_nsec: i64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+                };
+                if req.tv_sec < 0 || !(0..1_000_000_000).contains(&req.tv_nsec) {
+                    return -EINVAL;
+                }
+                let mut rem = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                let r = ret(libc::nanosleep(&req, &mut rem).into());
+                if r == -EINTR && a[1] != 0 {
+                    let mut out = [0u8; 16];
+                    out[0..8].copy_from_slice(&rem.tv_sec.to_ne_bytes());
+                    out[8..16].copy_from_slice(&rem.tv_nsec.to_ne_bytes());
+                    if guest::write(a[1], &out) != out.len() {
+                        return -EFAULT;
+                    }
+                }
+                r
+            }
             nr::SCHED_YIELD => {
                 libc::sched_yield();
                 0
