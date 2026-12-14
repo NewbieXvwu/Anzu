@@ -33,9 +33,12 @@ set(TOOLS "${PROJECT_SOURCE_DIR}/tools")
 include(cmake/Blueprint.cmake)
 file(MAKE_DIRECTORY "${GENERATED}")
 
+# Keep the M3 test runtime on SS. The guest image writer uses bionic's CMC.
+set(ART_GC_TYPE SS CACHE STRING "Default collector for the runtime and dex2oat")
+set_property(CACHE ART_GC_TYPE PROPERTY STRINGS SS CMC)
 add_library(art_config INTERFACE)
 target_compile_definitions(art_config INTERFACE
-  ART_HEAP_BASE_RELATIVE=1 ART_DEFAULT_GC_TYPE_IS_SS=1 ART_USE_CXX_INTERPRETER=1
+  ART_HEAP_BASE_RELATIVE=1 ART_DEFAULT_GC_TYPE_IS_${ART_GC_TYPE}=1 ART_USE_CXX_INTERPRETER=1
   ART_PAGE_SIZE_AGNOSTIC=1 ART_STATIC_LIBARTBASE=1
   ART_STACK_OVERFLOW_GAP_arm=16384 ART_STACK_OVERFLOW_GAP_arm64=16384
   ART_STACK_OVERFLOW_GAP_riscv64=16384 ART_STACK_OVERFLOW_GAP_x86=16384
@@ -167,7 +170,7 @@ function(art_apple_asm stem source)
     COMMAND "${Python3_EXECUTABLE}" "${TOOLS}/prepare_apple_asm.py"
       --clang "${ART_ASM_CLANG}"
       --source "${source}" --output "${output}"
-      --define ART_HEAP_BASE_RELATIVE=1 --define ART_DEFAULT_GC_TYPE_IS_SS=1
+      --define ART_HEAP_BASE_RELATIVE=1 --define ART_DEFAULT_GC_TYPE_IS_${ART_GC_TYPE}=1
       --define ART_USE_CXX_INTERPRETER=1 --define ART_PAGE_SIZE_AGNOSTIC=1
       "--define=$<$<NOT:$<CONFIG:Debug>>:NDEBUG>"
       --include "${GENERATED}" --include "${AOSP_ROOT}/art/runtime"
