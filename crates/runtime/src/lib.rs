@@ -18,6 +18,7 @@ pub mod futex;
 pub mod mm;
 pub mod signal;
 pub mod stack;
+pub mod timerfd;
 pub mod uname;
 pub mod vfs;
 pub mod waitq;
