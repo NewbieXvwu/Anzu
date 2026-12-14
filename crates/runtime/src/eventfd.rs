@@ -433,4 +433,57 @@ mod tests {
         intr2.interrupt();
         assert_eq!(writer.join().unwrap(), Err(EINTR));
     }
+
+    #[test]
+    fn multi_producer_multi_consumer_semaphore_and_counting() {
+        // Semaphore mode: 4 producers x 25 increments = 100 total, 4 consumers x 25 reads.
+        let sem = Arc::new(EventFd::new(0, EFD_SEMAPHORE).unwrap());
+        let mut producers = Vec::new();
+        let mut consumers = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&sem);
+            producers.push(thread::spawn(move || {
+                for _ in 0..25 {
+                    s.write_u64(1, None).unwrap();
+                }
+            }));
+            let c = Arc::clone(&sem);
+            consumers.push(thread::spawn(move || {
+                let mut sum = 0u64;
+                for _ in 0..25 {
+                    let v = c.read_u64(None).unwrap();
+                    assert_eq!(v, 1);
+                    sum += v;
+                }
+                sum
+            }));
+        }
+        for p in producers {
+            p.join().unwrap();
+        }
+        let total: u64 = consumers.into_iter().map(|c| c.join().unwrap()).sum();
+        assert_eq!(total, 100);
+        assert_eq!(sem.counter(), 0);
+
+        // Counting mode: 4 producers add 1..=50 each (sum = 5100), 1 consumer drains until sum reached.
+        let cnt = Arc::new(EventFd::new(0, 0).unwrap());
+        let mut p_handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&cnt);
+            p_handles.push(thread::spawn(move || {
+                for v in 1..=50u64 {
+                    c.write_u64(v, None).unwrap();
+                }
+            }));
+        }
+        let mut drained = 0u64;
+        while drained < 4 * (50 * 51 / 2) {
+            drained += cnt.read_u64(None).unwrap();
+        }
+        for p in p_handles {
+            p.join().unwrap();
+        }
+        assert_eq!(drained, 5100);
+        assert_eq!(cnt.counter(), 0);
+    }
 }

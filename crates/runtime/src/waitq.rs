@@ -398,6 +398,12 @@ pub trait Pollable: Send + Sync {
     fn supports_poll(&self) -> bool {
         true
     }
+
+    /// Returns `Some(self)` if this object is itself an [`Epoll`](crate::epoll::Epoll)
+    /// instance, so nested `epoll` can check for loops and nesting depth (`ELOOP`).
+    fn as_epoll(&self) -> Option<&crate::epoll::Epoll> {
+        None
+    }
 }
 
 #[cfg(test)]
