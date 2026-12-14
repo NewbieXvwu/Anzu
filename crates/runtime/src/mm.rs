@@ -114,6 +114,9 @@ impl Maps {
     /// changes nothing, if part of the range is unmapped (Linux's
     /// `ENOMEM`).
     pub fn protect(&mut self, start: u64, len: u64, prot: u32) -> bool {
+        if len == 0 {
+            return true;
+        }
         self.update(start, start + len, |r| r.prot = prot)
     }
 
@@ -121,6 +124,9 @@ impl Maps {
     /// `PR_SET_VMA_ANON_NAME` does. Returns false, and changes nothing, if
     /// part of the range is unmapped or backed by a file.
     pub fn name(&mut self, start: u64, len: u64, name: Option<&str>) -> bool {
+        if len == 0 {
+            return true;
+        }
         let end = start + len;
         if !self.covered(start, end)
             || self
