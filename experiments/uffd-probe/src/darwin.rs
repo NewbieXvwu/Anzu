@@ -308,4 +308,59 @@ pub fn tests(r: &mut Report) {
         }
         unmap(base, len);
     }
+    // Which pages have memory behind them, as UFFDIO_REGISTER must know:
+    // mincore after writes, reads, a move and a fresh mapping.
+    {
+        let len = PAGE * PAGES;
+        let base = map(len, libc::PROT_READ | libc::PROT_WRITE);
+        let mut vec = vec![0u8; PAGES];
+        let census = |at: usize, vec: &mut [u8]| -> (usize, usize, f64) {
+            let start = Instant::now();
+            // SAFETY: vec has one byte per page of the range.
+            let rc = unsafe { libc::mincore(at as *mut _, len, vec.as_mut_ptr().cast()) };
+            let us = start.elapsed().as_nanos() as f64 / 1000.0;
+            if rc != 0 {
+                return (usize::MAX, usize::MAX, us);
+            }
+            let some = vec.iter().filter(|&&b| b != 0).count();
+            let paged = vec.iter().filter(|&&b| b & 0x20 != 0).count();
+            (some, paged, us)
+        };
+        let (fresh, _, us) = census(base, &mut vec);
+        for i in (0..PAGES).step_by(2) {
+            // SAFETY: the mapping just made.
+            unsafe { ptr::write_volatile((base + i * PAGE) as *mut u8, 1) };
+        }
+        let (written, _, _) = census(base, &mut vec);
+        for i in (1..PAGES).step_by(4) {
+            // SAFETY: as above.
+            unsafe { ptr::read_volatile((base + i * PAGE) as *const u8) };
+        }
+        let (read, _, _) = census(base, &mut vec);
+        let moved = move_to(base, len, 0);
+        // SAFETY: replaces the old range with an empty one.
+        unsafe {
+            libc::mmap(
+                base as *mut _,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        let (left, _, _) = census(base, &mut vec);
+        let (at_dest, paged, _) = moved.map_or((usize::MAX, 0, 0.0), |m| census(m, &mut vec));
+        r.add(
+            "mincore, pages with memory: fresh / half written / +quarter read / after move / moved to",
+            format!(
+                "{fresh} / {written} / {read} / {left} / {at_dest} of {PAGES} (paged out {paged})"
+            ),
+        );
+        r.add("mincore of 64 MiB", format!("{us:.1} µs"));
+        if let Some(m) = moved {
+            unmap(m, len);
+        }
+        unmap(base, len);
+    }
 }
