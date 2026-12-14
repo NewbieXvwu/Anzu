@@ -222,6 +222,44 @@ impl Maps {
         self.regions.iter().map(|(&s, r)| (s, r))
     }
 
+    /// The mappings as `/proc/self/maps` lists them. `dev` is split as
+    /// Darwin encodes it: major in the top byte, minor below.
+    pub fn proc_maps(&self) -> String {
+        use crate::procfs::{Mapping, MappingName, Perms};
+        let lines: Vec<Mapping> = self
+            .iter()
+            .map(|(start, r)| {
+                let perms = Perms::new(
+                    r.prot & PROT_READ != 0,
+                    r.prot & PROT_WRITE != 0,
+                    r.prot & PROT_EXEC != 0,
+                    r.shared,
+                );
+                let (offset, dev, inode, name) = match &r.backing {
+                    Backing::Anon(None) => (0, 0, 0, MappingName::Anonymous),
+                    Backing::Anon(Some(n)) => (0, 0, 0, MappingName::Verbatim(n.to_string())),
+                    Backing::File {
+                        path,
+                        dev,
+                        inode,
+                        offset,
+                    } => (*offset, *dev, *inode, MappingName::Path(path.to_string())),
+                };
+                Mapping {
+                    start,
+                    end: r.end,
+                    perms,
+                    offset,
+                    dev_major: (dev >> 24) as u32 & 0xff,
+                    dev_minor: dev as u32 & 0xff_ffff,
+                    inode,
+                    name,
+                }
+            })
+            .collect();
+        crate::procfs::maps(&lines)
+    }
+
     /// The private writable ranges: what a fork must save and restore.
     pub fn private_writable(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.iter()
@@ -353,6 +391,26 @@ mod tests {
     }
 
     const RW: u32 = PROT_READ | PROT_WRITE;
+
+    #[test]
+    fn proc_maps_lists_regions() {
+        let mut m = Maps::new();
+        m.map(10 * P, 2 * P, file(PROT_READ | PROT_EXEC, 0x4000));
+        m.map(12 * P, P, anon(RW));
+        let mut stack = anon(RW);
+        stack.backing = Backing::Anon(Some("[stack]".into()));
+        m.map(20 * P, 2 * P, stack);
+        let pad = |s: &str| format!("{s:<73}");
+        assert_eq!(
+            m.proc_maps(),
+            [
+                pad("00028000-00030000 r-xp 00004000 00:01 2 ") + "/system/lib64/libc.so\n",
+                "00030000-00034000 rw-p 00000000 00:00 0 \n".to_string(),
+                pad("00050000-00058000 rw-p 00000000 00:00 0 ") + "[stack]\n",
+            ]
+            .concat()
+        );
+    }
 
     #[test]
     fn within_clips_and_reports_holes() {

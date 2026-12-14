@@ -54,6 +54,17 @@ pub(super) struct Process {
     pub fs: Mutex<Option<super::fs::Fs>>,
     pub maps: Mutex<Maps>,
     pub signals: super::signal::ProcessSignals,
+    /// What the running program was started with.
+    pub exec: Mutex<Exec>,
+}
+
+/// What `/proc/self` reports about the running program.
+#[derive(Clone, Default)]
+pub(super) struct Exec {
+    /// The arguments, each ended by a NUL, as `/proc/self/cmdline` shows.
+    pub cmdline: Vec<u8>,
+    /// The initial stack pointer, `/proc/self/stat`'s `startstack`.
+    pub start_stack: u64,
 }
 
 impl Process {
@@ -77,6 +88,7 @@ impl Process {
             fs: Mutex::new(None),
             maps: Mutex::new(Maps::new()),
             signals: Default::default(),
+            exec: Mutex::new(Exec::default()),
         }
     }
 
@@ -95,6 +107,7 @@ impl Process {
         *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
         *p.maps.lock().unwrap() = parent.maps.lock().unwrap().clone();
         p.signals.copy_from(&parent.signals);
+        *p.exec.lock().unwrap() = parent.exec.lock().unwrap().clone();
         let p = Arc::new(p);
         PROCESSES.lock().unwrap().insert(pid, Arc::downgrade(&p));
         parent
@@ -132,6 +145,11 @@ impl Process {
     /// Undoes [`Process::add_starting`] for a thread that was not created.
     pub fn remove_starting(&self) {
         self.starting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// The number of live guest threads.
+    pub fn thread_count(&self) -> usize {
+        self.threads.lock().unwrap().len()
     }
 
     /// Calls `f` with one live thread of this process, its first if it

@@ -202,6 +202,16 @@ impl Fs {
                 c.push(0);
                 return Ok(Target::Text(c));
             }
+            Some("/maps") => {
+                let maps = super::task::process().maps.lock().unwrap().proc_maps();
+                return Ok(Target::Text(maps.into_bytes()));
+            }
+            Some("/cmdline") => {
+                let exec = super::task::process().exec.lock().unwrap();
+                return Ok(Target::Text(exec.cmdline.clone()));
+            }
+            Some("/comm") => return Ok(Target::Text(format!("{}\n", self.comm()).into_bytes())),
+            Some("/stat") => return Ok(Target::Text(self.stat().into_bytes())),
             Some("/exe") => {
                 return if follow {
                     self.root.resolve("/", &self.exe, true).map(Target::File)
@@ -225,6 +235,36 @@ impl Fs {
             None => {}
         }
         self.root.resolve(&base, path, follow).map(Target::File)
+    }
+}
+
+impl Fs {
+    /// The program's name as Linux keeps it: the last part of its path,
+    /// at most 15 bytes.
+    fn comm(&self) -> String {
+        let name = self.exe.rsplit('/').next().unwrap_or_default();
+        let mut end = name.len().min(15);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name[..end].to_string()
+    }
+
+    /// `/proc/self/stat`, with what the runtime knows.
+    fn stat(&self) -> String {
+        let p = super::task::process();
+        let maps = p.maps.lock().unwrap();
+        crate::procfs::stat(&crate::procfs::Stat {
+            pid: p.pid(),
+            comm: self.comm(),
+            ppid: p.ppid.load(std::sync::atomic::Ordering::Relaxed),
+            pgrp: p.pid(),
+            session: p.pid(),
+            num_threads: p.thread_count() as i64,
+            vsize: maps.iter().map(|(s, r)| r.end - s).sum(),
+            startstack: p.exec.lock().unwrap().start_stack,
+            ..Default::default()
+        })
     }
 }
 

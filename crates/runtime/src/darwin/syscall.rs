@@ -365,6 +365,39 @@ fn prctl(a: [u64; 6]) -> i64 {
     }
 }
 
+/// `prlimit64` and the older `getrlimit` and `setrlimit`, for the calling
+/// process: Android's limits, which cannot be changed yet.
+fn prlimit(pid: i32, resource: u64, new: u64, old: u64) -> i64 {
+    const INFINITY: u64 = u64::MAX;
+    let limit = match resource {
+        3 => [8 << 20, INFINITY],                       // RLIMIT_STACK
+        4 => [0, INFINITY],                             // RLIMIT_CORE
+        6 => [16384, 16384],                            // RLIMIT_NPROC
+        7 => [crate::fdtable::DEFAULT_LIMIT as u64; 2], // RLIMIT_NOFILE
+        8 => [64 << 10, 64 << 10],                      // RLIMIT_MEMLOCK
+        11 => [16384, 16384],                           // RLIMIT_SIGPENDING
+        12 => [819200, 819200],                         // RLIMIT_MSGQUEUE
+        13 | 14 => [0, 0],                              // RLIMIT_NICE, RLIMIT_RTPRIO
+        0..16 => [INFINITY, INFINITY],
+        _ => return -EINVAL,
+    };
+    if pid != 0 && pid != super::task::process().pid() {
+        return -ESRCH;
+    }
+    if new != 0 {
+        // SAFETY: the guest passed a struct rlimit64.
+        let asked = unsafe { *(new as *const [u64; 2]) };
+        if asked != limit {
+            return -EPERM;
+        }
+    }
+    if old != 0 {
+        // SAFETY: the guest passed a struct rlimit64.
+        unsafe { *(old as *mut [u64; 2]) = limit };
+    }
+    0
+}
+
 fn sched_getaffinity(len: u64, mask: u64) -> i64 {
     // Linux returns the kernel's cpumask size; one u64 covers any Apple chip.
     if len < 8 {
@@ -743,6 +776,9 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::FUTEX => super::futex::syscall(a),
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
+            nr::GETRLIMIT => prlimit(0, a[0], 0, a[1]),
+            nr::SETRLIMIT => prlimit(0, a[0], a[1], 0),
+            nr::PRLIMIT64 => prlimit(a[0] as i32, a[1], a[2], a[3]),
             nr::PRCTL => prctl(a),
             nr::IOCTL => match files::get(a[0] as i32) {
                 Ok(f) => super::binder::ioctl(&f, a[1], a[2]).unwrap_or(-ENOTTY),
