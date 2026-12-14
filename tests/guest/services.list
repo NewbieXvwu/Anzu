@@ -1,0 +1,1 @@
+/system/bin/sh -c 'PATH=/system/bin; servicemanager & service list; service check manager; kill $!; wait $!; echo "servicemanager $?"'

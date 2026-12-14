@@ -3,7 +3,7 @@
 # Runs programs from a guest root made by mini-root.sh translated on an Apple
 # host: copies the dynamic test programs into the root, translates and signs
 # the whole root, then runs that program and commands.list through the
-# root's linker64.
+# root's linker64, then services.list.
 #   tests/guest/check-root.sh ANZU GUEST_DIR ROOT [--tp stub|sme]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,4 +26,6 @@ GUEST_TESTS=dynamic:5 "$here/run.sh" "$dir" "$runner" || status=1
 printf '#!/bin/sh\nANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" "$@"\n' \
     "$anzu" "$root" "$out" > "$runner"
 "$here/commands.sh" "$dir" "$runner" || status=1
+# servicemanager needs the runtime's binder device, which qemu-user lacks.
+COMMANDS=services "$here/commands.sh" "$dir" "$runner" || status=1
 exit $status

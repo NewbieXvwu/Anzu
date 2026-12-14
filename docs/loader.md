@@ -137,4 +137,5 @@ executable pages from signed images.
   blocked threads; `tests/guest/events.c` covers eventfd, timerfd and
   epoll, with waits ended by another thread, a timer and a signal;
   `commands.list` runs `sh` pipelines, command substitution, `trap`,
-  background jobs and a `#!` script.
+  background jobs and a `#!` script; `services.list` (macOS only) starts
+  the image's `servicemanager` and asks it for its services with `service`.

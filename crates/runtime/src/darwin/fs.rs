@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! File system calls. Paths resolve through [`crate::vfs::Root`]; each
 //! open file remembers its guest path ([`super::files`]), for `*at` calls,
-//! `fchdir` and `/proc/self/fd`.
+//! `fchdir` and `/proc/self/fd`. `/proc/self` and `/proc/thread-self` are
+//! synthetic: `exe`, `fd` and `attr/current`, the SELinux context.
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -9,6 +10,8 @@ use std::os::unix::fs::{DirEntryExt, FileTypeExt};
 use std::path::Path;
 
 use anzu_abi::errno::*;
+
+use anzu_binder::device::DEFAULT_SECURITY_CONTEXT;
 
 use super::files;
 use super::syscall::{errno, linux_stat, ret};
@@ -94,6 +97,8 @@ enum Target {
     Link(String),
     /// A synthetic directory.
     Dir,
+    /// A synthetic read-only file and what it holds.
+    Text(Vec<u8>),
 }
 
 impl Fs {
@@ -111,9 +116,21 @@ impl Fs {
         let pid = std::process::id().to_string();
         let rest = g
             .strip_prefix("/proc/self")
+            .or_else(|| g.strip_prefix("/proc/thread-self"))
             .or_else(|| g.strip_prefix(&format!("/proc/{pid}")));
+        // /proc/self/task/<tid>/attr is the thread's own, the same here.
+        let rest = rest.map(|r| match r.strip_prefix("/task/") {
+            Some(t) => t.find('/').map_or("", |i| &t[i..]),
+            None => r,
+        });
         match rest {
-            Some("") | Some("/fd") => return Ok(Target::Dir),
+            Some("") | Some("/fd") | Some("/attr") => return Ok(Target::Dir),
+            Some("/attr/current") => {
+                // No SELinux: every process has the context binder reports.
+                let mut c = DEFAULT_SECURITY_CONTEXT.as_bytes().to_vec();
+                c.push(0);
+                return Ok(Target::Text(c));
+            }
             Some("/exe") => {
                 return if follow {
                     self.root.resolve("/", &self.exe, true).map(Target::File)
@@ -215,6 +232,7 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::File(r)) => r,
             Ok(Target::Link(_)) => return -ELOOP,
             Ok(Target::Dir) => return -EACCES,
+            Ok(Target::Text(t)) => return open_text(&t, f),
             Err(e) => return -e,
         };
         let host = f & !libc::O_CLOEXEC | libc::O_CLOEXEC;
@@ -225,6 +243,33 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
         }
         files::install_host(fd, Some(r.guest), f & libc::O_CLOEXEC != 0)
     })
+}
+
+/// A synthetic file as a pipe that holds its text and reaches end of file
+/// after it.
+fn open_text(text: &[u8], f: i32) -> i64 {
+    if f & libc::O_ACCMODE != libc::O_RDONLY {
+        return -EACCES;
+    }
+    let mut h = [0i32; 2];
+    // SAFETY: h has room for two descriptors.
+    if unsafe { libc::pipe(h.as_mut_ptr()) } < 0 {
+        return errno();
+    }
+    // SAFETY: a write of a small buffer into a fresh, empty pipe, whose
+    // write end is closed after it.
+    let n = unsafe {
+        let n = libc::write(h[1], text.as_ptr().cast(), text.len());
+        libc::close(h[1]);
+        libc::fcntl(h[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        n
+    };
+    if n != text.len() as isize {
+        // SAFETY: the read end nobody else has.
+        unsafe { libc::close(h[0]) };
+        return -EIO;
+    }
+    files::install_host(h[0], None, f & libc::O_CLOEXEC != 0)
 }
 
 pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
@@ -310,6 +355,12 @@ pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
             s.st_nlink = 2;
             0
         }
+        Ok(Target::Text(_)) => {
+            // As on Linux, a /proc file has size 0.
+            s.st_mode = libc::S_IFREG | 0o444;
+            s.st_nlink = 1;
+            0
+        }
         Err(e) => -e,
     });
     if r == 0 {
@@ -344,7 +395,7 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     }
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
-        Ok(Target::Dir) => Err(EINVAL),
+        Ok(Target::Dir) | Ok(Target::Text(_)) => Err(EINVAL),
         Ok(Target::File(r)) => std::fs::read_link(&r.host)
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(|e| {
