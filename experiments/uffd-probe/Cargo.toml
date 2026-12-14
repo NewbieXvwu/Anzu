@@ -1,0 +1,22 @@
+[package]
+name = "anzu-uffd-probe"
+description = "Measures what emulating userfaultfd's SIGBUS mode costs: catching a fault on a missing page and installing the page, on arm64 macOS with Mach VM calls and, as the control, on arm64 Linux with real userfaultfd."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "uffd-probe"
+path = "src/main.rs"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(all(target_arch = "aarch64", target_vendor = "apple"))'.dependencies]
+mach2.workspace = true
+
+[lints]
+workspace = true
