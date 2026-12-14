@@ -1,0 +1,2 @@
+$ /system/bin/sh -c 'PATH=/system/bin; servicemanager & sleep 2; kill $!; wait $!; echo "servicemanager $?"'
+servicemanager 143

@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! File system calls. Paths resolve through [`crate::vfs::Root`]; each
 //! open file remembers its guest path ([`super::files`]), for `*at` calls,
-//! `fchdir` and `/proc/self/fd`.
+//! `fchdir` and `/proc/self/fd`. `/proc/self` and `/proc/thread-self` are
+//! synthetic: `exe`, `fd` and `attr/current`, the SELinux context.
+//! `/dev/kmsg` opened for writing is the runtime's standard error,
+//! `/proc/sys/kernel/random/boot_id` a UUID made for the run, and
+//! `/sys/fs/selinux` a permissive selinuxfs.
 
 use std::ffi::{CStr, CString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirEntryExt, FileTypeExt};
 use std::path::Path;
 
 use anzu_abi::errno::*;
+
+use anzu_binder::device::DEFAULT_SECURITY_CONTEXT;
 
 use super::files;
 use super::syscall::{errno, linux_stat, ret};
@@ -94,6 +100,56 @@ enum Target {
     Link(String),
     /// A synthetic directory.
     Dir,
+    /// A synthetic read-only file and what it holds.
+    Text(Vec<u8>),
+    /// A binder device file.
+    Device,
+}
+
+/// Where libselinux looks for selinuxfs.
+const SELINUXFS: &str = "/sys/fs/selinux";
+/// `SELINUX_MAGIC`, selinuxfs's `f_type`.
+const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
+
+/// A permissive selinuxfs, enough for libselinux to see SELinux on and
+/// allow everything: `status` (`struct selinux_kernel_status`: version 1,
+/// not enforcing), `enforce` and `deny_unknown`, so that every class is
+/// unknown and allowed.
+fn selinuxfs(rest: &str) -> Result<Target, i64> {
+    match rest {
+        "" => Ok(Target::Dir),
+        "/status" => Ok(Target::Text(
+            [1u32, 0, 0, 0, 0]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
+        )),
+        "/enforce" | "/deny_unknown" => Ok(Target::Text(b"0".to_vec())),
+        _ => Err(ENOENT),
+    }
+}
+
+/// This run's `/proc/sys/kernel/random/boot_id`, a random UUID.
+fn boot_id() -> Vec<u8> {
+    static ID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let mut b = [0u8; 16];
+        // SAFETY: b has room for 16 bytes.
+        unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
+        b[6] = b[6] & 0x0f | 0x40;
+        b[8] = b[8] & 0x3f | 0x80;
+        let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        format!(
+            "{}-{}-{}-{}-{}\n",
+            &h[0..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..32]
+        )
+        .into_bytes()
+    })
+    .clone()
 }
 
 impl Fs {
@@ -108,12 +164,33 @@ impl Fs {
         let base = self.base(dirfd, path)?;
         // /proc/self is synthetic: its paths are matched lexically.
         let g = crate::vfs::normalize(&base, path);
-        let pid = std::process::id().to_string();
+        if super::binder::is_device(&g) {
+            return Ok(Target::Device);
+        }
+        if g == "/proc/sys/kernel/random/boot_id" {
+            return Ok(Target::Text(boot_id()));
+        }
+        if let Some(rest) = g.strip_prefix(SELINUXFS) {
+            return selinuxfs(rest);
+        }
+        let pid = super::task::process().pid().to_string();
         let rest = g
             .strip_prefix("/proc/self")
+            .or_else(|| g.strip_prefix("/proc/thread-self"))
             .or_else(|| g.strip_prefix(&format!("/proc/{pid}")));
+        // /proc/self/task/<tid>/attr is the thread's own, the same here.
+        let rest = rest.map(|r| match r.strip_prefix("/task/") {
+            Some(t) => t.find('/').map_or("", |i| &t[i..]),
+            None => r,
+        });
         match rest {
-            Some("") | Some("/fd") => return Ok(Target::Dir),
+            Some("") | Some("/fd") | Some("/attr") => return Ok(Target::Dir),
+            Some("/attr/current") => {
+                // No SELinux: every process has the context binder reports.
+                let mut c = DEFAULT_SECURITY_CONTEXT.as_bytes().to_vec();
+                c.push(0);
+                return Ok(Target::Text(c));
+            }
             Some("/exe") => {
                 return if follow {
                     self.root.resolve("/", &self.exe, true).map(Target::File)
@@ -209,12 +286,26 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
     if path.starts_with('/') && super::binder::is_device(&path) {
         return super::binder::open(&path, f);
     }
+    if path == "/dev/kmsg" {
+        // The kernel log, written to, is the runtime's standard error.
+        if f & libc::O_ACCMODE != libc::O_WRONLY {
+            return -EACCES;
+        }
+        // SAFETY: a duplicate of the runtime's own standard error.
+        let fd = unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return errno();
+        }
+        return files::install_host(fd, Some(path), f & libc::O_CLOEXEC != 0);
+    }
     with(|fs| {
         let follow = f & libc::O_NOFOLLOW == 0;
         let r = match fs.target(dirfd, &path, follow) {
             Ok(Target::File(r)) => r,
             Ok(Target::Link(_)) => return -ELOOP,
             Ok(Target::Dir) => return -EACCES,
+            Ok(Target::Text(t)) => return open_text(&t, f),
+            Ok(Target::Device) => return super::binder::open(&path, f),
             Err(e) => return -e,
         };
         let host = f & !libc::O_CLOEXEC | libc::O_CLOEXEC;
@@ -225,6 +316,37 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
         }
         files::install_host(fd, Some(r.guest), f & libc::O_CLOEXEC != 0)
     })
+}
+
+/// A synthetic file as an unlinked copy of its text, which can be read,
+/// seeked and mapped.
+fn open_text(text: &[u8], f: i32) -> i64 {
+    if f & libc::O_ACCMODE != libc::O_RDONLY {
+        return -EACCES;
+    }
+    let mut name = std::env::temp_dir()
+        .join("anzu-proc-XXXXXX")
+        .into_os_string()
+        .into_vec();
+    name.push(0);
+    // SAFETY: name is a writable NUL-terminated template.
+    let fd = unsafe { libc::mkstemp(name.as_mut_ptr().cast()) };
+    if fd < 0 {
+        return errno();
+    }
+    // SAFETY: the file just made, and a write of text into it.
+    let ok = unsafe {
+        libc::unlink(name.as_ptr().cast());
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::write(fd, text.as_ptr().cast(), text.len()) == text.len() as isize
+            && libc::lseek(fd, 0, libc::SEEK_SET) == 0
+    };
+    if !ok {
+        // SAFETY: the descriptor nobody else has.
+        unsafe { libc::close(fd) };
+        return -EIO;
+    }
+    files::install_host(fd, None, f & libc::O_CLOEXEC != 0)
 }
 
 pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
@@ -310,6 +432,17 @@ pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
             s.st_nlink = 2;
             0
         }
+        Ok(Target::Text(_)) => {
+            // As on Linux, a /proc file has size 0.
+            s.st_mode = libc::S_IFREG | 0o444;
+            s.st_nlink = 1;
+            0
+        }
+        Ok(Target::Device) => {
+            s.st_mode = libc::S_IFCHR | 0o666;
+            s.st_nlink = 1;
+            0
+        }
         Err(e) => -e,
     });
     if r == 0 {
@@ -344,7 +477,7 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     }
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
-        Ok(Target::Dir) => Err(EINVAL),
+        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) => Err(EINVAL),
         Ok(Target::File(r)) => std::fs::read_link(&r.host)
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(|e| {
@@ -507,6 +640,11 @@ pub fn statfs(path: u64, buf: u64) -> i64 {
     let r = ret(unsafe { libc::statfs(cstr(&host).as_ptr(), &mut s) }.into());
     if r == 0 {
         linux_statfs(&s, buf);
+        let g = with(|fs| crate::vfs::normalize(&fs.cwd, &path));
+        if g == SELINUXFS || g.starts_with("/sys/fs/selinux/") {
+            // SAFETY: f_type, the first word of the guest's struct statfs.
+            unsafe { *(buf as *mut u64) = SELINUX_MAGIC };
+        }
     }
     r
 }

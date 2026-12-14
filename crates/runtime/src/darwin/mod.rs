@@ -389,17 +389,26 @@ fn image_header(path: &str) -> Result<anzu_image::Image, String> {
 
 /// Whether `execve` can start `path`: its image and its interpreter's are
 /// there and use this run's thread-pointer mode. What `start` could still
-/// fail on after this is a host failure.
-pub(super) fn can_start(path: &str) -> Result<(), String> {
-    let sme = image_header(path)?.info.tp_mode == TpMode::Sme;
+/// fail on after this is a host failure. The error is the guest errno, as
+/// Linux gives it, and what went wrong.
+pub(super) fn can_start(path: &str) -> Result<(), (i64, String)> {
+    let noexec = |e: String| (anzu_abi::errno::ENOEXEC, e);
+    let sme = image_header(path).map_err(noexec)?.info.tp_mode == TpMode::Sme;
     if sme != signal::sme() {
-        return Err(format!("{path} uses another --tp mode than this run"));
+        return Err(noexec(format!(
+            "{path} uses another --tp mode than this run"
+        )));
     }
-    let translated::Opened { data, image, .. } = translated::open(&image_of(path)?)?;
+    let translated::Opened { data, image, .. } =
+        translated::open(&image_of(path).map_err(noexec)?).map_err(noexec)?;
     if let Some(i) = image.interpreter(&data) {
-        let isme = image_header(&i)?.info.tp_mode == TpMode::Sme;
+        // A missing interpreter is ENOENT, as on Linux.
+        if let Err(e) = fs::resolve(&i) {
+            return Err((e, format!("{i}: guest errno {e}")));
+        }
+        let isme = image_header(&i).map_err(noexec)?.info.tp_mode == TpMode::Sme;
         if isme != sme {
-            return Err(format!("{i} uses another --tp mode than {path}"));
+            return Err(noexec(format!("{i} uses another --tp mode than {path}")));
         }
     }
     Ok(())

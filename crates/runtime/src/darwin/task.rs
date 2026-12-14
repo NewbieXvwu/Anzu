@@ -605,16 +605,6 @@ pub(super) fn interrupted() -> bool {
     t.zap.load(Ordering::SeqCst) || stop_requested(t)
 }
 
-/// Runs `f` on the live guest thread `tid` of this process, which stays
-/// live until `f` returns.
-pub(super) fn with_live<R>(tid: i32, f: impl FnOnce(&Task) -> R) -> Option<R> {
-    let threads = process().threads.lock().unwrap();
-    let task = *threads.get(&tid)?;
-    // SAFETY: a task leaves the table before it is freed, and the lock
-    // keeps it in the table.
-    Some(f(unsafe { &*(task as *const Task) }))
-}
-
 /// Ends the calling guest thread with Linux wait status `status`: clears
 /// its `clear_tid` word and wakes a waiter on it. When it was the last
 /// thread, the process ends with the first thread's status if that one

@@ -117,7 +117,8 @@ fn relay(fd: RawFd) {
         // SAFETY: tid has room for the 4 bytes read.
         let n = unsafe { libc::read(fd, (&raw mut tid).cast(), 4) };
         if n == 4 {
-            task::with_live(tid, |t| {
+            // The thread may be in any process.
+            task::with_task(None, tid, |t| {
                 if let Some(w) = t.futex.waiter.lock().unwrap().as_ref() {
                     TABLE.interrupt(w);
                 }

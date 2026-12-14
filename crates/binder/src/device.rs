@@ -409,8 +409,10 @@ impl<F> Device<F> {
         if freeze.is_frozen() {
             return Ok(false);
         }
+        st.drop_ignored(thread);
         if freeze == FreezeState::Thawed {
             st.offer_wait(thread)?;
+            st.drop_ignored(thread);
         }
         let ready = st.has_deliverable_work(thread);
         drop(st);
@@ -870,6 +872,17 @@ impl<F> State<F> {
 
     /// Tells the broker the thread reads with nothing in hand, so that work
     /// for its process may come to it.
+    /// Takes the work for `thread` that returns nothing, so that `poll`
+    /// says readable only when a read returns something, as on Linux.
+    fn drop_ignored(&mut self, thread: Thread) {
+        if let Some(ts) = self.threads.get_mut(&thread) {
+            let before = ts.inbox.len();
+            ts.inbox
+                .retain(|i| !matches!(i, Inbound::Frame(Item::Ignore)));
+            ts.read += (before - ts.inbox.len()) as u64;
+        }
+    }
+
     fn offer_wait(&mut self, thread: Thread) -> Result<(), Error> {
         let ts = self.threads.get(&thread).ok_or(Error::Invalid)?;
         if ts.closed {

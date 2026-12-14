@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copies what the guest tests need out of an unpacked system image
 # (tools/fetch-system-image.py) into a small guest root: linker64, the
-# runtime APEX, the programs below and every library they need.
+# runtime APEX, the programs below, every interpreter and library they
+# need and the service contexts servicemanager reads.
 #   tests/guest/mini-root.sh ROOTFS OUT
 # READELF names a readelf (default: readelf). Nothing under OUT is
 # committed.
@@ -10,11 +11,13 @@ set -eu
 src=$1
 out=$2
 readelf=${READELF:-readelf}
-programs="system/bin/toybox system/bin/sh"
+programs="system/bin/toybox system/bin/sh system/bin/servicemanager system/bin/service"
 mkdir -p "$out/apex" "$out/system/bin" "$out/system/lib64" "$out/data/local/tmp" \
-    "$out/etc"
+    "$out/etc" "$out/system/etc/selinux"
 cp -a "$src/apex/com.android.runtime" "$out/apex/"
 cp -a "$src/system/bin/linker64" "$out/system/bin/"
+# servicemanager labels services from these.
+cp -a "$src/system/etc/selinux/plat_service_contexts" "$out/system/etc/selinux/"
 printf 'one\ntwo\nthree\n' > "$out/data/local/tmp/lines.txt"
 printf '#!/system/bin/sh\necho "script $0 got $1"\n' > "$out/data/local/tmp/script.sh"
 chmod +x "$out/data/local/tmp/script.sh"
@@ -49,6 +52,8 @@ while [ -n "$todo" ]; do
     case "$seen" in *" $p "*) continue ;; esac
     seen="$seen$p "
     copy "$p"
+    interp=$("$readelf" -lW "$src/$file" 2>/dev/null | sed -n 's/.*interpreter: \(.*\)\]/\1/p')
+    [ -z "$interp" ] || todo="$todo ${interp#/}"
     for n in $("$readelf" -dW "$src/$file" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
         if [ -e "$src/system/lib64/$n" ] || [ -L "$src/system/lib64/$n" ]; then
             todo="$todo system/lib64/$n"

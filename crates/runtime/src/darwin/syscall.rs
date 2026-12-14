@@ -388,6 +388,9 @@ fn send(nr: u32, a: [u64; 6]) -> i64 {
         && let Some(p) = super::task::find_process(pid)
         && !(p.is_first() && me.is_first())
     {
+        if strace() {
+            eprintln!("anzu: {}signal {sig} for process {pid}", who());
+        }
         return p.with_thread(queue).map_or(-ESRCH, |()| 0);
     }
     // SAFETY: plain signal calls.
@@ -421,16 +424,71 @@ pub(super) fn not_implemented(nr: u32) -> i64 {
 
 /// Answers system call `nr` with arguments `a`; returns the value for `x0`.
 pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
+    if STRACE.load(Ordering::Relaxed)
+        && matches!(
+            nr,
+            nr::IOCTL
+                | nr::EPOLL_PWAIT
+                | nr::PPOLL
+                | nr::FUTEX
+                | nr::WAIT4
+                | nr::READ
+                | nr::NANOSLEEP
+                | nr::CLOCK_NANOSLEEP
+                | nr::RT_SIGSUSPEND
+        )
+    {
+        // A call that may block, so that a hang shows where it is.
+        eprintln!(
+            "anzu: {}{}({:#x}, {:#x}, {:#x}, {:#x}) ...",
+            who(),
+            anzu_abi::syscall_name(nr).unwrap_or("?"),
+            a[0],
+            a[1],
+            a[2],
+            a[3]
+        );
+    }
     let r = handle(nr, a);
     trace(nr, a, r);
     r
 }
 
+/// The calling process and thread, as a trace line names them.
+fn who() -> String {
+    super::task::current()
+        .map(|t| format!("{}/{} ", super::task::process().pid(), t.tid()))
+        .unwrap_or_default()
+}
+
 /// Prints one traced system call when tracing is on.
 pub(super) fn trace(nr: u32, a: [u64; 6], r: i64) {
     if STRACE.load(Ordering::Relaxed) {
+        // The path of a call that takes one, after the arguments.
+        let path = match nr {
+            nr::OPENAT
+            | nr::NEWFSTATAT
+            | nr::FACCESSAT
+            | nr::FACCESSAT2
+            | nr::READLINKAT
+            | nr::EXECVEAT
+            | nr::UNLINKAT
+            | nr::MKDIRAT
+            | nr::STATX => a[1],
+            nr::EXECVE | nr::STATFS | nr::CHDIR => a[0],
+            _ => 0,
+        };
+        let path = if path != 0 && r != -EFAULT {
+            // SAFETY: the guest passed this NUL-terminated string to the
+            // call, which did not fault on it.
+            let s = unsafe { std::ffi::CStr::from_ptr(path as *const libc::c_char) };
+            format!(" {:?}", String::from_utf8_lossy(s.to_bytes()))
+        } else {
+            String::new()
+        };
         eprintln!(
-            "anzu: {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}",
+            "anzu: {}{}({:#x}, {:#x}, {:#x}, {:#x}) = {r}{path}",
+            who(),
             anzu_abi::syscall_name(nr).unwrap_or("?"),
             a[0],
             a[1],
@@ -477,6 +535,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EPOLL_CREATE1 => super::events::epoll_create1(a[0]),
             nr::EPOLL_CTL => super::events::epoll_ctl(a[0], a[1], a[2], a[3]),
             nr::EPOLL_PWAIT => super::events::epoll_pwait(a),
+            nr::PPOLL => super::events::ppoll(a),
             nr::CLOSE => files::close(a[0] as i32),
             nr::FSTAT => on_fd(a[0], |fd| {
                 let mut s: libc::stat = std::mem::zeroed();
