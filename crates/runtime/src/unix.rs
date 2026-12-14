@@ -34,8 +34,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::thread::ThreadId;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anzu_abi::errno::{
     EADDRINUSE, EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EINTR, EINVAL,
@@ -353,14 +352,13 @@ impl<F: UnixFile> Drop for InflightFile<F> {
 }
 
 struct GcState {
-    owner: Option<ThreadId>,
+    running: bool,
     pending: bool,
 }
 
 struct InflightBucket<F: UnixFile> {
     entries: Mutex<HashMap<PollableId, Weak<UnixSocket<F>>>>,
     gc_state: Mutex<GcState>,
-    gc_done: Condvar,
 }
 
 impl<F: UnixFile> InflightBucket<F> {
@@ -368,10 +366,9 @@ impl<F: UnixFile> InflightBucket<F> {
         Self {
             entries: Mutex::new(HashMap::new()),
             gc_state: Mutex::new(GcState {
-                owner: None,
+                running: false,
                 pending: false,
             }),
-            gc_done: Condvar::new(),
         }
     }
 }
@@ -401,42 +398,33 @@ fn register_inflight<F: UnixFile>(sock: &Arc<UnixSocket<F>>) {
 /// receive queue drained outside locks, breaking self-send and multi-socket
 /// cycles.
 ///
-/// Passes on a given file type `F` are serialized so that temporary `Arc`
-/// upgrades from one pass never inflate another pass's reachability count, and
-/// no collection request arriving while a pass is in progress is ever dropped:
-/// cross-thread callers wait for the active pass to finish and then run a full
-/// pass of their own, while same-thread reentrant calls (from dropping drained
-/// sockets during a pass) mark the bucket pending so the active call loops
-/// until quiescent.
+/// Only one pass runs at a time per file type `F`, so temporary `Arc` upgrades
+/// from one pass never inflate another pass's reachability count. Any caller
+/// (same-thread reentrant or cross-thread) that finds a pass already running
+/// marks the bucket `pending` and returns `0` immediately without blocking;
+/// the active owner loops and runs another full pass until `pending` is false.
 ///
 /// Returns the number of cyclic sockets whose receive queues were drained.
 pub fn collect_garbage<F: UnixFile>() -> usize {
     let bucket = gc_bucket::<F>();
-    let me = std::thread::current().id();
     {
         let mut st = bucket.gc_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.owner == Some(me) {
-            // Reentrant call from dropping drained sockets/files on the thread
-            // currently running GC: request another pass before returning.
+        if st.running {
             st.pending = true;
             return 0;
         }
-        while st.owner.is_some() {
-            st = bucket.gc_done.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        st.owner = Some(me);
+        st.running = true;
         st.pending = false;
     }
 
-    struct OwnerGuard<'a, F: UnixFile>(&'a InflightBucket<F>);
-    impl<F: UnixFile> Drop for OwnerGuard<'_, F> {
+    struct RunningGuard<'a, F: UnixFile>(&'a InflightBucket<F>);
+    impl<F: UnixFile> Drop for RunningGuard<'_, F> {
         fn drop(&mut self) {
             let mut st = self.0.gc_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.owner = None;
-            self.0.gc_done.notify_all();
+            st.running = false;
         }
     }
-    let guard = OwnerGuard(&bucket);
+    let guard = RunningGuard(&bucket);
 
     let mut total_collected = 0usize;
     loop {
@@ -444,8 +432,7 @@ pub fn collect_garbage<F: UnixFile>() -> usize {
 
         let mut st = bucket.gc_state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.pending {
-            st.owner = None;
-            bucket.gc_done.notify_all();
+            st.running = false;
             std::mem::forget(guard);
             return total_collected;
         }
@@ -3700,7 +3687,9 @@ mod tests {
         // handle to cycle 2 and drops a peer socket, re-entering
         // `collect_garbage` on the same thread. The follow-up pass must break
         // cycle 2 before the outer `drop(b1)` returns.
-        struct RunOnDrop(Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>);
+        type DropHook = Box<dyn FnOnce() + Send>;
+
+        struct RunOnDrop(Mutex<Option<DropHook>>);
         impl Drop for RunOnDrop {
             fn drop(&mut self) {
                 if let Some(f) = self.0.lock().unwrap().take() {
@@ -3709,8 +3698,6 @@ mod tests {
             }
         }
 
-        // Wrap `RunOnDrop` inside a dedicated file type so `Drop` fires when
-        // cycle 1's drained message drops.
         #[derive(Clone)]
         enum ReentrantFile {
             Socket(Arc<UnixSocket<Self>>),
@@ -3744,10 +3731,10 @@ mod tests {
         )
         .unwrap();
 
-        let hook = Arc::new(RunOnDrop(Arc::new(Mutex::new(Some(Box::new(move || {
+        let hook = Arc::new(RunOnDrop(Mutex::new(Some(Box::new(move || {
             drop(a2);
             drop(b2);
-        }))))));
+        })))));
 
         // Cycle 1: `a1` queued inside `a1`, carrying `hook`.
         let (a1, b1, _) = UnixSocket::<ReentrantFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
@@ -3770,6 +3757,106 @@ mod tests {
         drop(a1);
         drop(b1);
 
+        assert!(weak_a1.upgrade().is_none());
+        assert!(weak_a2.upgrade().is_none());
+    }
+
+    #[test]
+    fn cross_thread_request_during_running_pass_is_collected_before_owner_returns() {
+        use std::sync::Barrier;
+
+        struct GateDrop {
+            entered_pass: Arc<Barrier>,
+            second_thread_done: Arc<Barrier>,
+        }
+        impl Drop for GateDrop {
+            fn drop(&mut self) {
+                // Tell the second thread that pass 1 is actively running, then
+                // hold pass 1 open until the second thread has dropped its
+                // cycle and returned from `collect_garbage` without blocking.
+                self.entered_pass.wait();
+                self.second_thread_done.wait();
+            }
+        }
+
+        #[derive(Clone)]
+        enum PendingFile {
+            Socket(Arc<UnixSocket<Self>>),
+            Gate(#[allow(dead_code)] Arc<GateDrop>),
+        }
+
+        impl UnixFile for PendingFile {
+            fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+                match self {
+                    Self::Socket(s) => Some(s),
+                    Self::Gate(_) => None,
+                }
+            }
+        }
+
+        let caller = CallerCreds::new(12, 0, 0);
+        let entered_pass = Arc::new(Barrier::new(2));
+        let second_thread_done = Arc::new(Barrier::new(2));
+
+        // Cycle 1 carries `GateDrop`, which pauses inside pass 1 while `running == true`.
+        let (a1, b1, _) = UnixSocket::<PendingFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let weak_a1 = Arc::downgrade(&a1);
+        let gate = Arc::new(GateDrop {
+            entered_pass: Arc::clone(&entered_pass),
+            second_thread_done: Arc::clone(&second_thread_done),
+        });
+        let mut s1 = [
+            Some(PendingFile::Socket(Arc::clone(&a1))),
+            Some(PendingFile::Gate(gate)),
+        ];
+        b1.sendmsg(
+            b"c1",
+            &encode_rights(&[0, 1]),
+            0,
+            None,
+            &caller,
+            |fd| s1[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        // Thread 2 waits until thread 1 is inside pass 1, creates cycle 2,
+        // drops `a2` and `b2` (requesting GC non-blockingly while pass 1 runs),
+        // and then releases thread 1.
+        let entered_for_t2 = Arc::clone(&entered_pass);
+        let done_for_t2 = Arc::clone(&second_thread_done);
+        let t2 = std::thread::spawn(move || {
+            let caller = CallerCreds::new(13, 0, 0);
+            let (a2, b2, _) =
+                UnixSocket::<PendingFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+            let weak_a2 = Arc::downgrade(&a2);
+            let mut s2 = [Some(PendingFile::Socket(Arc::clone(&a2)))];
+            b2.sendmsg(
+                b"c2",
+                &encode_rights(&[0]),
+                0,
+                None,
+                &caller,
+                |_| s2[0].take().ok_or(EBADF),
+                None,
+            )
+            .unwrap();
+
+            entered_for_t2.wait();
+            drop(a2);
+            // Must return immediately (marking `pending = true`) without
+            // deadlocking against thread 1 waiting at `second_thread_done`.
+            drop(b2);
+            done_for_t2.wait();
+            weak_a2
+        });
+
+        drop(a1);
+        // Owner runs pass 1, sees `pending = true` from thread 2, runs pass 2,
+        // and only then returns.
+        drop(b1);
+
+        let weak_a2 = t2.join().unwrap();
         assert!(weak_a1.upgrade().is_none());
         assert!(weak_a2.upgrade().is_none());
     }
@@ -3819,12 +3906,13 @@ mod tests {
             let total_drops = Arc::clone(&total_drops);
             handles.push(std::thread::spawn(move || {
                 let caller = CallerCreds::new(100 + tid as i32, 0, 0);
+                let mut weaks: Vec<Weak<UnixSocket<TestFile>>> = Vec::new();
                 for round in 0..ROUNDS {
                     if round % 2 == 0 {
                         // Self-sent cycle broken automatically by `drop(b)`.
                         let (a, b, _) =
                             UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
-                        let weak_a = Arc::downgrade(&a);
+                        weaks.push(Arc::downgrade(&a));
                         let tag = TestFile::Regular(Arc::new(DropTag {
                             id: round as u32,
                             drops: Arc::clone(&total_drops),
@@ -3844,10 +3932,6 @@ mod tests {
                         drop(a);
                         barrier.wait();
                         drop(b);
-                        assert!(
-                            weak_a.upgrade().is_none(),
-                            "thread {tid} round {round}: self-sent socket leaked"
-                        );
                     } else {
                         // Two-socket cycle broken by dropping a peer after both
                         // cycle members drop, exercising concurrent `collect_garbage`.
@@ -3855,8 +3939,8 @@ mod tests {
                             UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
                         let (p2, q2, _) =
                             UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
-                        let weak_p1 = Arc::downgrade(&p1);
-                        let weak_p2 = Arc::downgrade(&p2);
+                        weaks.push(Arc::downgrade(&p1));
+                        weaks.push(Arc::downgrade(&p2));
                         let tag = TestFile::Regular(Arc::new(DropTag {
                             id: round as u32,
                             drops: Arc::clone(&total_drops),
@@ -3889,23 +3973,23 @@ mod tests {
                         drop(q1);
                         barrier.wait();
                         drop(q2);
-                        assert!(
-                            weak_p1.upgrade().is_none(),
-                            "thread {tid} round {round}: cycle p1 leaked"
-                        );
-                        assert!(
-                            weak_p2.upgrade().is_none(),
-                            "thread {tid} round {round}: cycle p2 leaked"
-                        );
                     }
                 }
+                weaks
             }));
         }
 
+        let mut all_weaks = Vec::new();
         for h in handles {
-            h.join().unwrap();
+            all_weaks.extend(h.join().unwrap());
         }
 
+        // After every participating thread has returned (including whichever
+        // thread owned the final pending pass), every cyclic socket and drop
+        // tag must already be freed without calling `collect_garbage` again.
+        for (idx, w) in all_weaks.iter().enumerate() {
+            assert!(w.upgrade().is_none(), "cyclic socket #{idx} leaked");
+        }
         assert_eq!(total_drops.load(Ordering::SeqCst), THREADS * ROUNDS);
         assert_eq!(live_drops.load(Ordering::SeqCst), 0);
 
