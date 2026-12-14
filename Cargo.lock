@@ -43,6 +43,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anzu-sysreg-probe"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "anzu-tpidr-probe"
 version = "0.0.0"
 dependencies = [

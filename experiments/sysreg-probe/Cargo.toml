@@ -1,0 +1,19 @@
+[package]
+name = "anzu-sysreg-probe"
+description = "Runs, one per child process, the system-register reads and extension instructions Android's code uses, and reports which ones the host CPU and kernel allow."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sysreg-probe"
+path = "src/main.rs"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
