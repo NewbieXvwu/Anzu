@@ -240,6 +240,8 @@ fn run(mut args: &[String]) -> String {
     let mut cwd = None;
     let mut uid = None;
     let mut gid = None;
+    let mut cpu_profile = None;
+    let mut cpu_profiles = None;
     let mut inherit_env = false;
     let mut strace = std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1");
     loop {
@@ -278,6 +280,20 @@ fn run(mut args: &[String]) -> String {
                 Ok(v) => gid = Some(v),
                 Err(e) => return format!("{flag} {value}: {e}"),
             },
+            "--cpu-profile" => match anzu_runtime::profile::Profile::parse(value) {
+                Ok(p) => cpu_profile = Some(p),
+                Err(e) => return format!("--cpu-profile {value:?}: {e}"),
+            },
+            "--cpu-profiles" => {
+                let text = match std::fs::read_to_string(value) {
+                    Ok(t) => t,
+                    Err(e) => return format!("{value}: {e}"),
+                };
+                match anzu_runtime::profile::ProfileTable::parse(&text) {
+                    Ok(t) => cpu_profiles = Some(t),
+                    Err(e) => return format!("{value}: {e}"),
+                }
+            }
             _ => return USAGE.into(),
         }
         args = &args[2..];
@@ -322,6 +338,9 @@ fn run(mut args: &[String]) -> String {
         translated: translated.as_deref(),
         cwd,
         creds: uid.map(|u| anzu_runtime::cred::Creds::new(u, gid.unwrap_or(u))),
+        cpu_profile,
+        cpu_profiles,
+        package: None,
     };
     match anzu_runtime::darwin::run(program, &argv, &env, &opts) {
         Ok(never) => match never {},

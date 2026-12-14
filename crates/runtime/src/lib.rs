@@ -20,6 +20,7 @@ pub mod futex;
 pub mod inotify;
 pub mod mm;
 pub mod procfs;
+pub mod profile;
 pub mod shmem;
 pub mod signal;
 pub mod signalfd;
