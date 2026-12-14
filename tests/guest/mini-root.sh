@@ -13,7 +13,7 @@ src=$1
 out=$2
 readelf=${READELF:-readelf}
 programs="system/bin/toybox system/bin/sh system/bin/servicemanager system/bin/service
-    system/bin/getprop"
+    system/bin/getprop system/bin/setprop"
 mkdir -p "$out/apex" "$out/system/bin" "$out/system/lib64" "$out/data/local/tmp" \
     "$out/etc" "$out/system/etc/selinux"
 cp -a "$src/apex/com.android.runtime" "$out/apex/"

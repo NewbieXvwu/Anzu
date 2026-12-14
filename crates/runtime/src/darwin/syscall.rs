@@ -522,6 +522,9 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 })
             }),
             nr::WRITEV => on_file(a[0], |f| {
+                if let Some(files::Object::PropSock(p)) = &f.object {
+                    return super::propsock::writev(p, a[1], a[2]);
+                }
                 if f.object.is_some() {
                     return -EINVAL;
                 }
@@ -668,8 +671,10 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::DUP => files::dup(a[0] as i32, 0, false),
             nr::DUP3 => fs::dup3(a[0] as i32, a[1] as i32, a[2]),
             nr::PIPE2 => fs::pipe2(a[0], a[1]),
-            // No network or property service yet.
-            nr::SOCKET => -EACCES,
+            nr::SOCKET => super::propsock::socket(a),
+            nr::CONNECT => super::propsock::connect(a),
+            nr::SENDTO => super::propsock::sendto(a),
+            nr::RECVFROM => super::propsock::recvfrom(a),
             _ => not_implemented(nr),
         }
     }

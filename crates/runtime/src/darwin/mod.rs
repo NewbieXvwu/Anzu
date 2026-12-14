@@ -12,6 +12,7 @@ mod futex;
 mod ids;
 mod process;
 mod props;
+mod propsock;
 mod signal;
 mod syscall;
 mod task;
