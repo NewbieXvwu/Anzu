@@ -1,0 +1,434 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: anzu <anzu@localhost>
+Subject: [PATCH] art: lay out boot images in the heap window
+
+Addresses in an image are offsets in the heap reference window. dex2oat
+places the image at its own window base plus --base, the runtime reads
+header addresses relative to its window, and relocation compares and
+moves the low 32 bits and rebases native pointers on the runtime's
+window. On Darwin, which only runs signed code, image methods use the
+runtime's stubs in place of the oat file's trampolines.
+---
+ art/dex2oat/linker/image_writer.cc  | 11 ++++---
+ art/runtime/class_linker.cc         | 47 +++++++++++++++++++++++++++++
+ art/runtime/gc/heap.cc              |  5 +++
+ art/runtime/gc/heap.h               |  4 ++-
+ art/runtime/gc/space/image_space.cc | 31 ++++++++++++-------
+ art/runtime/lock_word.h             | 12 ++++++++
+ art/runtime/mirror/class-inl.h      | 21 ++++++++++---
+ art/runtime/mirror/class.h          |  5 +++
+ art/runtime/oat/image-inl.h         |  2 +-
+ art/runtime/oat/image.cc            |  3 +-
+ art/runtime/oat/image.h             | 17 ++++++++---
+ art/runtime/oat/oat_file.cc         |  8 +++--
+ 12 files changed, 136 insertions(+), 30 deletions(-)
+
+diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
+index cfd76803ac6e59a202ce73123c5126e33138bef7..56d92f633d0b9508837a22ee6c8deba61b4bccce 100644
+--- a/art/dex2oat/linker/image_writer.cc
++++ b/art/dex2oat/linker/image_writer.cc
+@@ -683,7 +683,7 @@ void ImageWriter::SetImageBinSlot(ObjPtr<mirror::Object> object, BinSlot bin_slo
+   if (UseCompactObjectHeader()) {
+     bin_slots_.insert(std::make_pair(object.Ptr(), bin_slot.Uint32Value()));
+   } else {
+-    object->SetLockWord(LockWord::FromForwardingAddress(bin_slot.Uint32Value()),
++    object->SetLockWord(LockWord::FromImageBinSlot(bin_slot.Uint32Value()),
+                         /*as_volatile=*/false);
+     DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+   }
+@@ -819,7 +819,7 @@ bool ImageWriter::IsImageBinSlotAssigned(ObjPtr<mirror::Object> object) const {
+     return false;
+   } else if (kIsDebugBuild) {
+     LockWord lock_word = object->GetLockWord(false);
+-    size_t offset = lock_word.ForwardingAddress();
++    size_t offset = lock_word.ImageBinSlot();
+     BinSlot bin_slot(offset);
+     size_t oat_index = GetOatIndex(object);
+     const ImageInfo& image_info = GetImageInfo(oat_index);
+@@ -841,7 +841,7 @@ ImageWriter::BinSlot ImageWriter::GetImageBinSlot(ObjPtr<mirror::Object> object,
+     offset = it->second;
+   } else {
+     LockWord lock_word = object->GetLockWord(false);
+-    offset = lock_word.ForwardingAddress();  // TODO: ForwardingAddress should be uint32_t
++    offset = lock_word.ImageBinSlot();
+   }
+ 
+   DCHECK_LE(offset, std::numeric_limits<uint32_t>::max());
+@@ -864,7 +864,7 @@ void ImageWriter::UpdateImageBinSlotOffset(ObjPtr<mirror::Object> object,
+     DCHECK(it != bin_slots_.end());
+     it->second = new_bin_slot.Uint32Value();
+   } else {
+-    object->SetLockWord(LockWord::FromForwardingAddress(new_bin_slot.Uint32Value()),
++    object->SetLockWord(LockWord::FromImageBinSlot(new_bin_slot.Uint32Value()),
+                         /*as_volatile=*/false);
+     DCHECK_EQ(object->GetLockWord(false).ReadBarrierState(), 0u);
+   }
+@@ -3863,7 +3863,8 @@ ImageWriter::ImageWriter(const CompilerOptions& compiler_options,
+           (compiler_options_.IsBootImage() || compiler_options_.IsBootImageExtension())),
+       boot_image_begin_(Runtime::Current()->GetHeap()->GetBootImagesStartAddress()),
+       boot_image_size_(Runtime::Current()->GetHeap()->GetBootImagesSize()),
+-      global_image_begin_(reinterpret_cast<uint8_t*>(image_begin)),
++      // --base is an offset in the heap reference window.
++      global_image_begin_(reinterpret_cast<uint8_t*>(HeapReferenceBase() + image_begin)),
+       image_objects_offset_begin_(0),
+       image_infos_(oat_filenames.size()),
+       jni_stub_map_(JniStubKeyHash(compiler_options.GetInstructionSet()),
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+index eaff8061e114ae394a7a89d31a1cad5e28b41653..f7395a93b5549a2382838d16f8d6608ee8d3eff3 100644
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -1426,6 +1426,53 @@ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
+   quick_generic_jni_trampoline_ = default_oat_header.GetQuickGenericJniTrampoline();
+   quick_to_interpreter_bridge_trampoline_ = default_oat_header.GetQuickToInterpreterBridge();
+   nterp_trampoline_ = default_oat_header.GetNterpTrampoline();
++#ifdef __APPLE__
++  if (!runtime->IsAotCompiler()) {
++    // Darwin only runs signed code, and an oat file is not signed. A boot image
++    // carries no compiled code here, only the oat file's trampolines: point
++    // every method at the runtime's own stubs instead.
++    const void* const oat_stubs[] = {
++        quick_resolution_trampoline_, quick_imt_conflict_trampoline_,
++        quick_generic_jni_trampoline_, quick_to_interpreter_bridge_trampoline_,
++        nterp_trampoline_, jni_dlsym_lookup_trampoline_, jni_dlsym_lookup_critical_trampoline_};
++    const void* const runtime_stubs[] = {
++        GetQuickResolutionStub(), GetQuickImtConflictStub(), GetQuickGenericJniStub(),
++        GetQuickToInterpreterBridge(), interpreter::GetNterpEntryPoint(),
++        GetJniDlsymLookupStub(), GetJniDlsymLookupCriticalStub()};
++    static_assert(std::size(oat_stubs) == std::size(runtime_stubs));
++    auto to_runtime_stub = [&](const void* code) {
++      for (size_t i = 0; i < std::size(oat_stubs); ++i) {
++        if (code == oat_stubs[i]) {
++          return runtime_stubs[i];
++        }
++      }
++      return code;
++    };
++    const PointerSize pointer_size = image_pointer_size_;
++    for (gc::space::ImageSpace* space : spaces) {
++      space->GetImageHeader().VisitPackedArtMethods(
++          [&](ArtMethod& method) REQUIRES_SHARED(Locks::mutator_lock_) {
++            method.SetEntryPointFromQuickCompiledCodePtrSize(
++                to_runtime_stub(method.GetEntryPointFromQuickCompiledCodePtrSize(pointer_size)),
++                pointer_size);
++            // A native method's data is its JNI lookup stub until it is linked.
++            if (!method.IsRuntimeMethod() && method.IsNative()) {
++              method.SetDataPtrSize(to_runtime_stub(method.GetDataPtrSize(pointer_size)),
++                                    pointer_size);
++            }
++          },
++          space->Begin(),
++          pointer_size);
++    }
++    quick_resolution_trampoline_ = runtime_stubs[0];
++    quick_imt_conflict_trampoline_ = runtime_stubs[1];
++    quick_generic_jni_trampoline_ = runtime_stubs[2];
++    quick_to_interpreter_bridge_trampoline_ = runtime_stubs[3];
++    nterp_trampoline_ = runtime_stubs[4];
++    jni_dlsym_lookup_trampoline_ = runtime_stubs[5];
++    jni_dlsym_lookup_critical_trampoline_ = runtime_stubs[6];
++  }
++#endif
+   if (kIsDebugBuild) {
+     // Check that the other images use the same trampoline.
+     for (size_t i = 1; i < oat_files.size(); ++i) {
+diff --git a/art/runtime/gc/heap.cc b/art/runtime/gc/heap.cc
+index 1bb16d6452ef50e7745ec7a9ad3c9d94209d5cd3..572dab9dc6c95a8aacc205f832b30160eb524365 100644
+--- a/art/runtime/gc/heap.cc
++++ b/art/runtime/gc/heap.cc
+@@ -525,7 +525,12 @@ Heap::Heap(size_t initial_size,
+                                        image_file_names,
+                                        image_instruction_set,
+                                        runtime->ShouldRelocate(),
++#ifdef __APPLE__
++                                       // Darwin runs no unsigned code; see InitFromBootImage.
++                                       /*executable=*/false,
++#else
+                                        /*executable=*/!runtime->IsAotCompiler(),
++#endif
+                                        heap_reservation_size,
+                                        runtime->AllowInMemoryCompilation(),
+                                        runtime->GetApexVersions(),
+diff --git a/art/runtime/gc/heap.h b/art/runtime/gc/heap.h
+index ca1246bcd830a8bdf8abd8b606380570869c9a12..192fb680b2eeef99821fe5f32e11024fca70fb05 100644
+--- a/art/runtime/gc/heap.h
++++ b/art/runtime/gc/heap.h
+@@ -27,6 +27,7 @@
+ #include "allocator_type.h"
+ #include "base/atomic.h"
+ #include "base/histogram.h"
++#include "base/heap_reference.h"
+ #include "base/macros.h"
+ #include "base/mutex.h"
+ #include "base/offsets.h"
+@@ -803,7 +804,8 @@ class Heap {
+ 
+   // Check if a pointer points to a boot image.
+   bool IsBootImageAddress(const void* p) const {
+-    return reinterpret_cast<uintptr_t>(p) - boot_images_start_address_ < boot_images_size_;
++    return reinterpret_cast<uintptr_t>(p) - (HeapReferenceBase() + boot_images_start_address_) <
++           boot_images_size_;
+   }
+ 
+   space::DlMallocSpace* GetDlMallocSpace() const {
+diff --git a/art/runtime/gc/space/image_space.cc b/art/runtime/gc/space/image_space.cc
+index 27e81b60c53bfd70247cb57c2e1cef52de488668..2c99d3e452daa4dacf53283a3768f361bb7b4bad 100644
+--- a/art/runtime/gc/space/image_space.cc
++++ b/art/runtime/gc/space/image_space.cc
+@@ -387,23 +387,25 @@ class ImageSpace::Relocator {
+     SimpleRelocateVisitor(uintptr_t begin, uintptr_t size, uintptr_t diff)
+         : begin_(begin), size_(size), diff_(diff) {}
+ 
++    // Image addresses are offsets in the heap reference window: compare and
++    // move their low 32 bits, and rebase the result on this process's window.
+     template <typename T>
+     ALWAYS_INLINE T* operator()(T* src) const {
+       DCHECK(InSource(src));
+-      uintptr_t raw_src = reinterpret_cast<uintptr_t>(src);
+-      return reinterpret_cast<T*>(raw_src + diff_);
++      uint32_t raw_src = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src));
++      return reinterpret_cast<T*>(HeapReferenceBase() + static_cast<uint32_t>(raw_src + diff_));
+     }
+ 
+     template <typename T>
+     ALWAYS_INLINE bool InSource(T* ptr) const {
+-      uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(ptr);
++      uint32_t raw_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+       return raw_ptr - begin_ < size_;
+     }
+ 
+     template <typename T>
+     ALWAYS_INLINE bool InDest(T* ptr) const {
+-      uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(ptr);
+-      uintptr_t src_ptr = raw_ptr - diff_;
++      uint32_t raw_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
++      uint32_t src_ptr = static_cast<uint32_t>(raw_ptr - diff_);
+       return src_ptr - begin_ < size_;
+     }
+ 
+@@ -433,14 +435,14 @@ class ImageSpace::Relocator {
+     template <typename T>
+     ALWAYS_INLINE T* operator()(T* src) const {
+       DCHECK(InSource(src));
+-      uintptr_t raw_src = reinterpret_cast<uintptr_t>(src);
++      uint32_t raw_src = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src));
+       uintptr_t diff = (raw_src < bound_) ? base_diff_ : current_diff_;
+-      return reinterpret_cast<T*>(raw_src + diff);
++      return reinterpret_cast<T*>(HeapReferenceBase() + static_cast<uint32_t>(raw_src + diff));
+     }
+ 
+     template <typename T>
+     ALWAYS_INLINE bool InSource(T* ptr) const {
+-      uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(ptr);
++      uint32_t raw_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+       return raw_ptr - begin_ < size_;
+     }
+ 
+@@ -743,8 +745,13 @@ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSp
+   bool has_app_oat_files = (oat_files_end > image_begin + image_size);
+   bool is_app_image = has_app_oat_files || /* runtime image */ oat_files_end == 0u;
+ 
++  // Native pointers carry the heap window base of the dex2oat that wrote them.
++  const uintptr_t native_base =
++      reinterpret_cast<uintptr_t>(first_global_header.GetImageMethod(
++          GlobalImageHeader::kResolutionMethod)) & ~uintptr_t{UINT32_MAX};
+   // True if we need to fixup any pointers. We always fix up app oat file pointers.
+-  const bool fixup_image = base_diff  != 0u || image_diff != 0u || has_app_oat_files;
++  const bool fixup_image = base_diff  != 0u || image_diff != 0u || has_app_oat_files ||
++                           native_base != HeapReferenceBase();
+   if (!fixup_image) {
+     // Nothing to fix up.
+     return;
+@@ -2517,8 +2524,10 @@ class ImageSpace::BootImageLoader {
+     }
+ 
+     // Reserve address space. If relocating, choose a random address for ALSR.
+-    uint8_t* addr = reinterpret_cast<uint8_t*>(
+-        relocate_ ? ART_BASE_ADDRESS + ChooseRelocationOffsetDelta() : base_address);
++    // Image addresses are offsets into the heap reference window.
++    uint32_t addr_offset =
++        relocate_ ? ART_BASE_ADDRESS + ChooseRelocationOffsetDelta() : base_address;
++    uint8_t* addr = reinterpret_cast<uint8_t*>(HeapReferenceBase() + addr_offset);
+     MemMap image_reservation =
+         ReserveBootImageMemory(addr, image_reservation_size + extra_reservation_size, error_msg);
+     if (!image_reservation.IsValid()) {
+diff --git a/art/runtime/lock_word.h b/art/runtime/lock_word.h
+index 351b183cb7ddcc096089bb130479bd375df30736..0e061f616c3b0945ebc3d3ab4ad84c96a7197299 100644
+--- a/art/runtime/lock_word.h
++++ b/art/runtime/lock_word.h
+@@ -156,6 +156,18 @@ class LockWord {
+     return LockWord((reference >> kForwardingAddressShift) | kStateForwardingAddressShifted);
+   }
+ 
++  // The image writer keeps an image bin slot, not an address, in the forwarding
++  // address field, so it bypasses the heap reference encoding.
++  static LockWord FromImageBinSlot(uint32_t bin_slot) {
++    DCHECK_ALIGNED(bin_slot, (1 << kStateSize));
++    return LockWord((bin_slot >> kForwardingAddressShift) | kStateForwardingAddressShifted);
++  }
++
++  uint32_t ImageBinSlot() const {
++    DCHECK_EQ(GetState(), kForwardingAddress);
++    return static_cast<uint32_t>(value_ << kForwardingAddressShift);
++  }
++
+   static LockWord FromHashCode(uint32_t hash_code, uint32_t gc_state) {
+     CHECK_LE(hash_code, static_cast<uint32_t>(kMaxHash));
+     // DCHECK_EQ(gc_bits & kGCStateMaskToggled, 0U);
+diff --git a/art/runtime/mirror/class-inl.h b/art/runtime/mirror/class-inl.h
+index 3835b58fa83e9e410d76a0b9425b2088edd0deaf..e359c03d16de4b33415beb2a296c0616e8684bc3 100644
+--- a/art/runtime/mirror/class-inl.h
++++ b/art/runtime/mirror/class-inl.h
+@@ -1264,16 +1264,29 @@ inline void Class::FixupNativePointer(
+   }
+ }
+ 
++template <typename T, VerifyObjectFlags kVerifyFlags, typename Visitor>
++inline void Class::FixupEncodedNativePointer(
++    Class* dest, const Visitor& visitor, MemberOffset member_offset) {
++  T* old_value = DecodeHeapReference<T>(
++      static_cast<uint32_t>(GetField32<kVerifyFlags>(member_offset)));
++  T* new_value = visitor(old_value);
++  if (old_value != new_value) {
++    dest->SetField32</* kTransactionActive= */ false,
++                     /* kCheckTransaction= */ true,
++                     kVerifyNone>(member_offset, EncodeHeapReference(new_value));
++  }
++}
++
+ template <VerifyObjectFlags kVerifyFlags, typename Visitor>
+ inline void Class::FixupNativePointers(Class* dest,
+                                        PointerSize pointer_size,
+                                        const Visitor& visitor) {
+   // Update the field array.
+-  FixupNativePointer<LengthPrefixedArray<ArtField>*, kVerifyFlags>(
+-      dest, PointerSize::k32, visitor, OFFSET_OF_OBJECT_MEMBER(Class, fields_));
++  FixupEncodedNativePointer<LengthPrefixedArray<ArtField>, kVerifyFlags>(
++      dest, visitor, OFFSET_OF_OBJECT_MEMBER(Class, fields_));
+   // Update method array.
+-  FixupNativePointer<LengthPrefixedArray<ArtMethod>*, kVerifyFlags>(
+-      dest, PointerSize::k32, visitor, OFFSET_OF_OBJECT_MEMBER(Class, methods_));
++  FixupEncodedNativePointer<LengthPrefixedArray<ArtMethod>, kVerifyFlags>(
++      dest, visitor, OFFSET_OF_OBJECT_MEMBER(Class, methods_));
+   // Fix up embedded tables.
+   if (!IsTemp<kVerifyNone>() && ShouldHaveEmbeddedVTable<kVerifyNone>()) {
+     for (int32_t i = 0, count = GetEmbeddedVTableLength<kVerifyFlags>(); i < count; ++i) {
+diff --git a/art/runtime/mirror/class.h b/art/runtime/mirror/class.h
+index ae7af013b6378899957dec6459590b5a83898c39..9ce39ff49a874fa323d20216bf31d6c5727a1c56 100644
+--- a/art/runtime/mirror/class.h
++++ b/art/runtime/mirror/class.h
+@@ -1473,6 +1473,11 @@ class EXPORT MANAGED Class final : public Object {
+       Class* dest, PointerSize pointer_size, const Visitor& visitor, MemberOffset member_offset)
+       REQUIRES_SHARED(Locks::mutator_lock_);
+ 
++  // For fields_ and methods_, which hold heap reference encoded pointers.
++  template <typename T, VerifyObjectFlags kVerifyFlags, typename Visitor>
++  void FixupEncodedNativePointer(Class* dest, const Visitor& visitor, MemberOffset member_offset)
++      REQUIRES_SHARED(Locks::mutator_lock_);
++
+   ALWAYS_INLINE static ArraySlice<ArtMethod> GetMethodsSliceRangeUnchecked(
+       LengthPrefixedArray<ArtMethod>* methods,
+       PointerSize pointer_size,
+diff --git a/art/runtime/oat/image-inl.h b/art/runtime/oat/image-inl.h
+index b87bcb23130a530b9814ee4f83fcbc3c4b2890b4..c44b934bd1564b098c4f449ddcd5669eb641bafc 100644
+--- a/art/runtime/oat/image-inl.h
++++ b/art/runtime/oat/image-inl.h
+@@ -41,7 +41,7 @@ inline ObjPtr<mirror::ObjectArray<mirror::Object>> ImageHeader::GetImageRoots()
+   // rather than image_roots_ because it won't move (asserted below)
+   // and it's a const member.
+   mirror::ObjectArray<mirror::Object>* image_roots =
+-      reinterpret_cast<mirror::ObjectArray<mirror::Object>*>(image_roots_);
++      DecodeHeapReference<mirror::ObjectArray<mirror::Object>>(image_roots_);
+   mirror::ObjectArray<mirror::Object>* result =
+       ReadBarrier::BarrierForRoot<mirror::ObjectArray<mirror::Object>, kReadBarrierOption>(
+           &image_roots);
+diff --git a/art/runtime/oat/image.cc b/art/runtime/oat/image.cc
+index 62f4f2d0e10117c94883c3a86c54ae8421efcb93..4ac324d5486d7450c56a7845fd053b8844a2ec08 100644
+--- a/art/runtime/oat/image.cc
++++ b/art/runtime/oat/image.cc
+@@ -134,8 +134,9 @@ void GlobalImageHeader::RelocateBootImageReferences(int64_t delta) {
+   if (boot_image_begin_ != 0u) {
+     boot_image_begin_ += delta;
+   }
++  // dex2oat wrote these with its own heap window base. Move them to this one.
+   for (size_t i = 0; i < kImageMethodsCount; ++i) {
+-    image_methods_[i] += delta;
++    image_methods_[i] = HeapReferenceBase() + static_cast<uint32_t>(image_methods_[i] + delta);
+   }
+ }
+ 
+diff --git a/art/runtime/oat/image.h b/art/runtime/oat/image.h
+index f70f0447e387a9aab4ba5371e5eb061c4851afd4..d98a70f97f6947484e59c5009f6c773bdd973f10 100644
+--- a/art/runtime/oat/image.h
++++ b/art/runtime/oat/image.h
+@@ -21,6 +21,7 @@
+ 
+ #include "base/array_ref.h"
+ #include "base/file_utils.h"
++#include "base/heap_reference.h"
+ #include "base/macros.h"
+ #include "base/os.h"
+ #include "base/pointer_size.h"
+@@ -148,17 +149,17 @@ class PACKED(8) GlobalImageHeader {
+ 
+   uint32_t GetImageReservationSize() const { return image_reservation_size_; }
+   uint32_t GetComponentCount() const { return component_count_; }
+-  uint8_t* GetImageBegin() const { return reinterpret_cast<uint8_t*>(image_begin_); }
++  uint8_t* GetImageBegin() const { return InHeapWindow(image_begin_); }
+   uint32_t GetImageChecksum() const { return image_checksum_; }
+   void SetImageChecksum(uint32_t image_checksum) { image_checksum_ = image_checksum; }
+   uint32_t GetOatChecksum() const { return oat_checksum_; }
+   void SetOatChecksum(uint32_t oat_checksum) { oat_checksum_ = oat_checksum; }
+   // Expected oat file location when the image was created. Actual location may differ for app
+   // images.
+-  uint8_t* GetOatFileBegin() const { return reinterpret_cast<uint8_t*>(oat_file_begin_); }
+-  uint8_t* GetOatDataBegin() const { return reinterpret_cast<uint8_t*>(oat_data_begin_); }
+-  uint8_t* GetOatDataEnd() const { return reinterpret_cast<uint8_t*>(oat_data_end_); }
+-  uint8_t* GetOatFileEnd() const { return reinterpret_cast<uint8_t*>(oat_file_end_); }
++  uint8_t* GetOatFileBegin() const { return InHeapWindow(oat_file_begin_); }
++  uint8_t* GetOatDataBegin() const { return InHeapWindow(oat_data_begin_); }
++  uint8_t* GetOatDataEnd() const { return InHeapWindow(oat_data_end_); }
++  uint8_t* GetOatFileEnd() const { return InHeapWindow(oat_file_end_); }
+   uint32_t GetBootImageBegin() const { return boot_image_begin_; }
+   uint32_t GetBootImageSize() const { return boot_image_size_; }
+   uint32_t GetBootImageComponentCount() const { return boot_image_component_count_; }
+@@ -195,6 +196,12 @@ class PACKED(8) GlobalImageHeader {
+   EXPORT void SetMagicAndVersion();
+ 
+  private:
++  // The 32-bit addresses in an image are offsets in the heap reference window,
++  // which may sit at a different base in dex2oat and in the runtime.
++  static uint8_t* InHeapWindow(uint32_t offset) {
++    return offset == 0u ? nullptr : reinterpret_cast<uint8_t*>(HeapReferenceBase() + offset);
++  }
++
+   static constexpr uint8_t kImageMagic[4] = {'a', 'r', 't', '\n'};
+   static constexpr uint8_t kImageVersion[4] = {'1', '2', '0', '\0'};
+ 
+diff --git a/art/runtime/oat/oat_file.cc b/art/runtime/oat/oat_file.cc
+index 5a8ccb92cf1d33830f75b9e1eda08caa080fe259..b77de77deae6520b04f3da618cdcf1ea4fdc2eeb 100644
+--- a/art/runtime/oat/oat_file.cc
++++ b/art/runtime/oat/oat_file.cc
+@@ -107,7 +107,12 @@ using android::base::StringAppendV;
+ using android::base::StringPrintf;
+ 
+ // Whether OatFile::Open will try dlopen. Fallback is our own ELF loader.
++#ifdef __APPLE__
++// Darwin's dlopen does not load ELF.
++static constexpr bool kUseDlopen = false;
++#else
+ static constexpr bool kUseDlopen = true;
++#endif
+ 
+ // Whether OatFile::Open will try dlopen on the host. On the host we're not linking against
+ // bionic, so cannot take advantage of the support for changed semantics (loading the same soname
+@@ -1328,9 +1333,8 @@ std::unordered_set<void*> DlOpenOatFile::host_dlopen_handles_;
+ 
+ void DlOpenOatFile::PreLoad() {
+ #ifdef __APPLE__
++  // kUseDlopen is false here, so Load() refuses and ART's own ELF loader takes over.
+   UNUSED(shared_objects_before_);
+-  LOG(FATAL) << "Should not reach here.";
+-  UNREACHABLE();
+ #else
+   // Count the entries in dl_iterate_phdr we get at this point in time.
+   struct dl_iterate_context {

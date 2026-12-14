@@ -147,10 +147,12 @@ list(FILTER runtime_sources EXCLUDE REGEX "\\.S$")
 list(FILTER runtime_sources EXCLUDE REGEX "/exec_utils\\.cc$")
 art_enum_source(runtime_enums art/runtime art_operator_srcs)
 add_library(art_runtime_cpp OBJECT ${runtime_sources} ${runtime_enums}
-  "${DARWIN}/platform/exec_utils_darwin.cc" "${DARWIN}/platform/intrinsics_names.cc"
-  "${DARWIN}/platform/odr_statslog_darwin.cc")
+  "${DARWIN}/platform/exec_utils_darwin.cc" "${DARWIN}/platform/odr_statslog_darwin.cc")
 add_dependencies(art_runtime_cpp art_asm_header)
 target_link_libraries(art_runtime_cpp PRIVATE art_config artprofile artelf nativeloader)
+# dex2oat gets this operator from the optimizing compiler instead.
+add_library(art_runtime_intrinsic_names OBJECT "${DARWIN}/platform/intrinsics_names.cc")
+target_link_libraries(art_runtime_intrinsic_names PRIVATE art_config)
 
 add_library(art_darwin_platform STATIC "${DARWIN}/platform/futex_darwin.cc"
   "${DARWIN}/platform/thread_niceness_darwin.cc")
@@ -197,7 +199,8 @@ add_library(art_runtime_asm OBJECT ${apple_asm})
 # Linked strictly: never -undefined dynamic_lookup, which would hide missing
 # runtime pieces until a call reaches them.
 add_library(art_runtime SHARED
-  $<TARGET_OBJECTS:art_runtime_cpp> $<TARGET_OBJECTS:art_runtime_asm>)
+  $<TARGET_OBJECTS:art_runtime_cpp> $<TARGET_OBJECTS:art_runtime_asm>
+  $<TARGET_OBJECTS:art_runtime_intrinsic_names>)
 target_link_libraries(art_runtime PRIVATE art_config artprofile artelf nativeloader
   nativehelper art_darwin_platform art_lz4 sigchain)
 set_target_properties(art_runtime PROPERTIES OUTPUT_NAME art)
@@ -207,6 +210,7 @@ target_link_options(art_runtime PRIVATE "LINKER:-U,___hwasan_tag_pointer"
   "LINKER:-U,___hwasan_handle_longjmp" "LINKER:-U,_android_handle_signal")
 
 include(cmake/CoreNative.cmake)
+include(cmake/Dex2oat.cmake)
 
 # Upstream dalvikvm: loads libart through JniInvocation (-XXlib:) and runs a
 # class's main method.
@@ -235,15 +239,35 @@ set_tests_properties(darwin-platform darwin-native-call-abi darwin-heap-window d
 
 # Java programs on the image's boot classpath, in the switch interpreter and in
 # nterp. Each skips without an unpacked image (ANZU_IMAGE_ROOTFS), a JDK or d8.
+# The tests named -image start from a boot image without compiled code that
+# the Darwin dex2oat makes from those jars.
+set(boot_image "${CMAKE_CURRENT_BINARY_DIR}/boot-image")
+add_test(NAME darwin-dex2oat-boot-image
+  COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/make_boot_image.py"
+    --dex2oat $<TARGET_FILE:dex2oat> --out "${boot_image}")
+set_tests_properties(darwin-dex2oat-boot-image PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77
+  FIXTURES_SETUP boot_image)
+
 foreach(program Hello Opcodes)
   foreach(interpreter switch nterp)
-    string(TOLOWER "darwin-dalvikvm-${program}-${interpreter}" test)
-    add_test(NAME ${test}
-      COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/run_dalvikvm.py"
-        --dalvikvm $<TARGET_FILE:dalvikvm> --libart $<TARGET_FILE:art_runtime>
-        --lib-dir $<TARGET_FILE_DIR:art_runtime> --interpreter ${interpreter}
-        --source "${DARWIN}/tests/java/${program}.java"
-        --work "${CMAKE_CURRENT_BINARY_DIR}/${test}")
-    set_tests_properties(${test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    foreach(start jars image)
+      set(test "darwin-dalvikvm-${program}-${interpreter}")
+      set(image_args)
+      if(start STREQUAL "image")
+        set(test "${test}-image")
+        set(image_args --image "${boot_image}/boot.art")
+      endif()
+      string(TOLOWER "${test}" test)
+      add_test(NAME ${test}
+        COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/run_dalvikvm.py"
+          --dalvikvm $<TARGET_FILE:dalvikvm> --libart $<TARGET_FILE:art_runtime>
+          --lib-dir $<TARGET_FILE_DIR:art_runtime> --interpreter ${interpreter}
+          --source "${DARWIN}/tests/java/${program}.java"
+          --work "${CMAKE_CURRENT_BINARY_DIR}/${test}" ${image_args})
+      set_tests_properties(${test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+      if(start STREQUAL "image")
+        set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED boot_image)
+      endif()
+    endforeach()
   endforeach()
 endforeach()

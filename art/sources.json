@@ -137,6 +137,15 @@
       ],
       "name": "platform/external/tinyxml2",
       "revision": "b36bcc562b3388f9df6aa70a85f9ef8b183f90ab"
+    },
+    "external/vixl": {
+      "paths": [
+        "src",
+        "Android.bp",
+        "LICENCE"
+      ],
+      "name": "platform/external/vixl",
+      "revision": "c449a7e1b6be2dabf93b58f37faa12117ee8a3ca"
     }
   }
 }

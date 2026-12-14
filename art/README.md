@@ -16,7 +16,7 @@ directory holds what turns Android's own sources into that program.
   libunwindstack, and libcore's Darwin adapters.
 
 `CMakeLists.txt` builds `libart.dylib`, the native libraries the boot
-classpath loads (ICU, BoringSSL, expat, libcore's), `dalvikvm` and the
+classpath loads (ICU, BoringSSL, expat, libcore's), `dex2oat`, `dalvikvm` and the
 Darwin tests from the fetched sources on arm64 macOS; it reads `Android.bp`
 for source lists and takes aconfig flag values from the pinned build's
 release configuration:
@@ -28,14 +28,18 @@ cmake --build build/art && ctest --test-dir build/art
 
 The `darwin-dalvikvm-*` tests compile `darwin/tests/java/Hello.java` and
 `Opcodes.java`, run each with the switch interpreter and with nterp, and
-check the output; `Opcodes` must match the JVM's exactly. They run against the ART, i18n and
-Conscrypt APEXes unpacked under `$ANZU_IMAGE_ROOTFS/apex` and need a JDK
-and Android's `d8`; without them they are skipped.
+check the output; `Opcodes` must match the JVM's exactly. Each also runs
+from a boot image that `darwin-dex2oat-boot-image` writes with no compiled
+code. They run against the ART, i18n and Conscrypt APEXes unpacked under
+`$ANZU_IMAGE_ROOTFS/apex` and need a JDK and Android's `d8`; without them
+they are skipped.
 
 The runtime keeps its managed heap in a 4 GiB window above the low 4 GiB
 that Darwin leaves unmapped, so heap references are offsets from the
-window's base, which nterp and the arm64 entrypoints keep in `x20`. It
-builds without a boot image.
+window's base, which nterp and the arm64 entrypoints keep in `x20`. A boot
+image stores window offsets, so it loads at any window base. Darwin runs
+only signed code, so the runtime maps the boot oat file without execute
+permission and points every image method at its own entry stubs.
 
 ## Licence
 
