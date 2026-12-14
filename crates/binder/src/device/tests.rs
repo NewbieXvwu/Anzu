@@ -472,10 +472,17 @@ fn a_nested_call_comes_back_to_the_waiting_caller() {
     let Object::Handle { handle: cb, .. } = got.objects[0] else {
         panic!()
     };
+    // A different looper is available, but the callback belongs on the stack.
+    let caller = client.thread;
+    client.thread.tid = 33;
+    client.talk(&[Command::EnterLooper], false, true).unwrap();
+    assert_eq!(client.dev.poll(client.thread), Ok(false));
     // While handling it, the service calls the callback.
     let nested = svc.call(cb, 9, 0, b"ping", &[]);
     assert_eq!(svc.talk(&[nested], true, true), Err(Error::Again));
 
+    assert_eq!(client.dev.poll(client.thread), Ok(false));
+    client.thread = caller;
     // It comes to the client's thread that waits for its reply.
     let rs = client.drain(&[]);
     let (reply, inner, _) = only_delivery(&mut client, &rs);
@@ -487,6 +494,10 @@ fn a_nested_call_comes_back_to_the_waiting_caller() {
     client.drain(&cmds);
 
     let rs = svc.drain(&[]);
+    assert!(matches!(
+        rs.as_slice(),
+        [Return::TransactionComplete, Return::Reply(_)]
+    ));
     let (reply, pong, _) = only_delivery(&mut svc, &rs);
     assert!(reply);
     assert_eq!(pong.data, b"pong");
