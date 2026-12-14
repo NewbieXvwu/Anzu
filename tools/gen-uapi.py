@@ -46,6 +46,8 @@ TYPES = """
     transaction_flags flat_binder_object_shifts flat_binder_object_flags
     sockaddr_un msghdr cmsghdr ucred iovec inotify_event signalfd_siginfo
     ashmem_pin sched_attr sched_param rlimit rlimit64
+    sockaddr_in sockaddr_in6 sockaddr_nl nlmsghdr nlmsgerr nlattr ifinfomsg ifaddrmsg
+    rtmsg rtattr ifa_cacheinfo termios termios2 winsize mount_attr net_device_flags
 """.split()
 
 VARS = """
@@ -57,6 +59,13 @@ VARS = """
     IN_.* SFD_.* MFD_.* F_(ADD|GET)_SEALS F_SEAL_.*
     ASHMEM_(NAME_LEN|NOT_PURGED|WAS_PURGED|IS_UNPINNED|IS_PINNED)
     PR_.* HWCAP2?_.* IOPRIO_.* SCHED_.* RLIMIT_.* PIDFD_.*
+    AF_(INET|INET6|NETLINK) PF_(INET|INET6|NETLINK) IPPROTO_.* INADDR_.*
+    NETLINK_.* NLM_F_.* NLMSG_.* NLA_.* RTM_.* RTA_.* RTN_.* RTPROT_.* RT_SCOPE_.* RTNLGRP_.*
+    IFLA_.* IFA_.* IFA_F_.* IFF_.* IFNAMSIZ ARPHRD_.*
+    P_(ALL|PID|PGID|PIDFD) W(NOHANG|UNTRACED|STOPPED|EXITED|CONTINUED|NOWAIT|NOTHREAD|ALL|CLONE)
+    MS_.* MNT_.* MOUNT_ATTR_.* MOVE_MOUNT_.* OPEN_TREE_.* FSMOUNT_.* FSOPEN_.*
+    (TMPFS|PROC_SUPER|SYSFS|CGROUP_SUPER|CGROUP2_SUPER|EXT4_SUPER|EROFS_SUPER|DEVPTS_SUPER|SELINUX|BINDERFS_SUPER|FUSE_SUPER|TRACEFS|DEBUGFS|BPF_FS|OVERLAYFS_SUPER)_MAGIC(_V1)?
+    TC[A-Z0-9_]+ TIOC[A-Z0-9_]+ FIO[A-Z0-9_]+ NCCS
 """.split()
 
 WRAPPER = """
@@ -86,6 +95,20 @@ WRAPPER = """
 #include <linux/sched.h>
 #include <linux/sched/types.h>
 #include <linux/pidfd.h>
+#include <linux/in.h>
+#include <linux/in6.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/if_link.h>
+#include <linux/if_addr.h>
+#include <linux/if_arp.h>
+#include <linux/if.h>
+#include <linux/wait.h>
+#include <linux/mount.h>
+#include <linux/magic.h>
+#include <asm/termbits.h>
+#include <asm/ioctls.h>
+#include <asm/termios.h>
 
 // bionic renames the kernel type to distinguish it from libc's sigaction.
 typedef struct __kernel_sigaction sigaction;
@@ -180,6 +203,7 @@ def generate(ref, work, cache_dir=None):
     bindings = subprocess.check_output([
         "bindgen", "wrapper.h", "--use-core", "--generate", "types,vars",
         "--allowlist-type", "|".join(TYPES), "--allowlist-var", "|".join(VARS),
+        "--allowlist-file", ".*/asm-generic/termbits(-common)?\\.h",
         "--no-prepend-enum-name", "--no-doc-comments", "--no-include-path-detection",
         "--rust-target", "1.85", "--rust-edition", "2024",
         "--wrap-unsafe-ops", "--formatter", "none",
