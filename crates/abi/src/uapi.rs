@@ -1337,3 +1337,5 @@ pub const EPOLLWAKEUP: u32 = 536870912;
 pub const EPOLLONESHOT: u32 = 1073741824;
 pub const EPOLLET: u32 = 2147483648;
 pub const TFD_IOC_SET_TICKS: u32 = 1074287616;
+
+// deliberate one-line drift test for #49
