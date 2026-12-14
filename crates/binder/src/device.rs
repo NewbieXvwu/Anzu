@@ -1473,8 +1473,9 @@ impl<F> State<F> {
         }
 
         let mut flags = tr.flags;
-        let broker_has_objects = !broker_offsets.is_empty();
-        if reply && broker_has_objects {
+        // Even an empty reply ends a read on the replier. Let the broker
+        // order its completion and decide whether to request another looper.
+        if reply {
             flags |= REPLY_WANTS_COMPLETE;
         }
 
@@ -1573,13 +1574,6 @@ impl<F> State<F> {
         self.apply(out, pending_frozen_for);
         broker_res.map_err(|_| Error::Invalid)?;
 
-        if reply && !broker_has_objects && !rejected {
-            // The broker sends nothing for this: the sender says it itself.
-            if let Some(ts) = self.threads.get_mut(&thread) {
-                ts.inbox
-                    .push_back(Inbound::Local(Return::TransactionComplete));
-            }
-        }
         Ok(())
     }
 
