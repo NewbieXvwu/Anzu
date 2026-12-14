@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Auxiliary vector keys and arm64 hardware capability bits, from bionic's
 //! `libc/kernel/uapi/linux/auxvec.h` and `asm-arm64/asm/hwcap.h`.
 
@@ -25,6 +26,7 @@ pub const AT_MINSIGSTKSZ: u64 = 51;
 
 pub const HWCAP_FP: u64 = 1 << 0;
 pub const HWCAP_ASIMD: u64 = 1 << 1;
+pub const HWCAP_EVTSTRM: u64 = 1 << 2;
 pub const HWCAP_AES: u64 = 1 << 3;
 pub const HWCAP_PMULL: u64 = 1 << 4;
 pub const HWCAP_SHA1: u64 = 1 << 5;
@@ -33,14 +35,18 @@ pub const HWCAP_CRC32: u64 = 1 << 7;
 pub const HWCAP_ATOMICS: u64 = 1 << 8;
 pub const HWCAP_FPHP: u64 = 1 << 9;
 pub const HWCAP_ASIMDHP: u64 = 1 << 10;
+pub const HWCAP_CPUID: u64 = 1 << 11;
 pub const HWCAP_ASIMDRDM: u64 = 1 << 12;
 pub const HWCAP_JSCVT: u64 = 1 << 13;
 pub const HWCAP_FCMA: u64 = 1 << 14;
 pub const HWCAP_LRCPC: u64 = 1 << 15;
 pub const HWCAP_DCPOP: u64 = 1 << 16;
 pub const HWCAP_SHA3: u64 = 1 << 17;
+pub const HWCAP_SM3: u64 = 1 << 18;
+pub const HWCAP_SM4: u64 = 1 << 19;
 pub const HWCAP_ASIMDDP: u64 = 1 << 20;
 pub const HWCAP_SHA512: u64 = 1 << 21;
+pub const HWCAP_SVE: u64 = 1 << 22;
 pub const HWCAP_ASIMDFHM: u64 = 1 << 23;
 pub const HWCAP_DIT: u64 = 1 << 24;
 pub const HWCAP_USCAT: u64 = 1 << 25;
@@ -48,3 +54,31 @@ pub const HWCAP_ILRCPC: u64 = 1 << 26;
 pub const HWCAP_FLAGM: u64 = 1 << 27;
 pub const HWCAP_SSBS: u64 = 1 << 28;
 pub const HWCAP_SB: u64 = 1 << 29;
+pub const HWCAP_PACA: u64 = 1 << 30;
+pub const HWCAP_PACG: u64 = 1 << 31;
+pub const HWCAP_GCS: u64 = 1 << 32;
+
+pub const HWCAP2_DCPODP: u64 = 1 << 0;
+pub const HWCAP2_SVE2: u64 = 1 << 1;
+pub const HWCAP2_FLAGM2: u64 = 1 << 7;
+pub const HWCAP2_FRINT: u64 = 1 << 8;
+pub const HWCAP2_I8MM: u64 = 1 << 13;
+pub const HWCAP2_BF16: u64 = 1 << 14;
+pub const HWCAP2_DGH: u64 = 1 << 15;
+pub const HWCAP2_RNG: u64 = 1 << 16;
+pub const HWCAP2_BTI: u64 = 1 << 17;
+pub const HWCAP2_MTE: u64 = 1 << 18;
+pub const HWCAP2_ECV: u64 = 1 << 19;
+pub const HWCAP2_AFP: u64 = 1 << 20;
+pub const HWCAP2_RPRES: u64 = 1 << 21;
+pub const HWCAP2_MTE3: u64 = 1 << 22;
+pub const HWCAP2_SME: u64 = 1 << 23;
+pub const HWCAP2_WFXT: u64 = 1 << 31;
+pub const HWCAP2_EBF16: u64 = 1 << 32;
+pub const HWCAP2_CSSC: u64 = 1 << 34;
+pub const HWCAP2_SME2: u64 = 1 << 37;
+pub const HWCAP2_SME2P1: u64 = 1 << 38;
+pub const HWCAP2_MOPS: u64 = 1 << 43;
+pub const HWCAP2_HBC: u64 = 1 << 44;
+pub const HWCAP2_LRCPC3: u64 = 1 << 46;
+pub const HWCAP2_LSE128: u64 = 1 << 47;

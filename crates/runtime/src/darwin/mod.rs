@@ -21,10 +21,12 @@ mod vm;
 use std::ffi::CString;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anzu_abi::auxv::*;
 use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode};
 
+use crate::cpu::{CpuModel, DARWIN_FEATURE_SYSCTLS, Features, HostCpu};
 use crate::vfs::Root;
 
 pub use syscall::set_strace;
@@ -224,43 +226,37 @@ fn map_image(path: &Path, shown: &str) -> Result<Loaded, String> {
     })
 }
 
-/// The hardware capabilities to report: what every Apple arm64 CPU has,
-/// minus anything Darwin traps (`CPUID`) or the guest would need the
-/// kernel's help with.
-fn hwcap() -> u64 {
-    let mut caps = HWCAP_FP
-        | HWCAP_ASIMD
-        | HWCAP_AES
-        | HWCAP_PMULL
-        | HWCAP_SHA1
-        | HWCAP_SHA2
-        | HWCAP_CRC32
-        | HWCAP_ATOMICS
-        | HWCAP_FPHP
-        | HWCAP_ASIMDHP
-        | HWCAP_ASIMDRDM
-        | HWCAP_JSCVT
-        | HWCAP_FCMA
-        | HWCAP_LRCPC
-        | HWCAP_DCPOP
-        | HWCAP_SHA3
-        | HWCAP_ASIMDDP
-        | HWCAP_SHA512
-        | HWCAP_ASIMDFHM;
-    let optional = [
-        ("hw.optional.arm.FEAT_DIT", HWCAP_DIT),
-        ("hw.optional.arm.FEAT_LSE2", HWCAP_USCAT),
-        ("hw.optional.arm.FEAT_LRCPC2", HWCAP_ILRCPC),
-        ("hw.optional.arm.FEAT_FlagM", HWCAP_FLAGM),
-        ("hw.optional.arm.FEAT_SSBS", HWCAP_SSBS),
-        ("hw.optional.arm.FEAT_SB", HWCAP_SB),
-    ];
-    for (name, bit) in optional {
-        if sysctl_u64(name) == Some(1) {
-            caps |= bit;
+static CPU: OnceLock<CpuModel> = OnceLock::new();
+
+/// The guest-visible CPU model, computed once from Darwin sysctls and the
+/// interpreter's feature set.
+pub(crate) fn cpu() -> &'static CpuModel {
+    CPU.get_or_init(|| {
+        let mut features = Features::FP;
+        for &(name, flag) in DARWIN_FEATURE_SYSCTLS {
+            if sysctl_u64(name) == Some(1) {
+                features.insert(flag);
+            }
         }
-    }
-    caps
+        if sysctl_u64("hw.optional.armv8_crc32") == Some(1) {
+            features.insert(Features::FEAT_CRC32);
+        }
+        if sysctl_u64("hw.optional.neon") == Some(1) {
+            features.insert(Features::ASIMD);
+        }
+        let line = sysctl_u64("hw.cachelinesize").unwrap_or(64) as u32;
+        let cpus = sysctl_u64("hw.logicalcpu")
+            .or_else(|| sysctl_u64("hw.ncpu"))
+            .unwrap_or(1) as u32;
+        let cpu_family = sysctl_u64("hw.cpufamily").unwrap_or(0) as u32;
+        CpuModel::from_host(HostCpu {
+            features,
+            icache_line: line,
+            dcache_line: line,
+            cpus,
+            cpu_family,
+        })
+    })
 }
 
 /// The host's mappings, one line each, for diagnosing address clashes.
@@ -469,8 +465,9 @@ pub(super) fn start(
     // SAFETY: random holds 16 bytes.
     unsafe { libc::arc4random_buf(random.as_mut_ptr().cast(), random.len()) };
     let (uid, euid, gid, egid) = ids::with(|c| (c.uid, c.euid, c.gid, c.egid));
+    let cpu = cpu();
     let mut aux = vec![
-        (AT_HWCAP, hwcap()),
+        (AT_HWCAP, cpu.hwcap()),
         (AT_PAGESZ, PAGE),
         (AT_CLKTCK, 100),
         (AT_PHENT, info.phent.into()),
@@ -483,7 +480,7 @@ pub(super) fn start(
         (AT_GID, gid.into()),
         (AT_EGID, egid.into()),
         (AT_SECURE, 0),
-        (AT_HWCAP2, 0),
+        (AT_HWCAP2, cpu.hwcap2()),
         (AT_MINSIGSTKSZ, 5120),
     ];
     if info.phdr != 0 {

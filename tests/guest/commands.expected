@@ -86,3 +86,5 @@ close-on-exec descriptor closed: ok
 caught signal back to default: ok
 ignored signal stays ignored: ok
 signal mask kept: ok
+$ /system/bin/sh -c '/system/bin/toybox grep -q "^Features" /proc/cpuinfo && echo cpuinfo-features'
+cpuinfo-features
