@@ -13,8 +13,14 @@ edition, made for fun.
 
 M1 to M3 are done, on macOS: Android's own `linker64`, `sh` and `toybox`
 run as translated programs, and ART runs Java programs against the image's
-boot classpath, from a boot image that its own `dex2oat` writes on macOS. Next is M4, two VMs talking over binder.
-[Roadmap](docs/roadmap.md).
+boot classpath, from a boot image that its own `dex2oat` writes on macOS.
+M4, two VMs talking over binder, is in progress: binder and guest threads
+work. [Roadmap](docs/roadmap.md).
+
+Every Android process runs inside the one app process, because iOS gives an
+app no second process. That has two costs. A crash in the runtime takes the
+whole Android system down, and there is no memory isolation between Android
+processes, so Android's app sandbox does not hold. [Processes](docs/processes.md).
 
 Target: Android 17 with 16 KB pages, so guest and host pages are the same
 size and guest addresses can be host addresses.
