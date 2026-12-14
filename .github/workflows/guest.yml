@@ -232,7 +232,7 @@ jobs:
         run: |
           cmake --build build/art-bionic -- -k 0
           ccache --show-stats
-          cmake --install build/art-bionic --prefix target/art-bionic
+          cmake --install build/art-bionic --prefix target/art-bionic --strip
           ls -l target/art-bionic/lib64
       - if: always()
         uses: actions/cache/save@v4
