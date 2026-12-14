@@ -565,8 +565,8 @@ pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
     } else {
         (CLD_KILLED, status & 0x7f)
     };
-    // SAFETY: a plain process query.
-    let uid = unsafe { libc::getuid() };
+    // The exiting child is still installed, including on a borrowed thread.
+    let uid = super::ids::with(|c| c.uid);
     let info = siginfo_child(code, pid as u32, uid, st);
     parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
 }
