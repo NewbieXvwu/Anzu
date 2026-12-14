@@ -1318,3 +1318,22 @@ fn interrupted_read_does_not_reserve_the_next_call() {
     let rs = svc.talk(&[Command::EnterLooper], true, true).unwrap();
     assert_eq!(deliveries(&rs)[0].1.code, ECHO);
 }
+
+#[test]
+fn thread_exit_fails_the_call_on_its_stack() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    assert_eq!(client.talk(&[call], true, true), Err(Error::Again));
+    assert_eq!(deliveries(&svc.drain(&[]))[0].1.code, ECHO);
+    assert_eq!(svc.ioctl(BINDER_THREAD_EXIT, &[0; 4]).0, Ok(0));
+    assert_eq!(
+        client.talk(&[], true, true).unwrap(),
+        [Return::Noop, Return::TransactionComplete, Return::DeadReply]
+    );
+    assert_eq!(client.talk(&[], true, true), Err(Error::Again));
+}
