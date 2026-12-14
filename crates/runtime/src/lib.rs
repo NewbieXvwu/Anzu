@@ -34,6 +34,7 @@ pub mod uname;
 pub mod unix;
 pub mod vfs;
 pub mod waitq;
+pub mod xlate;
 
 #[cfg(target_vendor = "apple")]
 pub mod darwin;
