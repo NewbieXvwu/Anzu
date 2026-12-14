@@ -1289,3 +1289,21 @@ fn nonblocking_read_does_not_reserve_the_next_call() {
     let rs = svc.talk(&[Command::EnterLooper], true, true).unwrap();
     assert_eq!(deliveries(&rs)[0].1.code, ECHO);
 }
+
+#[test]
+fn interrupted_read_does_not_reserve_the_next_call() {
+    let World {
+        dev,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    dev.interrupt(svc.thread);
+    assert_eq!(svc.talk(&[], true, false), Err(Error::Interrupted));
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    client.talk(&[call], false, true).unwrap();
+    svc.thread.tid = 22;
+    let rs = svc.talk(&[Command::EnterLooper], true, true).unwrap();
+    assert_eq!(deliveries(&rs)[0].1.code, ECHO);
+}
