@@ -1337,3 +1337,69 @@ fn thread_exit_fails_the_call_on_its_stack() {
     );
     assert_eq!(client.talk(&[], true, true), Err(Error::Again));
 }
+
+#[test]
+fn held_oneway_keeps_its_own_payload_when_another_node_overtakes_it() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    // Get a second node in the same service process.
+    let lookup = client.call(client_handle, GET_SERVICE, 0, b"", &[]);
+    client.drain(&[lookup]);
+    let request = deliveries(&svc.drain(&[]))[0].1;
+    let other = NODE + 0x100;
+    let reply = svc.reply(b"", &[(0, binder(other, 0))]);
+    svc.drain(&[Command::FreeBuffer(request.buffer), reply]);
+    let rs = client.drain(&[]);
+    let (_, got, _) = only_delivery(&mut client, &rs);
+    let Object::Handle { handle: second, .. } = got.objects[0] else {
+        panic!()
+    };
+    client.drain(&[Command::Acquire(second), Command::FreeBuffer(got.tr.buffer)]);
+    let refs = svc.drain(&[]);
+    svc.drain(&acks(&refs));
+
+    // Both queued parcels use identical inline bytes, including the pointer.
+    // Each must retain the bytes captured at submission time.
+    let first = client.call(client_handle, 1, TF_ONE_WAY, b"", &[]);
+    let src = client.put(b"held");
+    let objects = [(
+        0,
+        Object::Buffer {
+            flags: 0,
+            buffer: src,
+            length: 4,
+            parent: 0,
+            parent_offset: 0,
+        },
+    )];
+    let held = client.call_sg(client_handle, ECHO, TF_ONE_WAY, b"", &objects, 8);
+    client.drain(&[first, held]);
+    client.host.write(src, b"fast").unwrap();
+    let fast = client.call_sg(second, ECHO, TF_ONE_WAY, b"", &objects, 8);
+    let sync = client.call(client_handle, 3, 0, b"", &[]);
+    client.drain(&[fast, sync]);
+
+    let rs = svc.talk(&[], true, true).unwrap();
+    let first = deliveries(&rs)[0].1;
+    assert_eq!(first.code, 1);
+    let check = |svc: &mut P, rs: &[Return], target, bytes: &[u8]| {
+        let (_, got, _) = only_delivery(svc, rs);
+        assert_eq!(got.tr.target, target);
+        let [Object::Buffer { buffer, .. }] = got.objects.as_slice() else {
+            panic!("missing buffer")
+        };
+        assert_eq!(svc.get(*buffer, 4), bytes);
+    };
+    let rs = svc.talk(&[], true, true).unwrap();
+    check(&mut svc, &rs, other, b"fast");
+    let rs = svc.talk(&[], true, true).unwrap();
+    assert_eq!(deliveries(&rs)[0].1.code, 3);
+    let reply = svc.reply(b"", &[]);
+    assert_eq!(svc.drain(&[reply]), [Return::TransactionComplete]);
+    let rs = svc.drain(&[Command::FreeBuffer(first.buffer)]);
+    check(&mut svc, &rs, NODE, b"held");
+}
