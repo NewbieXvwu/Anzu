@@ -166,12 +166,24 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
+      - name: Run translated programs with invariant checks
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          ANZU_CHECK_INVARIANTS: "1"
+        run: tests/guest/check.sh target/debug/anzu target/guest
       - name: Run programs from the system image through linker64
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           chmod +x target/guest/dynamic target/guest/exec target/guest/binderndk
           tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
+      - name: Run system image programs with invariant checks
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          ANZU_CHECK_INVARIANTS: "1"
+        run: tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
 
   # A guest root with the image's own ART, for running it translated (#118).
   art-image:
