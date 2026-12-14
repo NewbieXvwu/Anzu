@@ -48,6 +48,7 @@ jobs:
             target/guest/creds
             target/guest/events
             target/guest/memory
+            target/guest/faults
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk
@@ -119,9 +120,9 @@ jobs:
       - name: Run natively
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/memory
+          chmod +x target/guest/memory target/guest/faults
           uname -r
-          GUEST_TESTS=memory:0 tests/guest/run.sh target/guest env
+          GUEST_TESTS='memory:0 faults:0' tests/guest/run.sh target/guest env
 
   macos:
     needs: [build, image, qemu]
