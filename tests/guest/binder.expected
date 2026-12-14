@@ -13,5 +13,8 @@ security context: ok
 descriptor: ok
 reply sent: ok
 reply arrives: ok
+open unmapped binder for fork: ok
+fork child binder mmap and tx refused, reopen works: ok
+parent receives child reopened oneway transaction: ok
 unknown ioctl: ok
 close: ok

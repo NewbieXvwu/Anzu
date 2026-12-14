@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -81,7 +83,46 @@ static int open_binder(void) {
     return area == MAP_FAILED ? -1 : fd;
 }
 
-int main(void) {
+static int run_exec(char *self) {
+    int keep = open("/dev/binder", O_RDWR);
+    if (keep < 0) return 1;
+    if (dup2(keep, 20) != 20) return 1;
+    close(keep);
+    int clo = open("/dev/binder", O_RDWR | O_CLOEXEC);
+    int setfd = open("/dev/binder", O_RDWR);
+    if (clo < 0 || setfd < 0 || dup2(setfd, 21) != 21) return 1;
+    close(setfd);
+    if (fcntl(21, F_SETFD, FD_CLOEXEC) != 0) return 1;
+    char clo_buf[16];
+    snprintf(clo_buf, sizeof clo_buf, "%d", clo);
+    char *argv[] = {self, "exec-child", clo_buf, NULL};
+    char *envp[] = {NULL};
+    execve(self, argv, envp);
+    return 1;
+}
+
+static int run_exec_child(const char *clo_str) {
+    check("non-cloexec binder kept across execve", fcntl(20, F_GETFD) == 0);
+    struct binder_version v = {0};
+    check("kept binder version",
+          ioctl(20, BINDER_VERSION, &v) == 0 && v.protocol_version == BINDER_CURRENT_PROTOCOL_VERSION);
+    int clo = atoi(clo_str);
+    errno = 0;
+    int c1 = fcntl(clo, F_GETFD) == -1 && errno == EBADF;
+    errno = 0;
+    int c2 = fcntl(21, F_GETFD) == -1 && errno == EBADF;
+    check("O_CLOEXEC binder closed by execve", c1 && c2);
+    close(20);
+    int reopened = open_binder();
+    check("reopen binder after execve", reopened >= 0);
+    if (reopened >= 0) close(reopened);
+    return failures ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 2 && strcmp(argv[1], "exec") == 0) return run_exec(argv[0]);
+    if (argc == 3 && strcmp(argv[1], "exec-child") == 0) return run_exec_child(argv[2]);
     int sm = open_binder();
     check("open and map", sm >= 0);
     if (sm < 0) return 1;
@@ -184,6 +225,39 @@ int main(void) {
     release.buffer = g.tr.data.ptr.buffer;
     if (talk(sm, &release, sizeof release, NULL)) return 1;
 
+    int unmapped = open("/dev/binder", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    check("open unmapped binder for fork", unmapped >= 0);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        errno = 0;
+        void *m = mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, unmapped, 0);
+        int mmap_refused = (m == MAP_FAILED && errno == EINVAL);
+        struct {
+            uint32_t cmd;
+            struct binder_transaction_data tr;
+        } __attribute__((packed)) tx = {
+            BC_TRANSACTION, {.target.handle = 0, .code = 42, .flags = TF_ONE_WAY}};
+        struct got cg;
+        errno = 0;
+        int tx_refused = (talk(sm, &tx, sizeof tx, &cg) < 0 && errno == EINVAL);
+        close(unmapped);
+        close(sm);
+        int child_b = open_binder();
+        int reopened_ok = (child_b >= 0 && talk(child_b, &tx, sizeof tx, &cg) == 0 &&
+                           cg.n == 2 && cg.cmds[0] == BR_NOOP &&
+                           cg.cmds[1] == BR_TRANSACTION_COMPLETE);
+        if (child_b >= 0) close(child_b);
+        _exit((mmap_refused && tx_refused && reopened_ok) ? 0 : 1);
+    }
+    int st = 0;
+    check("fork child binder mmap and tx refused, reopen works",
+          pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("parent receives child reopened oneway transaction",
+          talk(sm, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_SEC_CTX) && g.tr.code == 42);
+    release.buffer = g.tr.data.ptr.buffer;
+    if (talk(sm, &release, sizeof release, NULL)) return 1;
+    close(unmapped);
     check("unknown ioctl", ioctl(sm, _IO('b', 99)) < 0 && errno == EINVAL);
     check("close", close(client) == 0 && close(sm) == 0);
     return failures;

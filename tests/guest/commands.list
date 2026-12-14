@@ -24,4 +24,5 @@
 /system/bin/sh -c '/data/local/tmp/script.sh arg'
 /system/bin/sh -c 'cd /data/local/tmp && /system/bin/cat lines.txt | /system/bin/wc -l'
 /data/local/tmp/exec
+/data/local/tmp/forkfd exec
 /system/bin/sh -c '/system/bin/toybox grep -q "^Features" /proc/cpuinfo && echo cpuinfo-features'
