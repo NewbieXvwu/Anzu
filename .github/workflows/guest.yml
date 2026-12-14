@@ -52,6 +52,7 @@ jobs:
             target/guest/binder
             target/guest/threads
             target/guest/pthreads
+            target/guest/interp_fallback
             target/guest/creds
             target/guest/events
             target/guest/memory
