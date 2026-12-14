@@ -1,3 +1,6 @@
 /system/bin/sh -c 'PATH=/system/bin; servicemanager & sleep 2; kill $!; wait $!; echo "servicemanager $?"'
 /system/bin/getprop ro.build.version.sdk
 /system/bin/getprop no.such.property fallback
+/system/bin/sh -c 'PATH=/system/bin; setprop debug.anzu.test hello; getprop debug.anzu.test'
+/system/bin/sh -c 'PATH=/system/bin; setprop ro.anzu.once 1; setprop ro.anzu.once 2 2>/dev/null; echo "status $?"; getprop ro.anzu.once'
+/system/bin/sh -c 'PATH=/system/bin; servicemanager & sleep 2; getprop servicemanager.ready; service list; kill $!; wait $!; echo "servicemanager $?"'

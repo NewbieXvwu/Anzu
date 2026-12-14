@@ -20,8 +20,9 @@ use anzu_abi::errno::*;
 
 use super::task::{self, Task};
 use crate::futex::{
-    Deadline, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT,
-    FUTEX_WAIT_BITSET, FUTEX_WAKE_OP, FutexArg4, FutexTable, FutexWaiter, Timespec,
+    Deadline, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG,
+    FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE_OP, FutexArg4, FutexTable,
+    FutexWaiter, Timespec,
 };
 use crate::waitq::{Interrupter, Waiter};
 
@@ -157,6 +158,12 @@ pub(super) fn wake_one(addr: u64) {
     }
 }
 
+/// Wakes every waiter on `word`, as `init` does after it changes a
+/// property.
+pub(super) fn wake_all(word: &AtomicU32) {
+    TABLE.wake(word, usize::MAX);
+}
+
 fn timespec(p: u64) -> Result<Timespec, i64> {
     if p == 0 {
         return Err(EFAULT);
@@ -211,6 +218,15 @@ pub(super) fn syscall(a: [u64; 6]) -> i64 {
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE | FUTEX_WAKE_OP => FutexArg4::Count(a[3] as u32),
         _ => FutexArg4::None,
     };
+    // A shared futex in a property area meets the runtime's wake there.
+    let (uaddr, uaddr2) = if op & FUTEX_PRIVATE_FLAG == 0 {
+        (
+            super::props::futex_addr(a[0]),
+            super::props::futex_addr(a[4]),
+        )
+    } else {
+        (a[0], a[4])
+    };
     let waits = matches!(cmd, FUTEX_WAIT | FUTEX_WAIT_BITSET);
     let waiting = &task::this().futex;
     let waiter = waits.then(|| {
@@ -228,11 +244,11 @@ pub(super) fn syscall(a: [u64; 6]) -> i64 {
         // which the table checks for alignment and null.
         unsafe {
             TABLE.futex(
-                a[0] as usize,
+                uaddr as usize,
                 op,
                 a[2] as u32,
                 arg4,
-                a[4] as usize,
+                uaddr2 as usize,
                 a[5] as u32,
                 waiter.as_ref(),
             )

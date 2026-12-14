@@ -4,3 +4,13 @@ $ /system/bin/getprop ro.build.version.sdk
 37
 $ /system/bin/getprop no.such.property fallback
 fallback
+$ /system/bin/sh -c 'PATH=/system/bin; setprop debug.anzu.test hello; getprop debug.anzu.test'
+hello
+$ /system/bin/sh -c 'PATH=/system/bin; setprop ro.anzu.once 1; setprop ro.anzu.once 2 2>/dev/null; echo "status $?"; getprop ro.anzu.once'
+status 1
+1
+$ /system/bin/sh -c 'PATH=/system/bin; servicemanager & sleep 2; getprop servicemanager.ready; service list; kill $!; wait $!; echo "servicemanager $?"'
+true
+Found 1 services:
+0	manager: [android.os.IServiceManager]
+servicemanager 143

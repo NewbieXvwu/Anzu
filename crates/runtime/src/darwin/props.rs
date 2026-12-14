@@ -10,6 +10,13 @@
 //! mapping sees the same pages. The files stat as root's, mode 0444, which
 //! bionic checks before it trusts them. All opens of one file share its
 //! offset, which only matters to a guest that `read`s it; bionic maps it.
+//!
+//! A guest sets a property through `init`'s socket,
+//! `/dev/socket/property_service` ([`super::propsock`]), and the runtime
+//! answers as `init` does ([`anzu_props::service`]). Readers wait on a
+//! serial word with a shared futex; such a futex in one of these files is
+//! keyed by the word in the runtime's own mapping ([`futex_addr`]), which
+//! the runtime wakes after a change.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -20,7 +27,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
 use anzu_abi::errno::*;
+use anzu_props::service::{
+    Caller, ERROR_HANDLE_CONTROL_MESSAGE, ERROR_SET_FAILED, Handler, Persist, Step, reply,
+    serve as serve_with,
+};
 use anzu_props::{INFO_FILE, Properties, area::AREA_SIZE};
+
+use crate::mm::Backing;
 
 use super::files;
 use super::syscall::errno;
@@ -29,13 +42,13 @@ use super::syscall::errno;
 pub const DIR: &str = "/dev/__properties__";
 
 struct Store {
-    /// The values these files hold. Nothing changes them yet: setting a
-    /// property needs `init`'s socket, which needs Unix sockets.
-    _props: Properties,
+    props: Properties,
     /// A read-only descriptor of each file, by name.
     files: BTreeMap<String, OwnedFd>,
     /// Each file's host device and inode, to know it in a `stat`.
-    ids: Vec<(i32, u64)>,
+    ids: Vec<(u64, u64)>,
+    /// Where the runtime maps each area, by host device and inode.
+    bases: BTreeMap<(u64, u64), u64>,
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -48,32 +61,38 @@ pub fn init(root: &Path) -> Result<(), String> {
     }
     let fail = |e: std::io::Error| format!("{DIR}: {e}");
     let (mut props, _skipped) = Properties::from_root(root).map_err(fail)?;
+    // bionic then uses the current request form.
+    anzu_props::service::announce(&props).map_err(|e| format!("{DIR}: {e}"))?;
     let mut files = BTreeMap::new();
+    let mut bases = BTreeMap::new();
     props
         .share(|name, bytes| {
             let (fd, words) = make(bytes, true)?;
+            let words = words.expect("a mapped area");
+            bases.insert(id(&fd), words.as_ptr() as u64);
             files.insert(name.to_owned(), fd);
-            Ok(words.expect("a mapped area"))
+            Ok(words)
         })
         .map_err(fail)?;
     let (fd, _) = make(props.info(), false).map_err(fail)?;
     files.insert(INFO_FILE.to_owned(), fd);
-    let ids = files
-        .values()
-        .map(|fd| {
-            // SAFETY: an fstat of a descriptor this module owns.
-            let mut s: libc::stat = unsafe { std::mem::zeroed() };
-            unsafe { libc::fstat(fd.as_raw_fd(), &mut s) };
-            (s.st_dev, s.st_ino)
-        })
-        .collect();
+    let ids = files.values().map(id).collect();
     STORE
         .set(Store {
-            _props: props,
+            props,
             files,
             ids,
+            bases,
         })
         .map_err(|_| format!("{DIR}: built twice"))
+}
+
+/// A file's host device and inode.
+fn id(fd: &OwnedFd) -> (u64, u64) {
+    // SAFETY: an fstat of a descriptor this module owns.
+    let mut s: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::fstat(fd.as_raw_fd(), &mut s) };
+    (s.st_dev as u64, s.st_ino)
 }
 
 /// An unlinked host file holding `bytes`, then zeros up to an area's size
@@ -184,5 +203,81 @@ pub(super) fn stat(name: &str, s: &mut libc::stat) -> i64 {
 pub(super) fn owns(s: &libc::stat) -> bool {
     STORE
         .get()
-        .is_some_and(|store| store.ids.contains(&(s.st_dev, s.st_ino)))
+        .is_some_and(|store| store.ids.contains(&(s.st_dev as u64, s.st_ino)))
+}
+
+/// Whether there is a property service to connect to.
+pub(super) fn serving() -> bool {
+    STORE.get().is_some()
+}
+
+/// Answers the bytes a guest wrote to the property service so far, as
+/// [`anzu_props::service::serve`] does, for the calling process.
+pub(super) fn serve(bytes: &[u8], eof: bool) -> Step {
+    let Some(store) = STORE.get() else {
+        return Step::Answer(Some(reply(ERROR_SET_FAILED)));
+    };
+    let caller = super::ids::with(|c| Caller {
+        pid: super::task::process().pid(),
+        uid: c.euid,
+        gid: c.egid,
+        context: None,
+    });
+    serve_with(
+        &store.props,
+        &mut Init,
+        &mut NoPersist,
+        &caller,
+        bytes,
+        eof,
+        &mut |word| super::futex::wake_all(word),
+    )
+}
+
+/// What `init` itself would do with a request: SELinux allows everything,
+/// as the runtime's selinuxfs says, and there are no services to control.
+struct Init;
+
+impl Handler for Init {
+    fn allow(&mut self, _: &Caller, _: &str, _: Option<&str>) -> bool {
+        true
+    }
+
+    fn control(&mut self, _: &Caller, _: &str, _: &str) -> u32 {
+        ERROR_HANDLE_CONTROL_MESSAGE
+    }
+}
+
+/// `persist.` values last only for the run, until the runtime has a
+/// place to keep them.
+struct NoPersist;
+
+impl Persist for NoPersist {
+    fn write(&mut self, _: &str, _: &str) {}
+}
+
+/// The address a shared futex at guest address `addr` is keyed by: the
+/// same word in the runtime's own mapping when `addr` lies in a guest
+/// mapping of a property area, so that every mapping's waiters and the
+/// runtime's wake meet; `addr` otherwise.
+pub(super) fn futex_addr(addr: u64) -> u64 {
+    let Some(store) = STORE.get() else {
+        return addr;
+    };
+    let maps = super::vm::maps();
+    let Some((start, region)) = maps.find(addr) else {
+        return addr;
+    };
+    match &region.backing {
+        Backing::File {
+            dev, inode, offset, ..
+        } if region.shared => {
+            let at = offset + (addr - start);
+            match store.bases.get(&(*dev, *inode)) {
+                Some(base) if at < AREA_SIZE as u64 => base + at,
+                _ => addr,
+            }
+        }
+        _ => addr,
+    }
 }

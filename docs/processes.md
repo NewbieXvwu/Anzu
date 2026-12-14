@@ -130,7 +130,7 @@ both have descriptor 3. The table is the guest's own
 standard streams included, never show through, `dup` shares one open file,
 and every host descriptor is close-on-exec, with the guest's flag kept in
 the table. An open file is a host descriptor or a runtime object (binder,
-eventfd, timerfd, epoll). There is one binder `Device` per device file
+eventfd, timerfd, epoll, the property service socket). There is one binder `Device` per device file
 for the whole host process, and binder's thread ids are the runtime's tids.
 `epoll` watches runtime objects and binder files; adding a host descriptor
 (a pipe, a socket) fails with `EPERM` for now.

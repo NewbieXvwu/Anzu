@@ -99,7 +99,9 @@ executable pages from signed images.
   When the root has `system/etc/selinux/plat_property_contexts`, the
   runtime builds `/dev/__properties__` from it and the root's `build.prop`
   files at start; every guest maps the same pages, and the files are
-  root's, read-only.
+  root's, read-only. A guest sets a property over
+  `/dev/socket/property_service`, the only Unix socket so far, which the
+  runtime answers as `init` does.
 - **Mapping.** A guest `mmap` of a translated ELF at the file offset of an
   executable segment maps that segment of its image instead, after
   registering the image's signature; every other mapping comes from the

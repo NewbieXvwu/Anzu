@@ -190,6 +190,7 @@ pub(super) fn read(f: &File, buf: u64, len: u64) -> Option<i64> {
         Object::EventFd(e) => result(interruptible(|w| e.read(b, Some(w)))),
         Object::TimerFd(t) => result(interruptible(|w| t.read(b, Some(w)))),
         Object::Epoll(_) => -EINVAL,
+        Object::PropSock(p) => result(p.recv(b)),
     })
 }
 
@@ -200,6 +201,7 @@ pub(super) fn write(f: &File, buf: u64, len: u64) -> Option<i64> {
     Some(match f.object.as_ref()? {
         Object::EventFd(e) => result(interruptible(|w| e.write(b, Some(w)))),
         Object::TimerFd(_) | Object::Epoll(_) => -EINVAL,
+        Object::PropSock(p) => result(p.send(b)),
     })
 }
 

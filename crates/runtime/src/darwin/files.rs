@@ -4,7 +4,8 @@
 //! runtime's host descriptors (its standard streams included) never show
 //! through, and `dup` shares one open file instead of making a host copy.
 //! Every host descriptor here is close-on-exec; the guest's flag lives in
-//! the table. A runtime object (eventfd, timerfd, epoll) or a binder device
+//! the table. A runtime object (eventfd, timerfd, epoll, the property
+//! service socket) or a binder device
 //! file holds `/dev/null` as its host descriptor, only as a handle.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -14,6 +15,7 @@ use anzu_abi::errno::*;
 
 use super::binder;
 use super::fs::Dir;
+use super::propsock::PropSock;
 use crate::epoll::Epoll;
 use crate::eventfd::EventFd;
 use crate::fdtable::FdTable;
@@ -25,6 +27,7 @@ pub(super) enum Object {
     EventFd(Arc<EventFd>),
     TimerFd(Arc<TimerFd>),
     Epoll(Arc<Epoll>),
+    PropSock(Arc<PropSock>),
 }
 
 /// An open file.
@@ -49,6 +52,7 @@ impl Drop for File {
             Some(Object::EventFd(e)) => e.close(),
             Some(Object::TimerFd(t)) => t.close(),
             Some(Object::Epoll(e)) => e.close(),
+            Some(Object::PropSock(p)) => p.close(),
             None => {}
         }
     }
@@ -71,6 +75,7 @@ impl File {
             Some(Object::EventFd(e)) => Some(e.clone() as Arc<dyn Pollable>),
             Some(Object::TimerFd(t)) => Some(t.clone() as Arc<dyn Pollable>),
             Some(Object::Epoll(e)) => Some(e.clone() as Arc<dyn Pollable>),
+            Some(Object::PropSock(p)) => Some(p.clone() as Arc<dyn Pollable>),
             None => self
                 .binder
                 .as_ref()
