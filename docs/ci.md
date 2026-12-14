@@ -1,0 +1,47 @@
+# CI runners
+
+CI is Linux first; the macOS jobs (`guest / macos`, `guest / art`, `art /
+macos`, the macOS 26 leg of `Interpreter Diff`) need XNU and run after the
+Linux jobs pass.
+
+## Which macOS runner
+
+| Run | macOS runner |
+| --- | --- |
+| Push to `main`, pull request from a branch of this repository | the owner's self-hosted runners (`self-hosted, macOS, ARM64, anzu-mac`) |
+| Pull request from a fork | GitHub's `macos-26` |
+| Daily schedule | GitHub's `macos-15` |
+| Manual run | the runner chosen in the form |
+
+The self-hosted runners never run code from a fork's pull request.
+
+Setting the repository variable `ANZU_MAC_RUNNER` to `github` (Settings →
+Secrets and variables → Actions → Variables) sends every self-hosted run to
+GitHub's `macos-26` instead. A self-hosted job waits while no runner with the
+`anzu-mac` label is online; it does not fall back by itself, so set the
+variable while the runners are off for long. Delete it, or set any other
+value, to return to the self-hosted runners.
+
+```sh
+gh variable set ANZU_MAC_RUNNER --body github   # GitHub's runners
+gh variable delete ANZU_MAC_RUNNER               # self-hosted runners
+```
+
+## When the macOS jobs are skipped
+
+- A draft pull request runs only the Linux jobs. Marking it ready for review
+  starts a run with the macOS jobs.
+- A pull request whose files cannot change the macOS build or run skips them:
+  documentation, templates, `experiments/`, `tests/guest/run.sh` (qemu only),
+  the generator scripts and the Linux-only workflows. The list is in the
+  `changes` job of `.github/workflows/ci.yml`; anything not on it runs them.
+- Pushes to `main` always run them.
+
+## Self-hosted runner requirements
+
+Each runner is an Apple silicon Mac registered to this repository with the
+extra label `anzu-mac`, running as its own user. Besides the GitHub Actions
+runner it needs Xcode command line tools, `rustup`, Python 3, CMake, Ninja,
+ccache, a JDK, and the Android SDK build-tools (`d8`), with `ANDROID_HOME`
+set in the runner's `.env` file. Several runners may share one Mac; each has
+its own work directory.

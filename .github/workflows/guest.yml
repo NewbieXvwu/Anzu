@@ -8,9 +8,10 @@ name: guest
 on:
   workflow_call:
     inputs:
+      # A runner label, or a JSON list of labels; empty skips the macOS jobs.
       macos:
         type: string
-        default: macos-26
+        default: ''
   workflow_dispatch:
     inputs:
       macos:
@@ -137,10 +138,8 @@ jobs:
 
   macos:
     needs: [build, image, qemu]
-    strategy:
-      matrix:
-        os: ["${{ inputs.macos || 'macos-26' }}"]
-    runs-on: ${{ matrix.os }}
+    if: inputs.macos != ''
+    runs-on: ${{ startsWith(inputs.macos, '[') && fromJSON(inputs.macos) || inputs.macos }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -253,7 +252,8 @@ jobs:
     continue-on-error: true
     # Translated on macOS, once the Linux arm64 reference has passed.
     needs: [build, art-image, art-bionic, art-linux]
-    runs-on: ${{ inputs.macos || 'macos-26' }}
+    if: inputs.macos != ''
+    runs-on: ${{ startsWith(inputs.macos, '[') && fromJSON(inputs.macos) || inputs.macos }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
