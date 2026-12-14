@@ -26,6 +26,7 @@ sha2 = "0.10"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 ext4-view = "1.0"
 erofs-rs = { version = "0.3", default-features = false, features = ["std", "lz4", "deflate"] }
+regex = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
