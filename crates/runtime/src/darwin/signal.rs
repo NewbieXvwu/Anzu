@@ -565,6 +565,13 @@ pub(super) fn queue_to(task: &task::Task, s: u32, info: SigInfo) {
 /// Sends `parent` the `SIGCHLD` for child `pid`, which ended with Linux
 /// wait status `status`.
 pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
+    // The exiting child is still installed, including on a borrowed thread.
+    let uid = super::ids::with(|c| c.uid);
+    let info = child_info(pid, status, uid);
+    parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
+}
+
+pub(super) fn child_info(pid: i32, status: i32, uid: u32) -> SigInfo {
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     let (code, st) = if status & 0x7f == 0 {
@@ -572,10 +579,7 @@ pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
     } else {
         (CLD_KILLED, status & 0x7f)
     };
-    // The exiting child is still installed, including on a borrowed thread.
-    let uid = super::ids::with(|c| c.uid);
-    let info = siginfo_child(code, pid as u32, uid, st);
-    parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
+    siginfo_child(code, pid as u32, uid, st)
 }
 
 /// The signal mask of `t`, the calling thread's task.

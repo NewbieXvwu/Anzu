@@ -542,6 +542,7 @@ pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
                 | nr::EPOLL_PWAIT
                 | nr::PPOLL
                 | nr::FUTEX
+                | nr::WAITID
                 | nr::WAIT4
                 | nr::READ
                 | nr::NANOSLEEP
@@ -683,6 +684,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => send(nr, a),
             nr::EXECVE => super::process::execve(a[0], a[1], a[2]),
             nr::EXECVEAT => super::process::execveat(a[0] as i32, a[1], a[2], a[3], a[4]),
+            nr::WAITID => super::process::waitid(a),
             nr::WAIT4 => super::process::wait4(a[0], a[1], a[2], a[3]),
             nr::UNAME => {
                 let u = crate::uname::utsname("localhost");
