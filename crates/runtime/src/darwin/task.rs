@@ -11,6 +11,7 @@
 //! the guest starts.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 
@@ -357,6 +358,153 @@ const _: () = assert!(std::mem::offset_of!(Task, in_host) == 0);
 /// loads it, so it is read as a plain word there.
 #[unsafe(no_mangle)]
 pub static ANZU_TASK_KEY: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Enables runtime assertions of the `in_host` and `TPIDR2_EL0` invariants at
+/// every guest/host transition (`ANZU_CHECK_INVARIANTS=1`); off by default.
+#[unsafe(no_mangle)]
+pub static ANZU_CHECK_INVARIANTS: AtomicU32 = AtomicU32::new(0);
+
+/// Turns invariant checking on or off (`ANZU_CHECK_INVARIANTS=1`).
+pub fn set_check_invariants(on: bool) {
+    ANZU_CHECK_INVARIANTS.store(u32::from(on), Ordering::SeqCst);
+}
+
+#[inline(always)]
+pub(super) fn check_invariants() -> bool {
+    ANZU_CHECK_INVARIANTS.load(Ordering::Relaxed) != 0
+}
+
+#[inline(always)]
+pub(super) fn read_tpidr2() -> u64 {
+    let v: u64;
+    // SAFETY: only called when `super::signal::sme()` is true, after `sme_usable()`.
+    unsafe { std::arch::asm!("mrs {}, S3_3_C13_C0_5", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+#[inline(always)]
+pub(super) fn write_tpidr2(v: u64) {
+    // SAFETY: only called when `super::signal::sme()` is true, after `sme_usable()`.
+    unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) v, options(nomem, nostack)) };
+}
+
+#[inline(always)]
+pub(super) fn swap_tpidr2(v: u64) -> u64 {
+    let old = read_tpidr2();
+    write_tpidr2(v);
+    old
+}
+
+#[cold]
+pub(super) fn invariant_fail(where_: &str, msg: &str) -> ! {
+    let mut buf = [0u8; 256];
+    let len = {
+        let mut cur = &mut buf[..];
+        let _ = writeln!(cur, "anzu: invariant violation at {where_}: {msg}");
+        buf.len() - cur.len()
+    };
+    // SAFETY: async-signal-safe write to stderr and immediate termination.
+    unsafe {
+        libc::write(libc::STDERR_FILENO, buf.as_ptr().cast(), len);
+        libc::_exit(126)
+    }
+}
+
+#[cold]
+fn invariant_fail_vals(where_: &str, detail: &str, in_host: u32, tpidr2: u64, expected: u64) -> ! {
+    let mut buf = [0u8; 256];
+    let len = {
+        let mut cur = &mut buf[..];
+        let _ = writeln!(
+            cur,
+            "anzu: invariant violation at {where_}: {detail} (in_host={in_host}, tpidr2={tpidr2:#x}, expected={expected:#x})"
+        );
+        buf.len() - cur.len()
+    };
+    // SAFETY: async-signal-safe write to stderr and immediate termination.
+    unsafe {
+        libc::write(libc::STDERR_FILENO, buf.as_ptr().cast(), len);
+        libc::_exit(126)
+    }
+}
+
+/// Asserts that runtime code on a guest thread runs with `in_host != 0` and
+/// `TPIDR2_EL0 == 0` (in SME mode).
+#[inline(always)]
+pub(super) fn assert_in_host(where_: &str) {
+    if !check_invariants() {
+        return;
+    }
+    let Some(t) = current() else {
+        invariant_fail(where_, "expected a guest thread task");
+    };
+    let in_host = t.in_host.load(Ordering::SeqCst);
+    let tp = if super::signal::sme() {
+        read_tpidr2()
+    } else {
+        0
+    };
+    if in_host == 0 || tp != 0 {
+        invariant_fail_vals(where_, "host invariant broken", in_host, tp, 0);
+    }
+}
+
+/// Asserts that a non-guest runtime thread (or pre-init/post-release thread)
+/// has no task and `TPIDR2_EL0 == 0` (in SME mode).
+#[inline(always)]
+pub(super) fn assert_non_guest_host(where_: &str) {
+    if !check_invariants() {
+        return;
+    }
+    if current().is_some() {
+        invariant_fail(where_, "expected no guest task on non-guest thread");
+    }
+    if super::signal::sme() {
+        let tp = read_tpidr2();
+        if tp != 0 {
+            invariant_fail_vals(where_, "non-guest TPIDR2_EL0 non-zero", 0, tp, 0);
+        }
+    }
+}
+
+/// Asserts host invariants regardless of whether the caller is a guest thread
+/// or a runtime helper thread (e.g. binder waker).
+#[inline(always)]
+pub(super) fn assert_any_host(where_: &str) {
+    if !check_invariants() {
+        return;
+    }
+    let in_host = current().map_or(1, |t| t.in_host.load(Ordering::SeqCst));
+    let tp = if super::signal::sme() {
+        read_tpidr2()
+    } else {
+        0
+    };
+    if in_host == 0 || tp != 0 {
+        invariant_fail_vals(where_, "any-host invariant broken", in_host, tp, 0);
+    }
+}
+
+/// Asserts that guest code is entered/resumed with `in_host == 0` and
+/// `TPIDR2_EL0 == expected_tp` (in SME mode).
+#[inline(always)]
+pub(super) fn assert_in_guest(where_: &str, expected_tp: u64) {
+    if !check_invariants() {
+        return;
+    }
+    let Some(t) = current() else {
+        invariant_fail(where_, "expected a guest thread task");
+    };
+    let in_host = t.in_host.load(Ordering::SeqCst);
+    let tp = if super::signal::sme() {
+        read_tpidr2()
+    } else {
+        expected_tp
+    };
+    if in_host != 0 || tp != expected_tp {
+        invariant_fail_vals(where_, "guest invariant broken", in_host, tp, expected_tp);
+    }
+}
 
 /// Creates the key and the task of the calling thread, the guest's first.
 pub(super) fn init() -> Result<(), String> {

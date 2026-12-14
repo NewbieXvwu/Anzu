@@ -295,6 +295,7 @@ fn run(mut args: &[String]) -> String {
     let mut cpu_profiles = None;
     let mut inherit_env = false;
     let mut strace = std::env::var_os("ANZU_STRACE").is_some_and(|v| v == "1");
+    let check_invariants = std::env::var_os("ANZU_CHECK_INVARIANTS").is_some_and(|v| v == "1");
     loop {
         let flag = match args.first().map(String::as_str) {
             Some(f @ ("--inherit-env" | "--strace")) => f,
@@ -356,6 +357,7 @@ fn run(mut args: &[String]) -> String {
         return "--gid needs --uid".into();
     }
     anzu_runtime::darwin::set_strace(strace);
+    anzu_runtime::darwin::set_check_invariants(check_invariants);
     // The guest's argv[0] is the guest path with --translated, else the
     // image name without the .anzu suffix.
     let mut argv: Vec<String> = args.to_vec();

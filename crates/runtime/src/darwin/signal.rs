@@ -419,6 +419,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     // Only guest threads have a task, and only they get signals. A fault in
     // another thread runs again under the default action.
     let Some(task) = task::current() else {
+        task::assert_non_guest_host("on_signal (no task)");
         if matches!(
             d,
             libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
@@ -429,8 +430,10 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         return;
     };
     if d == libc::SIGTRAP && mc.__ss.__pc == entry::anzu_switch_trap as *const () as u64 {
+        task::assert_in_host("anzu_switch_trap enter");
         // SAFETY: host code filled the switch target before trapping.
         let sw = unsafe { task.signals.switch.get() };
+        let sw_tp = sw.tp;
         if let Some((at, bytes)) = sw.frame.take() {
             // SAFETY: the frame goes below the guest stack pointer, in
             // guest stack memory nothing uses any more.
@@ -439,11 +442,13 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         to_mcontext(&sw.ctx, mc);
         if SME.load(Ordering::Relaxed) {
             // SAFETY: the SME path only runs where TPIDR2_EL0 is usable.
-            unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) sw.tp) };
+            unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) sw_tp) };
         }
         task.in_host.store(0, Ordering::SeqCst);
+        task::assert_in_guest("anzu_switch_trap exit", sw_tp);
         return;
     }
+    task::assert_in_host("on_signal host code");
     let in_guest = task.in_host.load(Ordering::SeqCst) == 0;
     if d == WAKE && task.zap.load(Ordering::SeqCst) {
         // Another thread's execve ends this one. Guest code is left at
@@ -1015,6 +1020,7 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
 }
 
 extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
+    task::assert_non_guest_host("thread_start enter");
     // SAFETY: spawn_thread passed a boxed Start.
     let s = unsafe { Box::from_raw(p.cast::<Start>()) };
     if let Err(e) =
@@ -1027,6 +1033,7 @@ extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
     thread().mask = s.mask;
     unblock_for_thread();
     set_tp_slot(s.tp);
+    task::assert_in_host("thread_start before switch_to");
     let Start { ctx, tp, .. } = *s;
     switch_to(ctx, tp, None)
 }
@@ -1125,6 +1132,7 @@ pub(super) fn spawn_program(
 }
 
 extern "C" fn program_start(p: *mut libc::c_void) -> *mut libc::c_void {
+    task::assert_non_guest_host("program_start enter");
     // SAFETY: spawn_program passed a boxed ProgramStart.
     let s = unsafe { Box::from_raw(p.cast::<ProgramStart>()) };
     if let Err(e) = task::start(s.pid, 0, s.process.clone()).and_then(|()| host_altstack()) {
@@ -1136,6 +1144,7 @@ extern "C" fn program_start(p: *mut libc::c_void) -> *mut libc::c_void {
     unblock_for_thread();
     let argv: Vec<&[u8]> = s.argv.iter().map(|a| a.as_bytes()).collect();
     let envp: Vec<&[u8]> = s.envp.iter().map(|e| e.as_bytes()).collect();
+    task::assert_in_host("program_start before start");
     let Err(e) = super::start(&s.program, &argv, &envp);
     eprintln!("anzu: execve {}: {e}", s.program);
     drop(argv);
@@ -1182,6 +1191,7 @@ extern "C" fn killed(s: i32) -> ! {
         // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
         unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
     }
+    task::assert_in_host("killed");
     group_end(s)
 }
 
@@ -1212,6 +1222,7 @@ extern "C" fn zapped() -> ! {
         // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
         unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
     }
+    task::assert_in_host("zapped");
     end_thread(0)
 }
 
@@ -1219,11 +1230,13 @@ extern "C" fn zapped() -> ! {
 /// may reuse its stack as soon as `clear_tid` reads zero. A fork child
 /// on its parent's thread gives the thread back.
 extern "C" fn end_thread(status: i32) -> ! {
+    task::assert_in_host("end_thread enter");
     if super::fork::borrowed() {
         super::fork::child_ends(status);
     }
     task::exit(status);
     task::release();
+    task::assert_non_guest_host("end_thread after release");
     // SAFETY: queries and removes this thread's alternate stack, which the
     // runtime mapped and nothing uses once signals are blocked.
     unsafe {
@@ -1269,6 +1282,7 @@ pub(super) fn park() -> bool {
 }
 
 extern "C" fn park_on_host_stack(task: u64) -> u64 {
+    task::assert_in_host("park_on_host_stack");
     // SAFETY: park passes the calling thread's task.
     u64::from(task::wait_while_stopped(unsafe {
         &*(task as *const task::Task)
@@ -1317,6 +1331,7 @@ pub(super) fn exec(then: Box<dyn FnOnce(libc::sigset_t) -> !>) -> ! {
 type ExecThen = (Box<dyn FnOnce(libc::sigset_t) -> !>, libc::sigset_t);
 
 extern "C" fn exec_on_host_stack(arg: *mut ExecThen) -> ! {
+    task::assert_in_host("exec_on_host_stack");
     // SAFETY: `exec` leaked this box for us.
     let (then, old) = *unsafe { Box::from_raw(arg) };
     then(old)

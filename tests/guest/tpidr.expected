@@ -1,0 +1,6 @@
+signal in guest code preserves custom tpidr_el0: ok
+clone without CLONE_SETTLS inherits tpidr_el0: ok
+fault in guest code preserves custom tpidr_el0: ok
+futex wait interrupted by signal preserves tpidr_el0: ok
+fork pause and resume preserve tpidr_el0: ok
+unhandled SIGSEGV in child ends cleanly: ok

@@ -17,7 +17,7 @@
 
 use std::arch::global_asm;
 
-use super::task::ANZU_TASK_KEY;
+use super::task::{ANZU_CHECK_INVARIANTS, ANZU_TASK_KEY, assert_in_host, invariant_fail};
 
 /// The registers of a guest at a system call, as the entry saves them.
 #[repr(C)]
@@ -91,6 +91,12 @@ global_asm!(
     sub sp, sp, #800
     ANZU_SAVE_RESTORE stp
     ANZU_TASK x9, x10
+    adrp x10, {check_flag}@PAGE
+    ldr w10, [x10, {check_flag}@PAGEOFF]
+    cbz w10, 1f
+    ldr w10, [x9]
+    cbnz w10, {asm_fail}
+1:
     mov w10, #1
     str w10, [x9]
     str x29, [sp, #232]
@@ -110,12 +116,23 @@ global_asm!(
     mov x0, sp
     bl {dispatch}
     ANZU_VECTORS ldp
-    ldr x9, [sp, #272]
+    ldr x11, [sp, #272]
     .if \sme
-    msr S3_3_C13_C0_5, x9
+    msr S3_3_C13_C0_5, x11
     .endif
     ANZU_TASK x9, x10
     str wzr, [x9]
+    adrp x10, {check_flag}@PAGE
+    ldr w10, [x10, {check_flag}@PAGEOFF]
+    cbz w10, 2f
+    ldr w10, [x9]
+    cbnz w10, {asm_fail}
+    .if \sme
+    mrs x10, S3_3_C13_C0_5
+    cmp x10, x11
+    b.ne {asm_fail}
+    .endif
+2:
     ldp x9, x10, [sp, #256]
     msr fpsr, x9
     msr fpcr, x10
@@ -137,10 +154,29 @@ global_asm!(
     .p2align 2
 _anzu_enter:
     ANZU_TASK x4, x5
+    adrp x6, {check_flag}@PAGE
+    ldr w6, [x6, {check_flag}@PAGEOFF]
+    cbz w6, 3f
+    ldr w5, [x4]
+    cbz w5, {asm_fail}
+    cbz x3, 3f
+    mrs x5, S3_3_C13_C0_5
+    cbnz x5, {asm_fail}
+3:
     str wzr, [x4]
     cbz x3, 1f
     msr S3_3_C13_C0_5, x2
 1:
+    adrp x6, {check_flag}@PAGE
+    ldr w6, [x6, {check_flag}@PAGEOFF]
+    cbz w6, 4f
+    ldr w5, [x4]
+    cbnz w5, {asm_fail}
+    cbz x3, 4f
+    mrs x5, S3_3_C13_C0_5
+    cmp x5, x2
+    b.ne {asm_fail}
+4:
     mov sp, x1
     mov x16, x0
     mov x0, xzr
@@ -202,6 +238,8 @@ _anzu_restore_rt_sme:
 "#,
     dispatch = sym anzu_syscall_dispatch,
     task_key = sym ANZU_TASK_KEY,
+    check_flag = sym ANZU_CHECK_INVARIANTS,
+    asm_fail = sym anzu_asm_invariant_fail,
 );
 
 unsafe extern "C" {
@@ -213,7 +251,13 @@ unsafe extern "C" {
     pub fn anzu_restore_rt_sme();
 }
 
+extern "C" fn anzu_asm_invariant_fail() -> ! {
+    invariant_fail("entry assembly", "in_host or TPIDR2_EL0 check failed");
+}
+
 /// Called by the system-call entry with the guest's registers.
 extern "C" fn anzu_syscall_dispatch(frame: &mut Frame) {
+    assert_in_host("syscall entry");
     super::signal::syscall(frame);
+    assert_in_host("syscall exit");
 }
