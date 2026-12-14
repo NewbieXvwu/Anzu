@@ -1160,6 +1160,16 @@ mod tests {
     }
 
     #[test]
+    fn sectionless_scan_keeps_header_words_out_of_code() {
+        let mut f = exec_with_code(&CODE);
+        // p_paddr is metadata even when the first load is executable.
+        f[0x58..0x5c].copy_from_slice(&CODE[1].to_le_bytes());
+        let t = translate(&f, TpMode::Stub).unwrap();
+        assert_eq!(t.stats.svc, 1);
+        assert_eq!(&t.elf[0x58..0x60], &f[0x58..0x60]);
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
