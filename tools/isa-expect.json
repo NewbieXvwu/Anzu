@@ -10,7 +10,7 @@
       "note": "NOPs without PROT_BTI"
     },
     "LSE": {
-      "policy": "never",
+      "policy": "ungated",
       "note": "Always advertised; outline-atomic helpers use it"
     },
     "CRC32": {
