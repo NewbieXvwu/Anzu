@@ -49,8 +49,8 @@ needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
 host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
 the Linux jobs. Pull requests and `main` run macOS 26; macOS 15 runs once a
-day on a schedule. A newer push to a pull request cancels its older runs,
-and a pull request that changes only documentation or templates skips the
+day on a schedule. A newer push to a pull request or to `main` cancels its
+older runs, and a pull request that changes only documentation or templates skips the
 macOS jobs.
 
 `rust-toolchain.toml` pins the Rust version; moving to a
