@@ -405,35 +405,70 @@ fn prctl(a: [u64; 6]) -> i64 {
     }
 }
 
-/// `prlimit64` and the older `getrlimit` and `setrlimit`, for the calling
-/// process: Android's limits, which cannot be changed yet.
+/// All three arm64 resource-limit calls use the same pair of u64s.
+/// The guest process owns the limits, independently of the host process.
 fn prlimit(pid: i32, resource: u64, new: u64, old: u64) -> i64 {
-    const INFINITY: u64 = u64::MAX;
-    let limit = match resource {
-        3 => [8 << 20, INFINITY],                       // RLIMIT_STACK
-        4 => [0, INFINITY],                             // RLIMIT_CORE
-        6 => [16384, 16384],                            // RLIMIT_NPROC
-        7 => [crate::fdtable::DEFAULT_LIMIT as u64; 2], // RLIMIT_NOFILE
-        8 => [64 << 10, 64 << 10],                      // RLIMIT_MEMLOCK
-        11 => [16384, 16384],                           // RLIMIT_SIGPENDING
-        12 => [819200, 819200],                         // RLIMIT_MSGQUEUE
-        13 | 14 => [0, 0],                              // RLIMIT_NICE, RLIMIT_RTPRIO
-        0..16 => [INFINITY, INFINITY],
-        _ => return -EINVAL,
-    };
-    if pid != 0 && pid != super::task::process().pid() {
+    use anzu_abi::uapi::rlimit64;
+    use mach2::traps::mach_task_self;
+    use mach2::vm::{mach_vm_read_overwrite, mach_vm_write};
+
+    let process = super::task::process();
+    if pid != 0 && pid != process.pid() {
         return -ESRCH;
     }
-    if new != 0 {
-        // SAFETY: the guest passed a struct rlimit64.
-        let asked = unsafe { *(new as *const [u64; 2]) };
-        if asked != limit {
-            return -EPERM;
+    let size = size_of::<rlimit64>();
+    let requested = if new == 0 {
+        None
+    } else {
+        let mut pair = rlimit64 {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let mut copied = 0;
+        // SAFETY: Mach checks the guest source. The local UAPI pair has no
+        // padding or invalid bit patterns, and is live for the whole call.
+        let kr = unsafe {
+            mach_vm_read_overwrite(
+                mach_task_self(),
+                new,
+                size as u64,
+                std::ptr::addr_of_mut!(pair) as u64,
+                &mut copied,
+            )
+        };
+        if kr != 0 || copied != size as u64 {
+            return -EFAULT;
         }
-    }
+        Some(pair)
+    };
+    let privileged = requested.is_some()
+        && process
+            .creds
+            .lock()
+            .unwrap()
+            .capable(crate::attrs::CAP_SYS_RESOURCE);
+    let previous = match process.attrs.lock().unwrap().rlimits.prlimit64(
+        resource as u32,
+        requested,
+        privileged,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return -e,
+    };
     if old != 0 {
-        // SAFETY: the guest passed a struct rlimit64.
-        unsafe { *(old as *mut [u64; 2]) = limit };
+        // SAFETY: Mach checks the guest destination. The previous pair
+        // remains live until the copy finishes, outside the process lock.
+        let kr = unsafe {
+            mach_vm_write(
+                mach_task_self(),
+                old,
+                std::ptr::addr_of!(previous) as usize,
+                size as u32,
+            )
+        };
+        if kr != 0 {
+            return -EFAULT;
+        }
     }
     0
 }

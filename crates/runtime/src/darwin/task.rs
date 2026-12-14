@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 
 use super::signal::TaskSignals;
+use crate::attrs::ProcessAttrs;
 use crate::cpu::CpuModel;
 use crate::cred::Creds;
 use crate::fdtable::FdTable;
@@ -52,6 +53,7 @@ pub(super) struct Process {
     stop_gen: AtomicU64,
     pub files: Mutex<FdTable<Arc<super::files::File>>>,
     pub creds: Mutex<Creds>,
+    pub attrs: Mutex<ProcessAttrs>,
     pub fs: Mutex<Option<super::fs::Fs>>,
     pub maps: Mutex<Maps>,
     /// userfaultfd registrations of this process's memory. A fork child
@@ -90,6 +92,7 @@ impl Process {
             stop_gen: AtomicU64::new(0),
             files: Mutex::new(FdTable::default()),
             creds: Mutex::new(Creds::new(0, 0)),
+            attrs: Mutex::new(ProcessAttrs::new()),
             fs: Mutex::new(None),
             maps: Mutex::new(Maps::new()),
             uffd: Default::default(),
@@ -111,6 +114,7 @@ impl Process {
         *p.parent.lock().unwrap() = Arc::downgrade(parent);
         *p.files.lock().unwrap() = parent.files.lock().unwrap().clone();
         *p.creds.lock().unwrap() = parent.creds.lock().unwrap().clone();
+        *p.attrs.lock().unwrap() = parent.attrs.lock().unwrap().fork_clone();
         *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
         *p.maps.lock().unwrap() = parent.maps.lock().unwrap().clone();
         p.signals.copy_from(&parent.signals);
