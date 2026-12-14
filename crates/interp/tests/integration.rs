@@ -533,7 +533,7 @@ fn pauth_data_processing_pac_aut_xpac_and_pacga() {
         );
     }
 
-    // XPACI clears/sign-extends bits 63:47 from bit 55; XPACD preserves top byte 63:56.
+    // Both XPACI and XPACD sign-extend bit 55 across bits 63:47 on Darwin (TBID0 = TBID1 = 0).
     let mut cpu = Interpreter::new(0x1000, 0x2000);
     cpu.x_mut()[0] = 0xAB12_3456_789A_BCDE; // bit 55 = 0, top byte = 0xAB
     cpu.x_mut()[1] = 0xAB92_3456_789A_BCDE; // bit 55 = 1, top byte = 0xAB
@@ -545,8 +545,8 @@ fn pauth_data_processing_pac_aut_xpac_and_pacga() {
     assert_eq!(cpu.step_insn(0xDAC1_47E3, &mut mem, &mut sysregs), None); // xpacd x3
     assert_eq!(cpu.x()[0], 0x0000_3456_789A_BCDE);
     assert_eq!(cpu.x()[1], 0xFFFF_B456_789A_BCDE);
-    assert_eq!(cpu.x()[2], 0xAB00_3456_789A_BCDE);
-    assert_eq!(cpu.x()[3], 0xABFF_B456_789A_BCDE);
+    assert_eq!(cpu.x()[2], 0x0000_3456_789A_BCDE);
+    assert_eq!(cpu.x()[3], 0xFFFF_B456_789A_BCDE);
 
     // PACGA writes 0 (preserving the architectural zero low 32 bits).
     let mut cpu = Interpreter::new(0x1000, 0x2000);

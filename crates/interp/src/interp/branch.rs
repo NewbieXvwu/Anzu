@@ -171,7 +171,7 @@ impl Aarch64Interp {
                     // enable state.
                     0b0010 => {
                         if crm == 0 && op2 == 7 {
-                            self.x[30] = super::strip_pac(self.x[30], false);
+                            self.x[30] = super::strip_pac(self.x[30]);
                         }
                         Step::Next
                     }

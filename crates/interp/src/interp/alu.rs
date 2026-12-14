@@ -313,15 +313,10 @@ impl Aarch64Interp {
                             0b000000..=0b000111 => return Step::Next,
                             // PACIZA/PACIZB/PACDZA/PACDZB/AUTIZA/AUTIZB/AUTDZA/AUTDZB Xd
                             0b001000..=0b001111 if rn == 31 => return Step::Next,
-                            // XPACI Xd
-                            0b010000 if rn == 31 => {
-                                let v = super::strip_pac(self.read_x(rd), false);
-                                self.write_x(rd, v);
-                                return Step::Next;
-                            }
-                            // XPACD Xd
-                            0b010001 if rn == 31 => {
-                                let v = super::strip_pac(self.read_x(rd), true);
+                            // XPACI / XPACD Xd (Darwin has TBID0 = TBID1 = 0, so both
+                            // instruction and data strip sign-extend bit 55 across 63:47).
+                            0b010000 | 0b010001 if rn == 31 => {
+                                let v = super::strip_pac(self.read_x(rd));
                                 self.write_x(rd, v);
                                 return Step::Next;
                             }
