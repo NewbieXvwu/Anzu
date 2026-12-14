@@ -2,6 +2,7 @@
 // Exercise the kernel ABI directly so libc cannot substitute another wait.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/futex.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,6 +15,8 @@
 #include <unistd.h>
 
 static pthread_t target;
+static atomic_int word;
+static int wake_word;
 static atomic_int finished;
 static volatile sig_atomic_t hits, masked;
 static int failures;
@@ -32,6 +35,11 @@ static void *send_signal(void *arg) {
     uintptr_t delay = (uintptr_t)arg;
     if (delay) usleep(delay);
     if (pthread_kill(target, SIGUSR1)) abort();
+    if (wake_word) {
+        usleep(12000);
+        word = 1;
+        syscall(SYS_futex, &word, FUTEX_WAKE, 1, NULL, NULL, 0);
+    }
     // Bound even calls without a timeout, including sigsuspend.
     for (int i = 0; i < 2000; i++) {
         if (finished) return NULL;
@@ -179,6 +187,36 @@ static void test_child(int use_id, int restart) {
     check(use_id ? "waitid" : "wait4", ok && (restart || interrupted));
 }
 
+// A caught signal ends a timed futex wait even with SA_RESTART. Only
+// untimed waits restart. The sender changes the word before waking so
+// even a wake that races a restart bounds the wait.
+static void test_futex(int bitset, int timed, int restart, const char *name) {
+    int ok = 1, interrupted = 0;
+    wake_word = !timed;
+    for (int i = 0; i < 12; i++) {
+        word = 0;
+        struct timespec limit = {0, 20000000};
+        pthread_t sender = start(i);
+        if (bitset) limit = after_ms(20);
+        long r = syscall(SYS_futex, &word, bitset ? FUTEX_WAIT_BITSET : FUTEX_WAIT,
+                         0, timed ? &limit : NULL, NULL, FUTEX_BITSET_MATCH_ANY);
+        int err = errno;
+        finished = 1;
+        pthread_join(sender, NULL);
+        ok &= hits == 1;
+        if (r == -1 && err == EINTR) {
+            interrupted++;
+            ok &= timed || !restart;
+        } else if (timed) {
+            ok &= r == -1 && err == ETIMEDOUT;
+        } else {
+            ok &= r == 0 || (r == -1 && err == EAGAIN);
+        }
+    }
+    wake_word = 0;
+    check(name, ok && (interrupted || (!timed && restart)));
+}
+
 int main(void) {
     target = pthread_self();
     for (int restart = 0; restart <= 1; restart++) {
@@ -186,6 +224,10 @@ int main(void) {
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGUSR1, &sa, NULL) || sigaction(SIGUSR2, &sa, NULL)) abort();
         puts(restart ? "SA_RESTART" : "no SA_RESTART");
+        test_futex(0, 0, restart, "FUTEX_WAIT");
+        test_futex(1, 0, restart, "FUTEX_WAIT_BITSET");
+        test_futex(0, 1, restart, "timed FUTEX_WAIT");
+        test_futex(1, 1, restart, "timed FUTEX_WAIT_BITSET");
         test_child(0, restart);
         test_child(1, restart);
         test_suspend();

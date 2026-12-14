@@ -1,4 +1,8 @@
 no SA_RESTART
+FUTEX_WAIT: ok
+FUTEX_WAIT_BITSET: ok
+timed FUTEX_WAIT: ok
+timed FUTEX_WAIT_BITSET: ok
 wait4: ok
 waitid: ok
 rt_sigsuspend masks: ok
@@ -7,6 +11,10 @@ nanosleep: ok
 clock_nanosleep relative: ok
 clock_nanosleep absolute: ok
 SA_RESTART
+FUTEX_WAIT: ok
+FUTEX_WAIT_BITSET: ok
+timed FUTEX_WAIT: ok
+timed FUTEX_WAIT_BITSET: ok
 wait4: ok
 waitid: ok
 rt_sigsuspend masks: ok
