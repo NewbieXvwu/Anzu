@@ -112,6 +112,7 @@ def main():
     print(f"dalvikvm ran for {elapsed:.2f} s")
     with open(os.path.join(args.work, "dalvikvm.log"), "w") as log:
         log.write(result.stdout + result.stderr)
+        log.write(f"dalvikvm ran for {elapsed:.2f} s\n")
     if result.returncode != 0:
         print(f"dalvikvm exited {result.returncode}")
         return 1
