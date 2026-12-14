@@ -48,7 +48,7 @@ Cortex-A53 workaround, so compiled framework code uses exclusives, not LSE.
 | `MIDR_EL1` | bionic ifunc resolvers (CPU-specific `memcpy`) | `SIGILL`; read only with HWCAP_CPUID |
 | `ID_AA64*` | compiler-rt FMV resolver in vendor libraries | `SIGILL`; read only with HWCAP_CPUID |
 | `TPIDR2_EL0`, `SVCR` | compiler-rt SME routines | `SIGILL` without SME; with SME the register is Anzu's |
-| `TCO` | `android_unsafe_frame_pointer_chase`, scudo | `SIGILL`, also on chips with MTE |
+| `TCO` | `android_unsafe_frame_pointer_chase`, scudo | `SIGILL` without MTE; works on M5 (reads 0) |
 | `GCSPR_EL0` | libunwind | `SIGILL`; read only after `chkfeat` |
 | `DCZID_EL0`, `dc zva` | `memset`, scudo | works: 64-byte blocks |
 | `CNTVCT_EL0`, `CNTFRQ_EL0` | ART tracing and timestamps, BoringSSL | works: 24 MHz |
@@ -85,7 +85,8 @@ arm64 (not arm64e) processes, so `pacia` leaves its operand unchanged.
   `ID_AA64*` registers, which are dead code while HWCAP_CPUID is off, into the
   values of the advertised CPU, and `mrs`/`msr` of `TPIDR2_EL0`, `SVCR` and
   `TCO` into what the advertised features say (zero for a CPU without SME or
-  MTE). `CNTVCT_EL0`, `CNTFRQ_EL0`, `DCZID_EL0` and cache maintenance stay
+  MTE), because these registers fault on some hosts and on others are the
+  host's own state. `CNTVCT_EL0`, `CNTFRQ_EL0`, `DCZID_EL0` and cache maintenance stay
   as they are.
 - **The interpreter** implements Armv8.0 with FP, AdvSIMD, exclusives and
   the hint space as NOPs (PAuth hints, BTI) for code without a gate, CRC32
@@ -93,5 +94,15 @@ arm64 (not arm64e) processes, so `pacia` leaves its operand unchanged.
   names. It treats PAuth instructions as the host does: identity while the
   keys are off.
 
-The probe's results from CI runners describe an M1 class chip in a virtual
-machine. Results from a newer Mac go in this document.
+## Measured on
+
+`experiments/sysreg-probe` results that the tables above rely on:
+
+| Host | System | Differs from the tables |
+| --- | --- | --- |
+| Apple M1, virtual (CI runners) | macOS 15, 26, 27 | `TCO` faults; no BTI, BF16, I8MM |
+| Apple M5 Pro | macOS 27.2 | `TCO` works; SME2p1 (512-bit streaming vectors), MTE, CSSC, HBC, WFxT present |
+
+On both, the ID registers, `CTR_EL0`, `GCSPR_EL0`, `RNDR`, SVE, MOPS and SM4
+fault, `DCZID_EL0` gives 64-byte blocks, `CNTFRQ_EL0` is 24 MHz, and `pacia`
+leaves its operand unchanged.
