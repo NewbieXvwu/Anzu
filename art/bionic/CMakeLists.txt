@@ -152,8 +152,11 @@ bp_sources(native_helper_any_vm_sources libnativehelper libnativehelper_any_vm)
 add_library(nativehelper SHARED ${native_helper_sources} ${native_helper_any_vm_sources})
 target_link_libraries(nativehelper PUBLIC art_config PRIVATE ${LOG_LIBRARY} ${CMAKE_DL_LIBS})
 target_include_directories(nativehelper PUBLIC "${AOSP_ROOT}/libnativehelper/include_platform")
+add_library(async_safe STATIC "${AOSP_ROOT}/bionic/libc/async_safe/async_safe_log.cpp")
+target_include_directories(async_safe PUBLIC "${AOSP_ROOT}/bionic/libc/async_safe/include"
+  PRIVATE "${AOSP_ROOT}/bionic/libc")
 add_library(sigchain SHARED "${AOSP_ROOT}/art/sigchainlib/sigchain.cc")
-target_link_libraries(sigchain PRIVATE art_config ${LOG_LIBRARY} ${CMAKE_DL_LIBS})
+target_link_libraries(sigchain PRIVATE art_config async_safe ${LOG_LIBRARY} ${CMAKE_DL_LIBS})
 
 # Target-ABI constants for the assembly, from compiling asm_defines.cc to
 # assembly rather than running a generator.
@@ -186,6 +189,9 @@ add_library(art_runtime_objects OBJECT ${runtime_sources} ${runtime_enums}
   # dex2oat gets this operator from the optimizing compiler instead.
   "${DARWIN}/platform/intrinsics_names.cc")
 add_dependencies(art_runtime_objects art_asm_header)
+# Where a host build finds llvm-addr2line for native stack dumps, which have
+# no frames here.
+target_compile_definitions(art_runtime_objects PRIVATE ART_CLANG_PATH="prebuilts/clang/host")
 target_link_libraries(art_runtime_objects PRIVATE art_config artprofile artelf nativeloader)
 
 # Linked strictly, as the NDK does by default: no undefined symbols.

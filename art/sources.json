@@ -126,7 +126,9 @@
         "libc/kernel/uapi/linux/elf-em.h",
         "libc/kernel/uapi/linux/membarrier.h",
         "libc/kernel/uapi/linux/userfaultfd.h",
-        "libc/platform"
+        "libc/platform",
+        "libc/async_safe",
+        "libc/private/ErrnoRestorer.h"
       ],
       "name": "platform/bionic",
       "revision": "1e1721d77f0129d8c097bc7a745c65cece499ae1"
