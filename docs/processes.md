@@ -89,8 +89,10 @@ runtime's tids.
 
 1. Per-thread state (done).
 2. Guest threads (done; the futex wake at thread exit comes with #35).
-3. Per-process descriptor table, credentials and working directory.
-4. `clone` without `CLONE_VM`, in-process `execve`, `wait4` on runtime pids;
-   host `fork` leaves the runtime.
-5. The image's `servicemanager` and a client in one host process, over
+3. Each process's mappings recorded; in-process `execve`, so a guest
+   `execve` no longer starts the host program again.
+4. Per-process descriptor table, credentials and working directory.
+5. `clone` without `CLONE_VM`, `wait4` on runtime pids; host `fork` leaves
+   the runtime.
+6. The image's `servicemanager` and a client in one host process, over
    binder, with `epoll` wired to binder.
