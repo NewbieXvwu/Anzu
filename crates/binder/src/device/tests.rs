@@ -1272,3 +1272,20 @@ fn a_new_context_manager_that_polls_has_nothing_to_read() {
     assert_eq!(dev.poll(sm.thread), Ok(false));
     assert_eq!(dev.poll(sm.thread), Ok(false));
 }
+
+#[test]
+fn nonblocking_read_does_not_reserve_the_next_call() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    assert_eq!(svc.talk(&[], true, true), Err(Error::Again));
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    assert_eq!(client.talk(&[call], true, true), Err(Error::Again));
+
+    svc.thread.tid = 22;
+    let rs = svc.talk(&[Command::EnterLooper], true, true).unwrap();
+    assert_eq!(deliveries(&rs)[0].1.code, ECHO);
+}
