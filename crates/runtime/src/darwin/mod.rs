@@ -2,6 +2,7 @@
 //! The Darwin backend: map a signed Anzu image, build the stack and enter
 //! the program.
 
+mod binder;
 mod entry;
 mod fs;
 mod process;

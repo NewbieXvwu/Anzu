@@ -8,7 +8,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 dir=$2
 shift 2
-for name in hello hello-pie bionic files signals; do
+# binder needs the runtime's device, which qemu-user has no counterpart of.
+tests="hello:7 hello-pie:7 bionic:3 files:0 signals:0 binder:0"
+for name in hello hello-pie bionic files signals binder; do
     "$anzu" translate "$@" "$dir/$name" -o "$dir/$name.anzu"
     codesign -s - -f "$dir/$name.anzu"
 done
@@ -17,4 +19,4 @@ trap 'rm -f "$runner"' EXIT
 printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" "$p.anzu" "$@"\n' \
     "$anzu" "$here/root" > "$runner"
 chmod +x "$runner"
-"$here/run.sh" "$dir" "$runner"
+GUEST_TESTS=${GUEST_TESTS:-$tests} "$here/run.sh" "$dir" "$runner"

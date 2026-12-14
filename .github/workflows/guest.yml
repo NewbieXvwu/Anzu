@@ -32,6 +32,7 @@ jobs:
             target/guest/bionic
             target/guest/files
             target/guest/signals
+            target/guest/binder
             target/guest/dynamic
 
   # A small guest root out of an AOSP build (docs/system-image.md) for the
