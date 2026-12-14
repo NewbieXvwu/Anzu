@@ -85,6 +85,8 @@ static ROUTE_ALL: AtomicBool = AtomicBool::new(false);
 pub(super) struct TaskSignals {
     thread: Shared<Thread>,
     pending: AtomicU64,
+    /// Signals accepted synchronously even while blocked by the guest.
+    wanted: AtomicU64,
     info: Shared<[SigInfo; NSIG as usize]>,
     /// The mask a delivered frame restores while `rt_sigsuspend` has
     /// another.
@@ -97,6 +99,7 @@ impl Default for TaskSignals {
         TaskSignals {
             thread: Shared::new(Thread::default()),
             pending: AtomicU64::new(0),
+            wanted: AtomicU64::new(0),
             info: Shared::new([[0; 128]; NSIG as usize]),
             saved_mask: Shared::new(None),
             switch: Shared::new(Switch {
@@ -468,7 +471,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         // guest code; in host code, the EINTR this caused is enough.
         if in_guest {
             deliver_pending(mc, uc.cast());
-        } else if next_deliverable().is_some() {
+        } else if deliverable_pending() {
             super::futex::signalled(task);
         }
         return;
@@ -509,7 +512,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
     if in_guest {
         deliver_pending(mc, uc.cast());
-    } else if thread().mask & bit(s) == 0 {
+    } else if thread().mask & bit(s) == 0 || sigs().wanted.load(Ordering::SeqCst) & bit(s) != 0 {
         super::futex::signalled(task);
     }
 }
@@ -649,7 +652,8 @@ fn restartable(nr: u32) -> bool {
 
 /// Whether a signal the calling thread would take now is pending.
 pub(super) fn deliverable_pending() -> bool {
-    next_deliverable().is_some()
+    pending().load(Ordering::SeqCst) & sigs().wanted.load(Ordering::SeqCst) != 0
+        || next_deliverable().is_some()
 }
 
 /// Wait until a deliverable signal arrives, returning the time left,
@@ -687,6 +691,7 @@ pub(super) fn syscall(frame: &mut Frame) {
             nr::RT_SIGACTION => sigaction(a[0], a[1], a[2], a[3]),
             nr::RT_SIGPROCMASK => sigprocmask(a[0], a[1], a[2], a[3]),
             nr::RT_SIGPENDING => sigpending(a[0], a[1]),
+            nr::RT_SIGTIMEDWAIT => sigtimedwait(a[0], a[1], a[2], a[3]),
             nr::RT_SIGSUSPEND => sigsuspend(a[0], a[1]),
             nr::SIGALTSTACK => sigaltstack(a[0], a[1], frame as *const Frame as u64 + 816),
             nr::CLONE => super::process::clone(frame, a),
@@ -704,6 +709,7 @@ pub(super) fn syscall(frame: &mut Frame) {
             nr,
             nr::RT_SIGACTION
                 | nr::RT_SIGPROCMASK
+                | nr::RT_SIGTIMEDWAIT
                 | nr::RT_SIGPENDING
                 | nr::RT_SIGSUSPEND
                 | nr::SIGALTSTACK
@@ -841,6 +847,47 @@ pub(super) fn with_wait_mask<T>(set: u64, f: impl FnOnce() -> Result<T, i64>) ->
         restore_mask(&old);
     }
     r
+}
+
+fn sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> i64 {
+    if size != 8 {
+        return -EINVAL;
+    }
+    if set == 0 {
+        return -EFAULT;
+    }
+    let delay = if timeout == 0 {
+        None
+    } else {
+        match super::futex::timespec(timeout).and_then(|t| t.to_duration()) {
+            Ok(d) => Some(d),
+            Err(e) => return -e,
+        }
+    };
+    // SAFETY: the guest supplied an arm64 signal set.
+    let wanted = unsafe { (set as *const u64).read_unaligned() } & !UNBLOCKABLE;
+    sigs().wanted.store(wanted, Ordering::SeqCst);
+    let interrupted = wait_for_signal(delay).is_some();
+    let old = block_all();
+    sigs().wanted.store(0, Ordering::SeqCst);
+    // Check even for a zero timeout. Leave unrelated signals pending for
+    // normal delivery on the way back to the guest.
+    let ready = pending().load(Ordering::SeqCst) & wanted;
+    let result = if ready != 0 {
+        let index = ready.trailing_zeros();
+        pending().fetch_and(!(1u64 << index), Ordering::SeqCst);
+        if info != 0 {
+            // SAFETY: host signals are blocked and info names a guest siginfo_t.
+            unsafe { (info as *mut SigInfo).write(sigs().info.get()[index as usize]) };
+        }
+        i64::from(index + 1)
+    } else if interrupted {
+        -EINTR
+    } else {
+        -EAGAIN
+    };
+    restore_mask(&old);
+    result
 }
 
 fn sigsuspend(set: u64, size: u64) -> i64 {
