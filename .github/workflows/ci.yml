@@ -75,8 +75,37 @@ jobs:
       - run: python3 -m py_compile tools/*.py
 
   guest:
-    needs: [changes, rust]
+    needs: [changes, rust, image]
     if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/guest.yml
     with:
       macos: ${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}
+
+  image:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        id: root
+        with:
+          path: work/images/survey/rootfs
+          key: survey-all-apex-product-v1-${{ hashFiles('tools/fetch-system-image.py') }}
+      - name: Unpack the full AOSP image
+        if: steps.root.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq e2fsprogs erofs-utils
+          tools/fetch-system-image.py --source aosp --apex all --product --out work/images/survey
+      - name: Translate every arm64 executable and library
+        run: |
+          cargo run --release -p anzu-cli -- translate --tree work/images/survey/rootfs --survey | tee "$RUNNER_TEMP/survey"
+          echo "Largest libraries by file size"
+          awk '$1 ~ /\.so$/ {print}' "$RUNNER_TEMP/survey" | sort -t= -k2,2nr | sed -n '1,10p'
+          echo "Files with preserved candidates"
+          awk '$4 != "left=0"' "$RUNNER_TEMP/survey"
+          test -s "$RUNNER_TEMP/survey"
