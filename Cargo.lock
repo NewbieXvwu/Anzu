@@ -27,6 +27,7 @@ dependencies = [
  "anzu-abi",
  "anzu-elf",
  "anzu-image",
+ "anzu-props",
  "anzu-runtime",
  "anzu-translate",
 ]
@@ -52,6 +53,13 @@ dependencies = [
  "anzu-abi",
  "erofs-rs",
  "ext4-view",
+ "tempfile",
+]
+
+[[package]]
+name = "anzu-props"
+version = "0.0.0"
+dependencies = [
  "tempfile",
 ]
 
