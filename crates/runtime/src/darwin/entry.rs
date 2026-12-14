@@ -90,6 +90,18 @@ global_asm!(
 \name:
     sub sp, sp, #800
     ANZU_SAVE_RESTORE stp
+    str x29, [sp, #232]
+    mrs x9, nzcv
+    stp x30, x9, [sp, #240]
+    mrs x9, fpsr
+    mrs x10, fpcr
+    stp x9, x10, [sp, #256]
+    .if \sme
+    mrs x11, S3_3_C13_C0_5
+    .else
+    mov x11, xzr
+    .endif
+    str x11, [sp, #272]
     ANZU_TASK x9, x10
     adrp x10, {check_flag}@PAGE
     ldr w10, [x10, {check_flag}@PAGEOFF]
@@ -99,29 +111,25 @@ global_asm!(
 1:
     mov w10, #1
     str w10, [x9]
-    str x29, [sp, #232]
-    mrs x9, nzcv
-    stp x30, x9, [sp, #240]
-    mrs x9, fpsr
-    mrs x10, fpcr
-    stp x9, x10, [sp, #256]
     .if \sme
-    mrs x9, S3_3_C13_C0_5
+    .globl _anzu_syscall_entry_clear_tpidr2
+_anzu_syscall_entry_clear_tpidr2:
     msr S3_3_C13_C0_5, xzr
-    .else
-    mov x9, xzr
     .endif
-    str x9, [sp, #272]
     ANZU_VECTORS stp
     mov x0, sp
     bl {dispatch}
     ANZU_VECTORS ldp
     ldr x11, [sp, #272]
+    ANZU_TASK x9, x10
     .if \sme
     msr S3_3_C13_C0_5, x11
-    .endif
-    ANZU_TASK x9, x10
+    .globl _anzu_syscall_exit_clear_in_host
+_anzu_syscall_exit_clear_in_host:
     str wzr, [x9]
+    .else
+    str wzr, [x9]
+    .endif
     adrp x10, {check_flag}@PAGE
     ldr w10, [x10, {check_flag}@PAGEOFF]
     cbz w10, 2f
@@ -163,10 +171,12 @@ _anzu_enter:
     mrs x5, S3_3_C13_C0_5
     cbnz x5, {asm_fail}
 3:
-    str wzr, [x4]
     cbz x3, 1f
     msr S3_3_C13_C0_5, x2
 1:
+    .globl _anzu_enter_clear_in_host
+_anzu_enter_clear_in_host:
+    str wzr, [x4]
     adrp x6, {check_flag}@PAGE
     ldr w6, [x6, {check_flag}@PAGEOFF]
     cbz w6, 4f
@@ -249,6 +259,17 @@ unsafe extern "C" {
     pub fn anzu_switch_trap() -> !;
     pub fn anzu_restore_rt();
     pub fn anzu_restore_rt_sme();
+    fn anzu_syscall_entry_clear_tpidr2();
+    fn anzu_syscall_exit_clear_in_host();
+    fn anzu_enter_clear_in_host();
+}
+
+/// Whether `pc` is the single instruction between changing `in_host` and
+/// clearing or restoring `TPIDR2_EL0` in the SME entry/exit sequences.
+pub(super) fn is_tp_boundary_pc(pc: u64) -> bool {
+    pc == anzu_syscall_entry_clear_tpidr2 as *const () as u64
+        || pc == anzu_syscall_exit_clear_in_host as *const () as u64
+        || pc == anzu_enter_clear_in_host as *const () as u64
 }
 
 extern "C" fn anzu_asm_invariant_fail() -> ! {

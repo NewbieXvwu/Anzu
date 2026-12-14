@@ -448,8 +448,56 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         task::assert_in_guest("anzu_switch_trap exit", sw_tp);
         return;
     }
-    task::assert_in_host("on_signal host code");
     let in_guest = task.in_host.load(Ordering::SeqCst) == 0;
+    let sme = SME.load(Ordering::Relaxed);
+    let boundary = !in_guest && sme && entry::is_tp_boundary_pc(mc.__ss.__pc);
+    let saved_tp = if in_guest {
+        let tp = if sme { task::swap_tpidr2(0) } else { 0 };
+        task.in_host.store(1, Ordering::SeqCst);
+        tp
+    } else if boundary {
+        task::swap_tpidr2(0)
+    } else {
+        0
+    };
+    task::assert_in_host("on_signal enter");
+    match handle_signal(d, info, uc, task, mc, in_guest) {
+        SignalOutcome::ReturnToGuest => {
+            task::assert_in_host("on_signal before return to guest");
+            if sme {
+                task::write_tpidr2(saved_tp);
+            }
+            task.in_host.store(0, Ordering::SeqCst);
+            task::assert_in_guest("on_signal return to guest", saved_tp);
+        }
+        SignalOutcome::StayInHost => {
+            if boundary {
+                task::write_tpidr2(saved_tp);
+            } else {
+                task::assert_in_host("on_signal stay in host");
+            }
+        }
+    }
+}
+
+enum SignalOutcome {
+    ReturnToGuest,
+    StayInHost,
+}
+
+fn handle_signal(
+    d: libc::c_int,
+    info: &libc::siginfo_t,
+    uc: *mut libc::c_void,
+    task: &task::Task,
+    mc: &mut libc::__darwin_mcontext64,
+    in_guest: bool,
+) -> SignalOutcome {
+    let stay_or_guest = if in_guest {
+        SignalOutcome::ReturnToGuest
+    } else {
+        SignalOutcome::StayInHost
+    };
     if d == WAKE && task.zap.load(Ordering::SeqCst) {
         // Another thread's execve ends this one. Guest code is left at
         // once, for the thread's host stack with every signal blocked;
@@ -461,10 +509,11 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             mc.__ss.__pc = zapped as *const () as u64;
             mc.__ss.__sp = task.exit_stack;
             mc.__ss.__lr = 0;
+            return SignalOutcome::StayInHost;
         } else {
             super::futex::signalled(task);
+            return SignalOutcome::StayInHost;
         }
-        return;
     }
     if d == WAKE && task::stop_requested(task) {
         // Another thread forks. Guest code waits here, on the alternate
@@ -477,20 +526,22 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             restore_mask(&old);
         } else {
             super::futex::signalled(task);
-            return;
+            return SignalOutcome::StayInHost;
         }
     }
     if d == WAKE {
         // Another thread queued a signal for this one: deliver it now in
         // guest code; in host code, the EINTR this caused is enough.
         if in_guest {
-            deliver_pending(mc, uc.cast());
+            return deliver_pending(mc, uc.cast());
         } else if next_deliverable().is_some() {
             super::futex::signalled(task);
         }
-        return;
+        return SignalOutcome::StayInHost;
     }
-    let Some(s) = to_linux(d as u32) else { return };
+    let Some(s) = to_linux(d as u32) else {
+        return stay_or_guest;
+    };
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
     let fault = if synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS) {
         super::fault::guest_fault(info.si_addr as u64, mc.__es.__esr)
@@ -499,7 +550,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     };
     let (s, linfo) = match fault {
         Fault::Signal(i) => (u32::from_le_bytes(i[0..4].try_into().unwrap()), i),
-        Fault::Retry => return,
+        Fault::Retry => return stay_or_guest,
         Fault::Host => (s, linux_info(s, info)),
     };
     if synchronous {
@@ -507,7 +558,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         if !deliverable && in_guest && !task.process.is_first() {
             // A later process ends alone.
             default_action_in_handler(s, uc.cast());
-            return;
+            return SignalOutcome::StayInHost;
         }
         if !deliverable {
             // A fault in the runtime, or one the guest does not handle: let
@@ -523,7 +574,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
                     libc::raise(l as i32);
                 }
             }
-            return;
+            return stay_or_guest;
         }
         let ctx = from_mcontext(mc);
         let mask = thread().mask;
@@ -532,36 +583,39 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         // host's alternate stack.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
         to_mcontext(&handler, mc);
-        return;
+        return SignalOutcome::ReturnToGuest;
     }
     if thread().mask & bit(s) == 0 && ignored(s) {
         // Linux discards an ignored signal the thread does not block.
-        return;
+        return stay_or_guest;
     }
     // SAFETY: every host signal is blocked while this handler runs, and
     // host code reads the slot only with them blocked.
     unsafe { task.signals.info.get()[s as usize - 1] = linfo };
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
     if in_guest {
-        deliver_pending(mc, uc.cast());
-    } else if thread().mask & bit(s) == 0 {
-        super::futex::signalled(task);
+        deliver_pending(mc, uc.cast())
+    } else {
+        if thread().mask & bit(s) == 0 {
+            super::futex::signalled(task);
+        }
+        SignalOutcome::StayInHost
     }
 }
 
 /// In the host handler, with guest code interrupted at `mc` (of `uc`):
 /// delivers the next pending signal the mask lets through, if any.
-fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t) {
+fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t) -> SignalOutcome {
     let Some((s, linfo)) = take_pending() else {
-        return;
+        return SignalOutcome::ReturnToGuest;
     };
     let a = *actions().get(s);
     if !a.catches() {
         if a.handler == SIG_IGN || DEFAULT_IGNORED & bit(s) != 0 {
-            return;
+            return SignalOutcome::ReturnToGuest;
         }
         default_action_in_handler(s, uc);
-        return;
+        return SignalOutcome::StayInHost;
     }
     let ctx = from_mcontext(mc);
     let mask = thread().mask;
@@ -570,6 +624,7 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t
     // host's alternate stack.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
     to_mcontext(&handler, mc);
+    SignalOutcome::ReturnToGuest
 }
 
 /// The host signal that tells a thread another one queued a signal for
@@ -1187,10 +1242,6 @@ fn on_host_stack(f: extern "C" fn(i32) -> !, arg: i32) -> ! {
 /// Where the host handler sends a thread whose process a signal's default
 /// action ends, with the Linux signal in `s`.
 extern "C" fn killed(s: i32) -> ! {
-    if SME.load(Ordering::Relaxed) {
-        // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
-        unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
-    }
     task::assert_in_host("killed");
     group_end(s)
 }
@@ -1218,10 +1269,6 @@ pub(super) fn sme() -> bool {
 /// Where a thread in guest code goes when another thread's `execve` ends
 /// it: on its host stack, with every host signal blocked.
 extern "C" fn zapped() -> ! {
-    if SME.load(Ordering::Relaxed) {
-        // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
-        unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
-    }
     task::assert_in_host("zapped");
     end_thread(0)
 }

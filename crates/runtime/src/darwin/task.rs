@@ -398,10 +398,11 @@ pub(super) fn swap_tpidr2(v: u64) -> u64 {
 #[cold]
 pub(super) fn invariant_fail(where_: &str, msg: &str) -> ! {
     let mut buf = [0u8; 256];
+    let total = buf.len();
     let len = {
         let mut cur = &mut buf[..];
         let _ = writeln!(cur, "anzu: invariant violation at {where_}: {msg}");
-        buf.len() - cur.len()
+        total - cur.len()
     };
     // SAFETY: async-signal-safe write to stderr and immediate termination.
     unsafe {
@@ -413,13 +414,14 @@ pub(super) fn invariant_fail(where_: &str, msg: &str) -> ! {
 #[cold]
 fn invariant_fail_vals(where_: &str, detail: &str, in_host: u32, tpidr2: u64, expected: u64) -> ! {
     let mut buf = [0u8; 256];
+    let total = buf.len();
     let len = {
         let mut cur = &mut buf[..];
         let _ = writeln!(
             cur,
             "anzu: invariant violation at {where_}: {detail} (in_host={in_host}, tpidr2={tpidr2:#x}, expected={expected:#x})"
         );
-        buf.len() - cur.len()
+        total - cur.len()
     };
     // SAFETY: async-signal-safe write to stderr and immediate termination.
     unsafe {
