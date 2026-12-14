@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Temporary: what GPU the macOS runners give a job. Removed before merge.
+name: Metal probe
+
+on:
+  pull_request:
+    paths: [.github/workflows/metal-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Metal
+        run: |
+          cat > probe.swift <<'SWIFT'
+          import Metal
+          import IOSurface
+          guard let d = MTLCreateSystemDefaultDevice() else { print("no Metal device"); exit(1) }
+          print("device:", d.name, "lowPower:", d.isLowPower, "unified:", d.hasUnifiedMemory,
+                "maxBuffer:", d.maxBufferLength, "recommendedWorkingSet:", d.recommendedMaxWorkingSetSize)
+          var fams: [String] = []
+          for (n, f) in [("apple7", MTLGPUFamily.apple7), ("apple8", .apple8), ("apple9", .apple9),
+                         ("mac2", .mac2), ("metal3", .metal3)] where d.supportsFamily(f) { fams.append(n) }
+          if #available(macOS 26.0, *) { if d.supportsFamily(.metal4) { fams.append("metal4") } }
+          print("families:", fams)
+          let src = "kernel void k(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i * 3; }"
+          let lib = try! d.makeLibrary(source: src, options: nil)
+          let p = try! d.makeComputePipelineState(function: lib.makeFunction(name: "k")!)
+          let b = d.makeBuffer(length: 4096 * 4, options: .storageModeShared)!
+          let q = d.makeCommandQueue()!, c = q.makeCommandBuffer()!, e = c.makeComputeCommandEncoder()!
+          e.setComputePipelineState(p); e.setBuffer(b, offset: 0, index: 0)
+          e.dispatchThreads(MTLSize(width: 4096, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+          e.endEncoding(); c.commit(); c.waitUntilCompleted()
+          let v = b.contents().bindMemory(to: UInt32.self, capacity: 4096)
+          print("compute:", c.status == .completed && v[4095] == 4095 * 3 ? "ok" : "FAILED \(c.status.rawValue)",
+                "gpu ms:", (c.gpuEndTime - c.gpuStartTime) * 1000)
+          let props: [IOSurfacePropertyKey: Any] = [.width: 256, .height: 256, .bytesPerElement: 4,
+                                                    .pixelFormat: 0x42475241]
+          let s = IOSurface(properties: props)!
+          let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 256, height: 256, mipmapped: false)
+          td.usage = [.renderTarget, .shaderRead]; td.storageMode = .shared
+          print("IOSurface texture:", d.makeTexture(descriptor: td, iosurface: s, plane: 0) != nil ? "ok" : "FAILED")
+          SWIFT
+          swiftc -O probe.swift -o probe && ./probe
+          system_profiler SPDisplaysDataType | head -20
+      - name: MoltenVK
+        run: |
+          brew install molten-vk vulkan-tools >/dev/null 2>&1 || brew install molten-vk vulkan-tools
+          export VK_ICD_FILENAMES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
+          timeout 120 vulkaninfo --summary
+          brew info --json=v2 kosmickrisp 2>/dev/null | head -c 400 || echo "no kosmickrisp formula"
