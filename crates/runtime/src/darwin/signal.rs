@@ -124,6 +124,14 @@ pub(super) fn init(mask: u64, ignored: Option<u64>, sme: bool) -> Result<(), Str
     SME.store(sme, Ordering::Relaxed);
     thread().mask = mask & !UNBLOCKABLE;
     host_altstack()?;
+    // SAFETY: installs the wake-up handler.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigfillset(&mut sa.sa_mask);
+        libc::sigaction(WAKE, &sa, std::ptr::null_mut());
+    }
     for s in 1..=NSIG {
         let Some(d) = to_darwin(s) else { continue };
         if UNBLOCKABLE & bit(s) != 0 {
@@ -351,8 +359,16 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         task.in_host.store(0, Ordering::SeqCst);
         return;
     }
-    let Some(s) = to_linux(d as u32) else { return };
     let in_guest = task.in_host.load(Ordering::SeqCst) == 0;
+    if d == WAKE {
+        // Another thread queued a signal for this one: deliver it now in
+        // guest code; in host code, the EINTR this caused is enough.
+        if in_guest {
+            deliver_pending(mc);
+        }
+        return;
+    }
+    let Some(s) = to_linux(d as u32) else { return };
     let linfo = linux_info(s, info);
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
     if synchronous {
@@ -377,21 +393,48 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     // host code reads the slot only with them blocked.
     unsafe { task.signals.info.get()[s as usize - 1] = linfo };
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
-    if in_guest && let Some((s, linfo)) = take_pending() {
-        let a = *actions().get(s);
-        if !a.catches() {
-            if a.handler == SIG_IGN || DEFAULT_IGNORED & bit(s) != 0 {
-                return;
-            }
-            default_action(s);
-        }
-        let ctx = from_mcontext(mc);
-        let mask = thread().mask;
-        let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
-        // SAFETY: as above.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
-        to_mcontext(&handler, mc);
+    if in_guest {
+        deliver_pending(mc);
     }
+}
+
+/// In the host handler, with guest code interrupted at `mc`: delivers the
+/// next pending signal the mask lets through, if any.
+fn deliver_pending(mc: &mut libc::__darwin_mcontext64) {
+    let Some((s, linfo)) = take_pending() else {
+        return;
+    };
+    let a = *actions().get(s);
+    if !a.catches() {
+        if a.handler == SIG_IGN || DEFAULT_IGNORED & bit(s) != 0 {
+            return;
+        }
+        default_action(s);
+    }
+    let ctx = from_mcontext(mc);
+    let mask = thread().mask;
+    let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
+    // SAFETY: below the guest stack pointer; this handler runs on the
+    // host's alternate stack.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
+    to_mcontext(&handler, mc);
+}
+
+/// The host signal that tells a thread another one queued a signal for
+/// it. Linux has no counterpart of Darwin's `SIGINFO`, so the guest never
+/// uses it.
+const WAKE: i32 = libc::SIGINFO;
+
+/// Queues `s` for the guest thread `task` from another thread and wakes
+/// it. The caller keeps `task` alive while this runs.
+pub(super) fn queue_to(task: &task::Task, s: u32, info: SigInfo) {
+    // A signal the target's own handler records at the same moment may
+    // overwrite this siginfo; Linux keeps only one of them as well.
+    // SAFETY: the slot is plain data; see above.
+    unsafe { task.signals.info.get()[s as usize - 1] = info };
+    task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
+    // SAFETY: the thread is live while the caller keeps its task.
+    unsafe { libc::pthread_kill(task.host as libc::pthread_t, WAKE) };
 }
 
 /// Switches to `ctx`, writing `frame` first. Host code on the current stack
@@ -789,6 +832,7 @@ extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
             libc::SIGILL,
             libc::SIGFPE,
             libc::SIGTRAP,
+            WAKE,
         ] {
             libc::sigaddset(&mut set, d);
         }
@@ -805,6 +849,24 @@ extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
 /// process when it is the last one.
 pub(super) fn exit_thread(code: i32) -> ! {
     block_all();
+    let stack = task::this().exit_stack;
+    // SAFETY: the exit stack is free host stack of this thread; nothing on
+    // the guest stack is used again.
+    unsafe {
+        std::arch::asm!(
+            "mov sp, {stack}",
+            "bl {end}",
+            stack = in(reg) stack,
+            end = sym end_thread,
+            in("x0") code,
+            options(noreturn),
+        )
+    }
+}
+
+/// The rest of [`exit_thread`], on the thread's host stack: the guest
+/// may reuse its stack as soon as `clear_tid` reads zero.
+extern "C" fn end_thread(code: i32) -> ! {
     task::exit(code);
     task::release();
     // SAFETY: queries and removes this thread's alternate stack, which the

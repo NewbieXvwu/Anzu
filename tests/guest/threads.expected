@@ -9,4 +9,11 @@ write wakes the reader: ok
 CLONE_CHILD_CLEARTID: ok
 read in the thread: ok
 tkill to itself: ok
+second pipe: ok
+second thread: ok
+tgkill to a blocked thread: ok
+its call is interrupted: ok
+third thread: ok
+tgkill to a running thread: ok
+its handler runs: ok
 this thread's pointer is its own: ok
