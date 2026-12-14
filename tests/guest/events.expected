@@ -19,6 +19,6 @@ timerfd read counts one expiry: ok
 a repeating timer counts its expiries: ok
 a write from another thread wakes epoll_wait: ok
 a signal ends epoll_wait with EINTR, SA_RESTART or not: ok
-epoll_pwait's mask holds a signal back until it returns: ok
+epoll_pwait's mask holds a signal back: ok
 epoll_pwait's mask lets a blocked signal in: ok
 close after epoll: ok

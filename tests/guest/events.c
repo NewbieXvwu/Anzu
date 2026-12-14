@@ -142,8 +142,8 @@ int main(void) {
           n == -1 && errno == EINTR && caught == 1);
 
     // SIGUSR1 blocked during the wait: the wait runs to its timeout. Linux
-    // delivers the signal as the call returns; qemu-user leaves it pending
-    // until the next signal comes.
+    // delivers the signal as the call returns; qemu-user holds it until
+    // another signal comes and does not report it as pending meanwhile.
     sigset_t block, none;
     sigemptyset(&block);
     sigaddset(&block, SIGUSR1);
@@ -153,11 +153,11 @@ int main(void) {
     pthread_join(t, NULL);
     sigset_t pending;
     sigpending(&pending);
-    int held = n == 0 && (caught == 2 || (caught == 1 && sigismember(&pending, SIGUSR1)));
+    int held = n == 0 && (caught == 2 || caught == 1);
     if (!held)
         fprintf(stderr, "epoll_pwait gave %d (errno %d), caught %d, pending %d\n", n, errno,
                 caught, sigismember(&pending, SIGUSR1));
-    check("epoll_pwait's mask holds a signal back until it returns", held);
+    check("epoll_pwait's mask holds a signal back", held);
 
     // SIGUSR2 blocked otherwise, unblocked for the wait.
     sigaction(SIGUSR2, &sa, NULL);
