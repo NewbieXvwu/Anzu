@@ -276,19 +276,18 @@ impl FileContexts {
     /// Looks up the SELinux security context for `path` and optional `file_type`.
     ///
     /// Consecutive slashes are collapsed and trailing slashes stripped (except
-    /// for `"/"`). Returns `None` if no specification matches or if the winning
+    /// for `"/"`). Passing `None` for `file_type` matches specifications of any
+    /// file type (matching `libselinux`'s `mode == 0` check in `lookup_common`);
+    /// a `Some` file type skips specifications whose explicit file type differs.
+    /// Returns `None` if no specification matches or if the winning
     /// specification is `<<none>>`.
     pub fn lookup(&self, path: &str, file_type: Option<FileType>) -> Option<&str> {
         let clean = clean_path(path);
         let stem = path_stem(&clean);
         for spec in self.specs.iter().rev() {
-            if let (Some(spec_ft), Some(want_ft)) = (spec.file_type, file_type) {
-                if spec_ft != want_ft {
-                    continue;
-                }
-            } else if spec.file_type.is_some() && file_type.is_none() {
-                // Matches libselinux: a typed spec only matches when the caller
-                // supplies that file type.
+            if let (Some(spec_ft), Some(want_ft)) = (spec.file_type, file_type)
+                && spec_ft != want_ft
+            {
                 continue;
             }
             let matched = match &spec.matcher {
@@ -526,6 +525,19 @@ mod tests {
         assert_eq!(
             fc.lookup("/vendor/bin/svc", Some(FileType::Regular)),
             Some("u:object_r:hal_svc_exec:s0")
+        );
+    }
+
+    #[test]
+    fn none_file_type_matches_typed_specs() {
+        let policy = "/a(/.*)?    u:object_r:x:s0
+/a/b     -- u:object_r:y:s0
+";
+        let fc = FileContexts::parse("test", policy).unwrap();
+        assert_eq!(fc.lookup("/a/b", None), Some("u:object_r:y:s0"));
+        assert_eq!(
+            fc.lookup("/a/b", Some(FileType::Dir)),
+            Some("u:object_r:x:s0")
         );
     }
 }
