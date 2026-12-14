@@ -196,7 +196,7 @@ impl P {
     fn open_got(&mut self, tr: TransactionData) -> Got {
         let data = self.get(tr.buffer, tr.data_size as usize);
         let offsets = self.get(tr.offsets, tr.offsets_size as usize);
-        let objects = walk(&data, &offsets, 0)
+        let objects = walk(&data, &offsets, 1 << 40)
             .unwrap()
             .into_iter()
             .map(|o| o.object)
@@ -690,4 +690,553 @@ fn before_mmap_and_after_close() {
         dev.write_read(thread, &mut host, &mut bwr, true),
         Err(Error::Invalid)
     );
+}
+
+impl P {
+    fn freeze_pid(&mut self, pid: i32, enable: u32, timeout_ms: u32) -> Result<i64, Error> {
+        let info = FreezeInfo {
+            pid: pid as u32,
+            enable,
+            timeout_ms,
+        };
+        self.ioctl(BINDER_FREEZE, &info.to_vec()).0
+    }
+
+    fn frozen_info(&mut self, pid: i32) -> Result<FrozenStatusInfo, Error> {
+        let info = FrozenStatusInfo {
+            pid: pid as u32,
+            sync_recv: 0,
+            async_recv: 0,
+        };
+        let (res, out) = self.ioctl(BINDER_GET_FROZEN_INFO, &info.to_vec());
+        res.map(|_| FrozenStatusInfo::decode(&out))
+    }
+
+    fn call_sg(
+        &mut self,
+        handle: u32,
+        code: u32,
+        flags: u32,
+        data: &[u8],
+        objects: &[(usize, Object)],
+        buffers_size: u64,
+    ) -> Command {
+        Command::TransactionSg(TransactionDataSg {
+            transaction_data: self.tr(handle, code, flags, data, objects),
+            buffers_size,
+        })
+    }
+
+    fn reply_sg(&mut self, data: &[u8], objects: &[(usize, Object)], buffers_size: u64) -> Command {
+        Command::ReplySg(TransactionDataSg {
+            transaction_data: self.tr(0, 0, 0, data, objects),
+            buffers_size,
+        })
+    }
+}
+
+#[test]
+fn frozen_process_rejects_sync_holds_oneway_and_reports_frozen_info() {
+    let World {
+        mut sm,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Freeze svc (pid 2).
+    assert_eq!(sm.freeze_pid(2, 1, 0), Ok(0));
+    let info = sm.frozen_info(2).unwrap();
+    assert_eq!((info.sync_recv, info.async_recv), (0, 0));
+
+    // Sync call to frozen svc fails with BR_FROZEN_REPLY + extended error.
+    let sync_call = client.call(client_handle, ECHO, 0, b"sync", &[]);
+    assert_eq!(client.drain(&[sync_call]), [Return::FrozenReply]);
+    let (r, out) = client.ioctl(BINDER_GET_EXTENDED_ERROR, &[0; 12]);
+    assert_eq!(r, Ok(0));
+    let ext = ExtendedError::decode(&out);
+    assert_eq!(
+        (ext.command, ext.param),
+        (BR_FROZEN_REPLY, -(anzu_abi::errno::EAGAIN as i32))
+    );
+
+    // Two oneway calls to frozen svc are held and report BR_TRANSACTION_PENDING_FROZEN.
+    let ow1 = client.call(client_handle, ECHO, TF_ONE_WAY, b"first", &[]);
+    let ow2 = client.call(client_handle, ECHO, TF_ONE_WAY, b"second", &[]);
+    assert_eq!(client.drain(&[ow1]), [Return::TransactionPendingFrozen]);
+    assert_eq!(client.drain(&[ow2]), [Return::TransactionPendingFrozen]);
+
+    // While frozen, svc sees neither poll readiness nor queued deliveries.
+    assert_eq!(svc.dev.poll(svc.thread), Ok(false));
+    assert!(svc.drain(&[]).is_empty());
+
+    // BINDER_GET_FROZEN_INFO reports both sync_recv and async_recv.
+    let info = sm.frozen_info(2).unwrap();
+    assert_eq!((info.sync_recv, info.async_recv), (1, 1));
+
+    // Thaw svc: flags clear, poll becomes ready, both oneway calls arrive in order.
+    assert_eq!(sm.freeze_pid(2, 0, 0), Ok(0));
+    let info = sm.frozen_info(2).unwrap();
+    assert_eq!((info.sync_recv, info.async_recv), (0, 0));
+    assert_eq!(svc.dev.poll(svc.thread), Ok(true));
+
+    let rs = svc.drain(&[]);
+    let (reply, got1, _) = only_delivery(&mut svc, &rs);
+    assert!(!reply);
+    assert_eq!(got1.data, b"first");
+
+    let rs = svc.drain(&[Command::FreeBuffer(got1.tr.buffer)]);
+    let (reply, got2, _) = only_delivery(&mut svc, &rs);
+    assert!(!reply);
+    assert_eq!(got2.data, b"second");
+    svc.drain(&[Command::FreeBuffer(got2.tr.buffer)]);
+}
+
+#[test]
+fn freeze_waits_for_in_flight_sync_call_and_times_out_if_busy() {
+    let World {
+        dev,
+        mut sm,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Start a sync call and deliver it to svc without replying yet.
+    let sync_call = client.call(client_handle, ECHO, 0, b"busy", &[]);
+    assert!(client.talk(&[sync_call], false, true).is_ok());
+    let rs = svc.drain(&[]);
+    let (_, got, _) = only_delivery(&mut svc, &rs);
+
+    // Zero timeout and short timeout fail with EAGAIN while sync call is in flight.
+    assert_eq!(sm.freeze_pid(2, 1, 0), Err(Error::Again));
+    assert_eq!(sm.freeze_pid(2, 1, 20), Err(Error::Again));
+
+    // Spawn a thread that freezes with a generous timeout while svc replies.
+    let dev2 = dev.clone();
+    let sm_thread = sm.thread;
+    let mem2 = sm.host.mem.clone();
+    let freeze_arg_addr = sm.put(
+        &FreezeInfo {
+            pid: 2,
+            enable: 1,
+            timeout_ms: 1000,
+        }
+        .to_vec(),
+    );
+    let freezer = std::thread::spawn(move || {
+        let mut host = FakeHost {
+            mem: mem2,
+            files: HashMap::new(),
+            next_fd: 100,
+        };
+        dev2.ioctl(sm_thread, &mut host, BINDER_FREEZE, freeze_arg_addr, false)
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let reply = svc.reply(b"done", &[]);
+    svc.drain(&[Command::FreeBuffer(got.tr.buffer), reply]);
+
+    assert_eq!(freezer.join().unwrap(), Ok(0));
+
+    // Client receives the completed reply, and any new sync call now fails frozen.
+    let rs = client.drain(&[]);
+    let (is_reply, got_reply, _) = only_delivery(&mut client, &rs);
+    assert!(is_reply);
+    assert_eq!(got_reply.data, b"done");
+
+    let next = client.call(client_handle, ECHO, 0, b"after", &[]);
+    assert_eq!(client.drain(&[next]), [Return::FrozenReply]);
+}
+
+#[test]
+fn freeze_notifications_report_state_coalesce_and_clear() {
+    let World {
+        mut sm,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    let cookie = 0xfeed_face_u64;
+    let req = Command::RequestFreezeNotification(HandleCookie {
+        handle: client_handle,
+        cookie,
+    });
+    // Registration immediately reports the current (unfrozen) state.
+    assert_eq!(
+        client.drain(&[req]),
+        [Return::FrozenBinder(FrozenStateInfo {
+            cookie,
+            is_frozen: 0,
+            reserved: 0,
+        })]
+    );
+
+    // Acknowledge initial state, then freeze svc -> receives is_frozen = 1.
+    assert!(
+        client
+            .drain(&[Command::FreezeNotificationDone(cookie)])
+            .is_empty()
+    );
+    assert_eq!(sm.freeze_pid(2, 1, 0), Ok(0));
+    assert_eq!(
+        client.drain(&[]),
+        [Return::FrozenBinder(FrozenStateInfo {
+            cookie,
+            is_frozen: 1,
+            reserved: 0,
+        })]
+    );
+
+    // Thaw before DONE -> held until client sends DONE.
+    assert_eq!(sm.freeze_pid(2, 0, 0), Ok(0));
+    assert!(client.drain(&[]).is_empty());
+    assert_eq!(
+        client.drain(&[Command::FreezeNotificationDone(cookie)]),
+        [Return::FrozenBinder(FrozenStateInfo {
+            cookie,
+            is_frozen: 0,
+            reserved: 0,
+        })]
+    );
+
+    // Clear while unacknowledged -> BR_CLEAR_FREEZE_NOTIFICATION_DONE waits for DONE.
+    let clear = Command::ClearFreezeNotification(HandleCookie {
+        handle: client_handle,
+        cookie,
+    });
+    assert!(client.drain(&[clear]).is_empty());
+    assert_eq!(
+        client.drain(&[Command::FreezeNotificationDone(cookie)]),
+        [Return::ClearFreezeNotificationDone(cookie)]
+    );
+
+    // No further notifications after clearing.
+    assert_eq!(sm.freeze_pid(2, 1, 0), Ok(0));
+    assert!(client.drain(&[]).is_empty());
+}
+
+#[test]
+fn blocking_read_on_frozen_process_wakes_only_on_thaw() {
+    let World {
+        dev,
+        mut sm,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Freeze svc, send a oneway call, then block svc reading in a thread.
+    assert_eq!(sm.freeze_pid(2, 1, 0), Ok(0));
+    let ow = client.call(client_handle, ECHO, TF_ONE_WAY, b"wake-on-thaw", &[]);
+    assert_eq!(client.drain(&[ow]), [Return::TransactionPendingFrozen]);
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done2 = done.clone();
+    let reader = std::thread::spawn(move || {
+        let rs = svc.talk(&[], true, false).unwrap();
+        done2.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (_, got, _) = only_delivery(&mut svc, &rs);
+        got.data
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(
+        !done.load(std::sync::atomic::Ordering::SeqCst),
+        "frozen process must not wake before thaw"
+    );
+
+    let _ = &dev;
+    assert_eq!(sm.freeze_pid(2, 0, 0), Ok(0));
+    assert_eq!(reader.join().unwrap(), b"wake-on-thaw");
+}
+
+#[test]
+fn scatter_gather_copies_nested_buffers_and_translates_fda() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Client installs 3 files: two for the FDA inside the child buffer, one regular FD.
+    let fda_fd0 = client.host.install_file("fda-zero".into()).unwrap();
+    let fda_fd1 = client.host.install_file("fda-one".into()).unwrap();
+    let plain_fd = client.host.install_file("plain-file".into()).unwrap();
+
+    // Child buffer (16 bytes): [magic(4), fda_fd0(4), fda_fd1(4), tail(4)]
+    let mut child_bytes = Vec::new();
+    child_bytes.extend_from_slice(b"CHD!");
+    child_bytes.extend_from_slice(&fda_fd0.to_le_bytes());
+    child_bytes.extend_from_slice(&fda_fd1.to_le_bytes());
+    child_bytes.extend_from_slice(b"END!");
+    let child_src = client.put(&child_bytes);
+
+    // Parent buffer (24 bytes): [header(8), placeholder ptr(8), footer(8)]
+    let mut parent_bytes = Vec::new();
+    parent_bytes.extend_from_slice(b"PARENT00");
+    parent_bytes.extend_from_slice(&0xdead_beef_u64.to_le_bytes());
+    parent_bytes.extend_from_slice(b"FOOTER00");
+    let parent_src = client.put(&parent_bytes);
+
+    // Parcel with 5 objects: Binder, parent PTR, child PTR (parent=1, off=8),
+    // FDA (parent=2, off=4, num_fds=2), and a regular FD.
+    let objs = [
+        (0, binder(0x7000, FLAT_BINDER_FLAG_ACCEPTS_FDS)),
+        (
+            24,
+            Object::Buffer {
+                flags: 0,
+                buffer: parent_src,
+                length: 24,
+                parent: 0,
+                parent_offset: 0,
+            },
+        ),
+        (
+            64,
+            Object::Buffer {
+                flags: BINDER_BUFFER_FLAG_HAS_PARENT,
+                buffer: child_src,
+                length: 16,
+                parent: 1,
+                parent_offset: 8,
+            },
+        ),
+        (
+            104,
+            Object::FdArray {
+                num_fds: 2,
+                parent: 2,
+                parent_offset: 4,
+            },
+        ),
+        (
+            136,
+            Object::Fd {
+                fd: plain_fd,
+                cookie: 0x55,
+            },
+        ),
+    ];
+
+    let call = client.call_sg(client_handle, ECHO, TF_ACCEPT_FDS, b"", &objs, 40);
+    assert!(client.talk(&[call], false, true).is_ok());
+
+    let rs = svc.drain(&[]);
+    let (reply, got, _) = only_delivery(&mut svc, &rs);
+    assert!(!reply);
+    assert_eq!(got.objects.len(), 5);
+
+    // Object 0: binder translated to a handle in svc.
+    assert!(matches!(got.objects[0], Object::Handle { weak: false, .. }));
+
+    // Object 1: parent PTR rewritten into svc's receive area.
+    let Object::Buffer {
+        buffer: recv_parent_addr,
+        length: 24,
+        ..
+    } = got.objects[1]
+    else {
+        panic!("expected parent buffer object: {:?}", got.objects[1]);
+    };
+    let area_start = svc.region + AREA_AT;
+    let area_end = area_start + AREA_LEN as u64;
+    assert!((area_start..area_end).contains(&recv_parent_addr));
+
+    // Object 2: child PTR rewritten into svc's receive area, and parent offset 8 fixed up.
+    let Object::Buffer {
+        buffer: recv_child_addr,
+        length: 16,
+        ..
+    } = got.objects[2]
+    else {
+        panic!("expected child buffer object: {:?}", got.objects[2]);
+    };
+    assert!((area_start..area_end).contains(&recv_child_addr));
+
+    let recv_parent = svc.get(recv_parent_addr, 24);
+    assert_eq!(&recv_parent[..8], b"PARENT00");
+    assert_eq!(
+        u64::from_le_bytes(recv_parent[8..16].try_into().unwrap()),
+        recv_child_addr
+    );
+    assert_eq!(&recv_parent[16..24], b"FOOTER00");
+
+    // Object 3: FDA patched child buffer offset 4 with two newly installed fds.
+    let recv_child = svc.get(recv_child_addr, 16);
+    assert_eq!(&recv_child[..4], b"CHD!");
+    let got_fd0 = u32::from_le_bytes(recv_child[4..8].try_into().unwrap());
+    let got_fd1 = u32::from_le_bytes(recv_child[8..12].try_into().unwrap());
+    assert_eq!(&recv_child[12..16], b"END!");
+    assert_eq!(
+        svc.host.files.get(&got_fd0).map(String::as_str),
+        Some("fda-zero")
+    );
+    assert_eq!(
+        svc.host.files.get(&got_fd1).map(String::as_str),
+        Some("fda-one")
+    );
+
+    // Object 4: regular FD installed too.
+    let Object::Fd {
+        fd: got_plain,
+        cookie: 0x55,
+    } = got.objects[4]
+    else {
+        panic!("expected plain fd object: {:?}", got.objects[4]);
+    };
+    assert_eq!(
+        svc.host.files.get(&got_plain).map(String::as_str),
+        Some("plain-file")
+    );
+
+    // Reply back using BC_REPLY_SG with a buffer + FDA (allowed by TF_ACCEPT_FDS).
+    let reply_fd = svc.host.install_file("reply-fda".into()).unwrap();
+    let mut rbuf = Vec::new();
+    rbuf.extend_from_slice(b"RPLY");
+    rbuf.extend_from_slice(&reply_fd.to_le_bytes());
+    let rbuf_src = svc.put(&rbuf);
+    let reply_objs = [
+        (
+            0,
+            Object::Buffer {
+                flags: 0,
+                buffer: rbuf_src,
+                length: 8,
+                parent: 0,
+                parent_offset: 0,
+            },
+        ),
+        (
+            40,
+            Object::FdArray {
+                num_fds: 1,
+                parent: 0,
+                parent_offset: 4,
+            },
+        ),
+    ];
+    let rep = svc.reply_sg(b"", &reply_objs, 8);
+    let rs = svc.drain(&[Command::FreeBuffer(got.tr.buffer), rep]);
+    assert!(rs.contains(&Return::TransactionComplete), "{rs:?}");
+
+    let rs = client.drain(&[]);
+    let (is_reply, got_reply, _) = only_delivery(&mut client, &rs);
+    assert!(is_reply);
+    let Object::Buffer {
+        buffer: client_rbuf_addr,
+        length: 8,
+        ..
+    } = got_reply.objects[0]
+    else {
+        panic!("expected reply buffer object: {:?}", got_reply.objects);
+    };
+    let recv_rbuf = client.get(client_rbuf_addr, 8);
+    assert_eq!(&recv_rbuf[..4], b"RPLY");
+    let recv_rfd = u32::from_le_bytes(recv_rbuf[4..8].try_into().unwrap());
+    assert_eq!(
+        client.host.files.get(&recv_rfd).map(String::as_str),
+        Some("reply-fda")
+    );
+    client.drain(&[Command::FreeBuffer(got_reply.tr.buffer)]);
+}
+
+#[test]
+fn scatter_gather_fda_rejected_when_target_disallows_fds() {
+    let dev = Arc::new(Device::<String>::new());
+    let mem: Mem = Arc::new(Mutex::new(vec![0; 4 * REGION as usize]));
+    let mut sm = P::new(&dev, &mem, 1);
+    let mut svc = P::new(&dev, &mem, 2);
+    let mut client = P::new(&dev, &mem, 3);
+
+    // Context manager registered WITHOUT FLAT_BINDER_FLAG_ACCEPTS_FDS.
+    let ctx = FlatBinderObject::default().to_vec();
+    assert_eq!(sm.ioctl(BINDER_SET_CONTEXT_MGR_EXT, &ctx).0, Ok(0));
+
+    // Register svc node WITHOUT FLAT_BINDER_FLAG_ACCEPTS_FDS.
+    let add = svc.call(0, ADD_SERVICE, 0, b"nofds\0", &[(8, binder(NODE, 0))]);
+    assert!(svc.talk(&[add], false, true).is_ok());
+    let rs = sm.drain(&[]);
+    let (_, got, _) = only_delivery(&mut sm, &rs);
+    let Object::Handle { handle: h_svc, .. } = got.objects[0] else {
+        panic!("expected handle");
+    };
+    let rep = sm.reply(b"", &[]);
+    sm.drain(&[
+        Command::IncRefs(h_svc),
+        Command::Acquire(h_svc),
+        Command::FreeBuffer(got.tr.buffer),
+        rep,
+    ]);
+    svc.drain(&[]);
+
+    // Client looks up svc.
+    let get = client.call(0, GET_SERVICE, 0, b"nofds\0", &[]);
+    assert!(client.talk(&[get], false, true).is_ok());
+    let rs = sm.drain(&[]);
+    let (_, got, _) = only_delivery(&mut sm, &rs);
+    let rep = sm.reply(b"", &[(0, handle(h_svc))]);
+    sm.drain(&[Command::FreeBuffer(got.tr.buffer), rep]);
+    let rs = client.drain(&[]);
+    let (_, got, _) = only_delivery(&mut client, &rs);
+    let Object::Handle {
+        handle: client_handle,
+        ..
+    } = got.objects[0]
+    else {
+        panic!("expected handle");
+    };
+    client.drain(&[Command::FreeBuffer(got.tr.buffer)]);
+
+    // Sending an FDA to a node without ACCEPTS_FDS fails with BR_FAILED_REPLY (-EPERM).
+    let fd = client.host.install_file("secret".into()).unwrap();
+    let src = client.put(&fd.to_le_bytes());
+    let objs = [
+        (
+            0,
+            Object::Buffer {
+                flags: 0,
+                buffer: src,
+                length: 4,
+                parent: 0,
+                parent_offset: 0,
+            },
+        ),
+        (
+            40,
+            Object::FdArray {
+                num_fds: 1,
+                parent: 0,
+                parent_offset: 0,
+            },
+        ),
+    ];
+    let bad = client.call_sg(client_handle, ECHO, 0, b"", &objs, 8);
+    assert_eq!(client.drain(&[bad]), [Return::FailedReply]);
+    let (_, out) = client.ioctl(BINDER_GET_EXTENDED_ERROR, &[0; 12]);
+    let ext = ExtendedError::decode(&out);
+    assert_eq!(
+        (ext.command, ext.param),
+        (BC_TRANSACTION_SG, -(anzu_abi::errno::EPERM as i32))
+    );
+
+    // Oversized buffers_size fails cleanly instead of panicking.
+    let huge_objs = [(
+        0,
+        Object::Buffer {
+            flags: 0,
+            buffer: src,
+            length: 4,
+            parent: 0,
+            parent_offset: 0,
+        },
+    )];
+    let huge = client.call_sg(client_handle, ECHO, 0, b"", &huge_objs, 1 << 40);
+    assert_eq!(client.drain(&[huge]), [Return::FailedReply]);
 }
