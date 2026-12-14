@@ -175,13 +175,14 @@ fn translate(args: &[String]) -> Result<(), String> {
 fn report(path: &Path, bytes: usize, t: &anzu_translate::Translation) {
     let s = &t.scan;
     let rewritten = t.stats.svc + t.stats.tpidr_reads + t.stats.tpidr_writes;
-    let left = s.mapped_data + s.literal + s.unknown;
+    let left = s.metadata + s.mapped_data + s.literal + s.unknown;
     let first = s
         .first_distance
         .map_or_else(|| "-".to_owned(), |n| n.to_string());
     println!(
-        "{} bytes={bytes} rewritten={rewritten} left={left} mapped_data={} literal={} unknown={} first_distance={first} max_distance={}",
+        "{} bytes={bytes} rewritten={rewritten} left={left} metadata={} mapped_data={} literal={} unknown={} first_distance={first} max_distance={}",
         path.display(),
+        s.metadata,
         s.mapped_data,
         s.literal,
         s.unknown,

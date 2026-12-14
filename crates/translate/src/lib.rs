@@ -240,6 +240,7 @@ fn vm_prot(flags: u32) -> u32 {
 /// Counts only words that would otherwise have been rewritten.
 #[derive(Default)]
 pub struct Scan {
+    pub metadata: u64,
     pub mapped_data: u64,
     pub literal: u64,
     pub unknown: u64,
@@ -424,12 +425,57 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             code.push((section.address(), section.size()));
         }
     }
+    let mut scan = Scan::default();
     if code.is_empty() {
-        code = loads
-            .iter()
-            .filter(|l| l.flags & elf::PF_X.0 != 0)
-            .map(|l| (l.vaddr, l.filesz))
-            .collect();
+        // With no section table, an RX load can also contain the ELF
+        // header, program headers and non-code segments. Subtract their
+        // file ranges before decoding even the literal references.
+        let phoff = header.e_phoff(endian);
+        let mut reserved = vec![
+            (0, 64),
+            (
+                phoff,
+                phoff + u64::from(header.e_phnum(endian)) * PHENT as u64,
+            ),
+        ];
+        for ph in file.elf_program_headers() {
+            if matches!(
+                ph.p_type(endian),
+                elf::PT_DYNAMIC
+                    | elf::PT_INTERP
+                    | elf::PT_NOTE
+                    | elf::PT_TLS
+                    | elf::PT_GNU_PROPERTY
+                    | elf::PT_GNU_EH_FRAME
+            ) {
+                let off = ph.p_offset(endian);
+                reserved.push((off, off.saturating_add(ph.p_filesz(endian))));
+            }
+        }
+        reserved.sort_unstable();
+        for l in loads.iter().filter(|l| l.flags & elf::PF_X.0 != 0) {
+            let end = l.offset + l.filesz;
+            let mut at = l.offset;
+            for &(lo, hi) in &reserved {
+                if hi <= at || lo >= end || lo == hi {
+                    continue;
+                }
+                if lo > at {
+                    code.push((l.vaddr + (at - l.offset), lo - at));
+                }
+                let start = lo.max(at).next_multiple_of(4);
+                at = hi.min(end);
+                for pos in (start..at).step_by(4) {
+                    if let Some(bytes) = data.get(pos as usize..pos as usize + 4) {
+                        scan.metadata +=
+                            u64::from(candidate(u32::from_le_bytes(bytes.try_into().unwrap())));
+                    }
+                }
+            }
+            if at < end {
+                code.push((l.vaddr + (at - l.offset), end - at));
+            }
+        }
     }
 
     let fips_module = {
@@ -472,7 +518,6 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         guest.segments.push((l, bytes));
     }
 
-    let mut scan = Scan::default();
     let code = instructions(&file, &mut guest, code, &mut scan);
 
     // Generate stubs in two passes: count first, so the slots' address is
@@ -1166,6 +1211,7 @@ mod tests {
         f[0x58..0x5c].copy_from_slice(&CODE[1].to_le_bytes());
         let t = translate(&f, TpMode::Stub).unwrap();
         assert_eq!(t.stats.svc, 1);
+        assert_eq!(t.scan.metadata, 1);
         assert_eq!(&t.elf[0x58..0x60], &f[0x58..0x60]);
     }
 
