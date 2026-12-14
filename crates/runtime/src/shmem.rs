@@ -162,7 +162,7 @@ impl<B: ShmemBacking> Memfd<B> {
     /// - Without `MFD_ALLOW_SEALING`, initializes `F_SEAL_SEAL` so subsequent
     ///   `F_ADD_SEALS` fails with `EPERM`.
     /// - With `MFD_NOEXEC_SEAL`, marks the file non-executable and sets `F_SEAL_EXEC`
-    ///   (plus `F_SEAL_SEAL` unless `MFD_ALLOW_SEALING` is also set).
+    ///   (implying `MFD_ALLOW_SEALING`, so further seals may still be added).
     pub fn create(
         name: &str,
         flags: u32,
@@ -183,8 +183,10 @@ impl<B: ShmemBacking> Memfd<B> {
         }
 
         let cloexec = (flags & MFD_CLOEXEC) != 0;
-        let allow_sealing = (flags & MFD_ALLOW_SEALING) != 0;
         let noexec_seal = (flags & MFD_NOEXEC_SEAL) != 0;
+        // On Linux (Documentation/userspace-api/mfd_noexec.rst), MFD_NOEXEC_SEAL
+        // implies MFD_ALLOW_SEALING so callers can still add further seals.
+        let allow_sealing = (flags & MFD_ALLOW_SEALING) != 0 || noexec_seal;
 
         let mut seals = 0u32;
         if !allow_sealing {
@@ -799,7 +801,8 @@ mod tests {
         // Without MFD_ALLOW_SEALING, F_SEAL_SEAL is pre-applied.
         assert_eq!(m.get_seals(), F_SEAL_SEAL);
 
-        // MFD_NOEXEC_SEAL without MFD_ALLOW_SEALING sets F_SEAL_EXEC | F_SEAL_SEAL and blocks PROT_EXEC.
+        // MFD_NOEXEC_SEAL implies MFD_ALLOW_SEALING on Linux: starts with only F_SEAL_EXEC,
+        // blocks PROT_EXEC, and still allows adding further seals (including F_SEAL_SEAL).
         let (mut noexec, _) = Memfd::create(
             "parcel",
             MFD_NOEXEC_SEAL,
@@ -809,10 +812,13 @@ mod tests {
         .unwrap();
         assert_eq!(noexec.maps_name(), "/memfd:parcel (deleted)");
         assert!(!noexec.is_executable());
-        assert_eq!(noexec.get_seals(), F_SEAL_EXEC | F_SEAL_SEAL);
+        assert_eq!(noexec.get_seals(), F_SEAL_EXEC);
         assert_eq!(noexec.mmap(PROT_READ | PROT_EXEC, true), Err(EPERM));
         assert_eq!(noexec.set_executable(true), Err(EPERM));
-        assert_eq!(noexec.add_seals(F_SEAL_WRITE), Err(EPERM));
+        noexec.add_seals(F_SEAL_WRITE).unwrap();
+        assert_eq!(noexec.get_seals(), F_SEAL_EXEC | F_SEAL_WRITE);
+        noexec.add_seals(F_SEAL_SEAL).unwrap();
+        assert_eq!(noexec.add_seals(F_SEAL_GROW), Err(EPERM));
 
         // MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING sets only F_SEAL_EXEC, allowing further seals.
         let (mut noexec_sealable, _) = Memfd::create(
