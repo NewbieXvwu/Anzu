@@ -757,12 +757,18 @@ impl<F> Device<F> {
                         }
                     }
                 }
-                if nonblock {
-                    return Err(Error::Again);
-                }
                 let ts = st.threads.get_mut(&thread).ok_or(Error::Invalid)?;
-                if std::mem::take(&mut ts.interrupted) {
-                    return Err(Error::Interrupted);
+                if nonblock || std::mem::take(&mut ts.interrupted) {
+                    // The broker keeps Wait active until delivery. Its ExitLooper
+                    // withdraws that offer without clearing looper membership.
+                    if !ts.closed {
+                        st.thread_frame(thread, ToBroker::ExitLooper, Vec::new())?;
+                    }
+                    return Err(if nonblock {
+                        Error::Again
+                    } else {
+                        Error::Interrupted
+                    });
                 }
                 st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
             }
