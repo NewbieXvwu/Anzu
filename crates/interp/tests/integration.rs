@@ -533,20 +533,28 @@ fn pauth_data_processing_pac_aut_xpac_and_pacga() {
         );
     }
 
-    // Both XPACI and XPACD sign-extend bit 55 across bits 63:47 on Darwin (TBID0 = TBID1 = 0).
+    // Darwin uses TBI0 = 1, TBID0 = 1, TBI1 = 0: XPACI strips 63:47 for both
+    // halves, while XPACD preserves 63:56 when bit 55 == 0 and fills 63:47 when
+    // bit 55 == 1. Also check the exact vectors captured on macOS runners.
     let mut cpu = Interpreter::new(0x1000, 0x2000);
     cpu.x_mut()[0] = 0xAB12_3456_789A_BCDE; // bit 55 = 0, top byte = 0xAB
     cpu.x_mut()[1] = 0xAB92_3456_789A_BCDE; // bit 55 = 1, top byte = 0xAB
     cpu.x_mut()[2] = 0xAB12_3456_789A_BCDE; // bit 55 = 0, top byte = 0xAB
     cpu.x_mut()[3] = 0xAB92_3456_789A_BCDE; // bit 55 = 1, top byte = 0xAB
+    cpu.x_mut()[4] = 0x4450_F636_0D2B_CD25; // macOS CI vector (bit 55 = 0)
+    cpu.x_mut()[5] = 0xF388_6E69_DF54_8368; // macOS CI vector (bit 55 = 1)
     assert_eq!(cpu.step_insn(0xDAC1_43E0, &mut mem, &mut sysregs), None); // xpaci x0
     assert_eq!(cpu.step_insn(0xDAC1_43E1, &mut mem, &mut sysregs), None); // xpaci x1
     assert_eq!(cpu.step_insn(0xDAC1_47E2, &mut mem, &mut sysregs), None); // xpacd x2
     assert_eq!(cpu.step_insn(0xDAC1_47E3, &mut mem, &mut sysregs), None); // xpacd x3
+    assert_eq!(cpu.step_insn(0xDAC1_47E4, &mut mem, &mut sysregs), None); // xpacd x4
+    assert_eq!(cpu.step_insn(0xDAC1_47E5, &mut mem, &mut sysregs), None); // xpacd x5
     assert_eq!(cpu.x()[0], 0x0000_3456_789A_BCDE);
     assert_eq!(cpu.x()[1], 0xFFFF_B456_789A_BCDE);
-    assert_eq!(cpu.x()[2], 0x0000_3456_789A_BCDE);
+    assert_eq!(cpu.x()[2], 0xAB00_3456_789A_BCDE);
     assert_eq!(cpu.x()[3], 0xFFFF_B456_789A_BCDE);
+    assert_eq!(cpu.x()[4], 0x4400_7636_0D2B_CD25);
+    assert_eq!(cpu.x()[5], 0xFFFF_EE69_DF54_8368);
 
     // PACGA writes 0 (preserving the architectural zero low 32 bits).
     let mut cpu = Interpreter::new(0x1000, 0x2000);

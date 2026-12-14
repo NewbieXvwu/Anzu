@@ -384,13 +384,20 @@ pub(crate) fn reg_field(instr: u32, lsb: u32) -> usize {
 }
 
 /// Architectural `Strip(addr, data)` (`FEAT_PAuth`) for Apple Silicon macOS
-/// (`T0SZ = T1SZ = 17` -> 47-bit VA, `TBID0 = TBID1 = 0`, verified on
-/// `macos-15` and `macos-26` CI): sign-extend bit 55 across `63:47` for both
-/// instruction (`XPACI`, `XPACLRI`) and data (`XPACD`) pointers.
+/// (`T0SZ = T1SZ = 17` -> 47-bit VA, `TBI0 = 1, TBID0 = 1, TBI1 = 0`, verified
+/// against both TTBR0 and TTBR1 `XPACD` outputs on `macos-15` and `macos-26` CI):
+/// - `data == true` with bit 55 == 0 (TTBR0 data pointer): TBI applies, so bits
+///   `63:56` are preserved and bits `55:47` are cleared.
+/// - Otherwise (`XPACI`/`XPACLRI` because `TBID0 = 1`, or bit 55 == 1 because
+///   `TBI1 = 0`): TBI is inactive and bit 55 is sign-extended across `63:47`.
 #[inline]
-pub(crate) const fn strip_pac(addr: u64) -> u64 {
+pub(crate) const fn strip_pac(addr: u64, data: bool) -> u64 {
+    let neg = (addr >> 55) & 1 != 0;
+    if data && !neg {
+        return addr & 0xff00_7fff_ffff_ffff;
+    }
     let base = addr & 0x0000_7fff_ffff_ffff;
-    if (addr >> 55) & 1 != 0 {
+    if neg {
         base | 0xffff_8000_0000_0000
     } else {
         base
