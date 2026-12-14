@@ -1403,3 +1403,34 @@ fn held_oneway_keeps_its_own_payload_when_another_node_overtakes_it() {
     let rs = svc.drain(&[Command::FreeBuffer(first.buffer)]);
     check(&mut svc, &rs, NODE, b"held");
 }
+
+#[test]
+fn looper_requests_a_worker_on_plain_reply_completion() {
+    let World {
+        mut client,
+        mut svc,
+        client_handle,
+        ..
+    } = world();
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    client.drain(&[call]);
+    let rs = svc.talk(&[], true, true).unwrap();
+    assert!(matches!(
+        rs.as_slice(),
+        [Return::Noop, Return::Transaction(_)]
+    ));
+    assert_eq!(
+        svc.ioctl(BINDER_SET_MAX_THREADS, &1u32.to_le_bytes()).0,
+        Ok(0)
+    );
+    let reply = svc.reply(b"", &[]);
+    assert_eq!(
+        svc.talk(&[reply], true, true).unwrap(),
+        [Return::SpawnLooper, Return::TransactionComplete]
+    );
+    let rs = client.talk(&[], true, true).unwrap();
+    assert!(matches!(
+        rs.as_slice(),
+        [Return::Noop, Return::TransactionComplete, Return::Reply(_)]
+    ));
+}
