@@ -1,0 +1,97 @@
+# Processes and threads
+
+Every guest process and thread of one Android system lives inside one host
+process, on macOS and on iOS alike, since iOS gives an app neither `fork` nor
+a second process. Threads and per-thread state are implemented; per-process
+state, `fork` and in-process `execve` follow in the order below. Until then a
+guest `fork` on macOS is a host `fork`, and guest descriptors are host
+descriptors.
+
+## Costs
+
+- One crash in the runtime takes the whole Android system down.
+- All guest processes share one address space, so there is no memory
+  isolation between them: Android's app sandbox does not hold.
+
+## Model
+
+| Guest | Host |
+| --- | --- |
+| process | a `Process` in the runtime: pid, parent, credentials, working directory, descriptor table, signal actions, its mappings, its binder processes |
+| thread | a host thread running a `Task`: tid, signal mask and pending signals, alternate stack, thread pointer, whether it is in runtime code |
+| pid and tid | numbers the runtime hands out |
+| memory | one address space; each `Process` owns the ranges it mapped, and they go when it exits |
+
+## Threads
+
+The system-call entry and the host signal handler find the current `Task`
+through a host TSD key ([loader](loader.md#signals-and-processes-m2)).
+`clone(CLONE_THREAD)` starts a host thread at the child stack with the new
+thread pointer, the caller's signal mask and no alternate stack, honouring
+`CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`. The
+first thread's tid is the pid; later tids start at 100000, above every Darwin
+pid. `exit` ends one thread, on host stack so that its guest stack is free
+once its tid word reads zero; the process ends with its last thread.
+`exit_group` ends every thread.
+
+Asynchronous host signals reach only the first thread. A signal for another
+thread is queued in its `Task`, and the thread is woken with Darwin's
+`SIGINFO`, which Linux lacks.
+
+The futex table (#35) and wait queues (`crates/runtime`, #55) are shared by all processes and
+keyed by address, since every guest address means the same memory
+everywhere.
+
+## Processes without `fork`
+
+`clone` without `CLONE_VM` works the way Android uses it, followed by
+`execve`:
+
+1. The parent's threads stop. The child runs as a new `Process` on the
+   calling thread's stack, with a copy of the descriptor table.
+2. The parent's private writable mappings are made read-only. The first
+   write to a page saves its contents, then makes it writable again.
+3. When the child calls `execve`, or exits before it, every saved page is
+   put back, the parent's protections are restored and the parent resumes,
+   with the child's pid as the result. The child continues in its new image.
+
+Shared mappings (`MAP_SHARED` files, ashmem and memfd regions, binder
+buffers, the mapped boot image) are not protected or saved: the child's
+writes to them are real and stay, as with a real `fork`. While the parent is
+stopped, other processes keep running; they see its shared mappings as the
+child leaves them and none of the child's private writes, and a binder call
+to the parent waits until it resumes.
+
+This keeps bionic's `fork` intact, including the atfork handlers and the
+cached pid it writes in the child. A child that keeps running without
+`execve` cannot work this way. In Android that is zygote, which is replaced
+instead: the zygote stand-in (M5) starts each app as a new process whose ART
+VM shares the mapped boot image, as the [architecture](architecture.md)
+describes. `vfork` and `posix_spawn` take the same path without the write
+tracking.
+
+## `execve`
+
+In-process `execve` unmaps the calling `Process`'s mappings, ends its other
+threads, closes close-on-exec descriptors, resets handled signals, then loads
+the new program and its interpreter as the runtime loads the first one. The
+pid stays.
+
+## Descriptors and binder
+
+Each `Process` maps guest descriptors to open files, so two processes can
+both have descriptor 3. An open file is a host descriptor or a runtime
+object (binder, eventfd, epoll, a pipe end). There is one binder `Device` per
+device file for the whole host process, and binder's thread ids are the
+runtime's tids.
+
+## Order
+
+1. Per-thread state (done).
+2. Guest threads (done; the futex wake at thread exit comes with #35).
+3. Per-process descriptor table, credentials and working directory, and a
+   record of each process's mappings.
+4. In-process `execve`, then `clone` without `CLONE_VM` and `wait4` on
+   runtime pids; host `fork` and host `execve` leave the runtime.
+5. The image's `servicemanager` and a client in one host process, over
+   binder, with `epoll` wired to binder.
