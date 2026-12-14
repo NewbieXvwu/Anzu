@@ -5,7 +5,7 @@ precedence.
 
 Anzu runs unmodified Android on stock iOS: a Rust runtime provides the Linux
 system-call interface, Android's native code is translated ahead of time into
-signed Mach-O, and ART runs natively. Read before changing anything:
+signed Mach-O, ART included. Read before changing anything:
 
 - [README.md](README.md) for the goal and status;
 - [docs/architecture.md](docs/architecture.md) for layers and contracts;

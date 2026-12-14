@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 
 use super::signal::TaskSignals;
+use crate::attrs::ProcessAttrs;
 use crate::cpu::CpuModel;
 use crate::cred::Creds;
 use crate::fdtable::FdTable;
@@ -52,6 +53,7 @@ pub(super) struct Process {
     stop_gen: AtomicU64,
     pub files: Mutex<FdTable<Arc<super::files::File>>>,
     pub creds: Mutex<Creds>,
+    pub attrs: Mutex<ProcessAttrs>,
     pub fs: Mutex<Option<super::fs::Fs>>,
     pub maps: Mutex<Maps>,
     /// userfaultfd registrations of this process's memory. A fork child
@@ -59,6 +61,17 @@ pub(super) struct Process {
     pub uffd: super::uffd::Mm,
     pub signals: super::signal::ProcessSignals,
     pub cpu: Mutex<Option<Arc<CpuModel>>>,
+    /// What the running program was started with.
+    pub exec: Mutex<Exec>,
+}
+
+/// What `/proc/self` reports about the running program.
+#[derive(Clone, Default)]
+pub(super) struct Exec {
+    /// The arguments, each ended by a NUL, as `/proc/self/cmdline` shows.
+    pub cmdline: Vec<u8>,
+    /// The initial stack pointer, `/proc/self/stat`'s `startstack`.
+    pub start_stack: u64,
 }
 
 impl Process {
@@ -79,10 +92,12 @@ impl Process {
             stop_gen: AtomicU64::new(0),
             files: Mutex::new(FdTable::default()),
             creds: Mutex::new(Creds::new(0, 0)),
+            attrs: Mutex::new(ProcessAttrs::new()),
             fs: Mutex::new(None),
             maps: Mutex::new(Maps::new()),
             uffd: Default::default(),
             signals: Default::default(),
+            exec: Mutex::new(Exec::default()),
             cpu: Mutex::new(None),
         }
     }
@@ -99,9 +114,11 @@ impl Process {
         *p.parent.lock().unwrap() = Arc::downgrade(parent);
         *p.files.lock().unwrap() = parent.files.lock().unwrap().clone();
         *p.creds.lock().unwrap() = parent.creds.lock().unwrap().clone();
+        *p.attrs.lock().unwrap() = parent.attrs.lock().unwrap().fork_clone();
         *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
         *p.maps.lock().unwrap() = parent.maps.lock().unwrap().clone();
         p.signals.copy_from(&parent.signals);
+        *p.exec.lock().unwrap() = parent.exec.lock().unwrap().clone();
         *p.cpu.lock().unwrap() = parent.cpu.lock().unwrap().clone();
         let p = Arc::new(p);
         PROCESSES.lock().unwrap().insert(pid, Arc::downgrade(&p));
@@ -140,6 +157,11 @@ impl Process {
     /// Undoes [`Process::add_starting`] for a thread that was not created.
     pub fn remove_starting(&self) {
         self.starting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// The number of live guest threads.
+    pub fn thread_count(&self) -> usize {
+        self.threads.lock().unwrap().len()
     }
 
     /// Calls `f` with one live thread of this process, its first if it
