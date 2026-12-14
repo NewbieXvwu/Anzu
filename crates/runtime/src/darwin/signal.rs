@@ -346,7 +346,10 @@ fn prepare(
     info: &SigInfo,
     saved_mask: u64,
 ) -> (u64, [u8; FRAME_SIZE], Context) {
-    let (addrs, stack, handler) = thread().deliver(actions(), ctx, s, saved_mask);
+    // The handler inherits the active mask. Only sigreturn restores the
+    // pre-suspend mask written into the frame below.
+    let active = thread().mask;
+    let (addrs, stack, handler) = thread().deliver(actions(), ctx, s, active);
     let fault = if SYNCHRONOUS & bit(s) != 0 {
         u64::from_le_bytes(info[16..24].try_into().unwrap())
     } else {
