@@ -202,6 +202,14 @@ impl Maps {
         self.regions.clear();
     }
 
+    /// Whether `start..start + len` is mapped throughout, as `msync` and
+    /// `mincore` require.
+    pub fn covers(&self, start: u64, len: u64) -> bool {
+        start
+            .checked_add(len)
+            .is_some_and(|end| self.covered(start, end))
+    }
+
     /// Whether `start..end` is mapped throughout.
     fn covered(&self, start: u64, end: u64) -> bool {
         let mut at = start;
@@ -371,6 +379,19 @@ mod tests {
         );
         assert!(m.protect(11 * P, P, RW));
         assert_eq!(layout(&m), [(10, 12, RW), (13, 14, RW)]);
+    }
+
+    #[test]
+    fn covers_needs_every_page() {
+        let mut m = Maps::new();
+        m.map(0x10000, 0x8000, anon(PROT_READ));
+        m.map(0x18000, 0x4000, anon(PROT_READ | PROT_WRITE));
+        assert!(m.covers(0x10000, 0xc000));
+        assert!(m.covers(0x14000, 0x4000));
+        assert!(!m.covers(0xc000, 0x8000));
+        assert!(!m.covers(0x18000, 0x8000));
+        assert!(!m.covers(0x20000, 0x4000));
+        assert!(!m.covers(u64::MAX - 0x3fff, 0x8000));
     }
 
     #[test]

@@ -196,6 +196,39 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
     }
 }
 
+/// `msync`: `ENOMEM` when part of the range is not the guest's, which
+/// ART's low-memory allocator relies on to find free pages; the host
+/// writes shared file pages back.
+fn msync(addr: u64, len: u64, flags: u64) -> i64 {
+    const ASYNC: u64 = 1;
+    const INVALIDATE: u64 = 2;
+    const SYNC: u64 = 4;
+    if flags & !(ASYNC | INVALIDATE | SYNC) != 0
+        || flags & ASYNC != 0 && flags & SYNC != 0
+        || !addr.is_multiple_of(0x4000)
+    {
+        return -EINVAL;
+    }
+    let len = vm::pages(len);
+    if len == 0 {
+        return 0;
+    }
+    let maps = vm::maps();
+    if !maps.covers(addr, len) {
+        return -ENOMEM;
+    }
+    let mut host = if flags & SYNC != 0 {
+        libc::MS_SYNC
+    } else {
+        libc::MS_ASYNC
+    };
+    if flags & INVALIDATE != 0 {
+        host |= libc::MS_INVALIDATE;
+    }
+    // SAFETY: the range is the guest's own mapping.
+    ret(unsafe { libc::msync(addr as *mut _, len as usize, host) }.into())
+}
+
 fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
     const MAYMOVE: u64 = 1;
     const FIXED: u64 = 2;
@@ -634,6 +667,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 }
                 r
             }
+            nr::MSYNC => msync(a[0], a[1], a[2]),
             nr::MADVISE => 0,
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
