@@ -59,7 +59,8 @@ jobs:
         run: |
           tools/fetch-system-image.py --source aosp --apex com.android.runtime \
             --only system/bin --only system/lib64 \
-            --only system/apex/com.android.runtime.apex --out work/images/dev
+            --only system/apex/com.android.runtime.apex \
+            --only system/etc/selinux/plat_service_contexts --out work/images/dev
           tests/guest/mini-root.sh work/images/dev/rootfs work/mini-root
 
   qemu:
