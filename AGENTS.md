@@ -50,8 +50,8 @@ host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
 the Linux jobs. Pull requests and `main` run macOS 26; macOS 15 runs once a
 day on a schedule. A newer push to a pull request or to `main` cancels its
-older runs, and a pull request that changes only documentation or templates skips the
-macOS jobs.
+older runs, and a pull request that changes only documentation or templates
+skips the macOS jobs.
 
 `rust-toolchain.toml` pins the Rust version; moving to a
 new stable release is a one-line pull request that also raises
@@ -137,8 +137,9 @@ scope.
   `Closes #<issue>` and names the agent as in its claim, since agents may
   post from the owner's account. Open it as a draft as soon as the first commit is
   pushed, as in [Showing progress](#showing-progress), and mark it ready
-  when CI is green. A failure from an outside service (a 503 from
-  googlesource, a runner outage) is re-run, not worked around.
+  when the work is done and the checks in [Build and test](#build-and-test)
+  pass locally. A failure from an outside service (a 503 from googlesource,
+  a runner outage) is re-run, not worked around.
 - **Scope.** Change what the issue names. Before editing, look at the open
   pull requests for the same files. A change outside the issue's files, or a
   file another open pull request also changes, is listed in the pull request
@@ -181,6 +182,11 @@ loop in a lane the owner gives it.
   comments, branch names and the pull request's `Agent:` line.
 - **Review first.** Before starting new work, it answers review comments and
   fixes failing CI on its own open pull requests.
+- **Don't wait on CI.** Once it has pushed and reported the pull request's
+  number, it does not poll or wait for CI: it moves to its next issue, or
+  ends its run. When CI fails or a review asks for changes, the reviewer
+  comments on the pull request, and the agent handles it in its next run, as
+  in Review first.
 - **Two at most.** It has at most two open pull requests at a time.
 - **Next issue.** It takes the lowest-numbered issue in its lane that is
   unclaimed and whose dependencies have merged.
