@@ -13,9 +13,9 @@ use anzu_image::{Image, MappedSegment, PT_LOAD, ProgramHeader, prot, slot};
 
 /// The output directory of `anzu translate --tree`.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
-/// What every slot segment holds: syscall entry, TSD offset, and emulated
-/// system-register values (`CTR_EL0`, `MIDR_EL1`, `ID_AA64*`).
-static SLOTS: OnceLock<[u64; slot::COUNT]> = OnceLock::new();
+/// Runtime-global parts of every slot segment: `[SYSCALL_ENTRY, TP_TSD_OFFSET]`.
+/// System-register slots vary per process with the active [`crate::cpu::CpuModel`].
+static BASE_SLOTS: OnceLock<[u64; 2]> = OnceLock::new();
 /// Translated files by guest path; `None` for files with no image.
 static LIBS: Mutex<Option<HashMap<String, Option<Arc<Lib>>>>> = Mutex::new(None);
 
@@ -72,14 +72,23 @@ pub fn set_dir(dir: &Path) {
     let _ = DIR.set(dir.to_owned());
 }
 
-/// Sets what every slot segment gets.
-pub fn set_slots(slots: [u64; slot::COUNT]) {
-    let _ = SLOTS.set(slots);
+/// Sets the host-process-wide runtime slots (`SYSCALL_ENTRY` and `TP_TSD_OFFSET`).
+pub fn set_base_slots(entry_fn: u64, tp_tsd_offset: u64) {
+    let _ = BASE_SLOTS.set([entry_fn, tp_tsd_offset]);
 }
 
 /// The TSD key that holds the guest thread pointer on the stub path.
 pub fn tp_key() -> libc::pthread_key_t {
-    (SLOTS.get().expect("slot values set")[1] / 8) as libc::pthread_key_t
+    (BASE_SLOTS.get().expect("base slot values set")[1] / 8) as libc::pthread_key_t
+}
+
+/// Builds the full slot array from the runtime base slots and `regs`.
+fn slots_for(regs: &crate::cpu::SysRegs) -> [u64; slot::COUNT] {
+    let &[entry_fn, tp_tsd_offset] = BASE_SLOTS.get().expect("base slot values set");
+    let mut slots = crate::cpu::sysreg_slots(regs);
+    slots[(slot::SYSCALL_ENTRY / 8) as usize] = entry_fn;
+    slots[(slot::TP_TSD_OFFSET / 8) as usize] = tp_tsd_offset;
+    slots
 }
 
 /// The image translated from the file at guest path `guest`, if any.
@@ -94,12 +103,12 @@ pub fn image_path(guest: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Writes the slot values at host address `at`.
+/// Writes the slot values for `regs` at host address `at`.
 ///
 /// # Safety
-/// `at` must point at a writable slot area.
-pub unsafe fn fill_slots(at: u64) {
-    let slots = SLOTS.get().expect("slot values set");
+/// `at` must point at a writable slot area of `slot::SIZE` bytes.
+pub unsafe fn fill_slots(at: u64, regs: &crate::cpu::SysRegs) {
+    let slots = slots_for(regs);
     // SAFETY: the caller vouches for the slot area of `slot::SIZE` bytes.
     unsafe {
         std::ptr::copy_nonoverlapping(slots.as_ptr(), at as *mut u64, slots.len());
@@ -189,7 +198,8 @@ pub(super) fn mmap(
             return Some(super::syscall::errno());
         }
         let slots = p as u64 + lib.opened.image.info.slots - seg.vmaddr;
-        fill_slots(slots);
+        let cpu = super::cpu();
+        fill_slots(slots, cpu.regs());
         if prot_ & libc::PROT_WRITE == 0 {
             libc::mprotect(p, len as usize, prot_);
         }

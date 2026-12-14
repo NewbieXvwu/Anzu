@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anzu_abi::auxv::*;
-use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode, slot};
+use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode};
 
 use crate::cpu::{CpuModel, DARWIN_FEATURE_SYSCTLS, Features, HostCpu};
 use crate::profile::{Profile, ProfilePolicy, ProfileTable};
@@ -111,7 +111,7 @@ impl Loaded {
 }
 
 /// Maps the translated image at `path`, shown to the guest as `shown`.
-fn map_image(path: &Path, shown: &str) -> Result<Loaded, String> {
+fn map_image(path: &Path, shown: &str, regs: &crate::cpu::SysRegs) -> Result<Loaded, String> {
     let translated::Opened { file, data, image } = translated::open(path)?;
     let interp = image.interpreter(&data);
 
@@ -222,7 +222,7 @@ fn map_image(path: &Path, shown: &str) -> Result<Loaded, String> {
         }
     }
     // SAFETY: the slots lie in the writable __ANZU_DATA segment just mapped.
-    unsafe { translated::fill_slots(slide + image.info.slots) };
+    unsafe { translated::fill_slots(slide + image.info.slots, regs) };
     Ok(Loaded {
         image,
         slide,
@@ -264,20 +264,6 @@ fn host_cpu() -> HostCpu {
             cpu_family,
         }
     })
-}
-
-/// Slot table values for rewritten `CTR_EL0` and ID-register reads, taken
-/// directly from `regs` so `AT_HWCAP`, `/proc/cpuinfo` and `mrs` reads
-/// all describe the same CPU.
-fn build_slots(
-    entry_fn: u64,
-    tp_tsd_offset: u64,
-    regs: &crate::cpu::SysRegs,
-) -> [u64; slot::COUNT] {
-    let mut slots = crate::cpu::sysreg_slots(regs);
-    slots[(slot::SYSCALL_ENTRY / 8) as usize] = entry_fn;
-    slots[(slot::TP_TSD_OFFSET / 8) as usize] = tp_tsd_offset;
-    slots
 }
 
 fn profile_policy() -> &'static ProfilePolicy {
@@ -405,11 +391,7 @@ pub fn run(
     } else {
         entry::anzu_syscall_entry as *const () as u64
     };
-    translated::set_slots(build_slots(
-        entry_fn,
-        8 * key as u64,
-        CpuModel::from_host(host_cpu()).regs(),
-    ));
+    translated::set_base_slots(entry_fn, 8 * key as u64);
     let _ = PROFILE_POLICY.set(ProfilePolicy::from_host(
         host_cpu(),
         opts.cpu_profiles.clone().unwrap_or_default(),
@@ -482,10 +464,19 @@ fn start_inner(
 ) -> Result<std::convert::Infallible, String> {
     let program = image_of(path)?;
     let sme = signal::sme();
-    let loaded = map_image(&program, path)?;
+    let argv0 = args
+        .first()
+        .and_then(|a| std::str::from_utf8(a.as_ref()).ok());
+    let model = Arc::new(if package.is_some() {
+        profile_policy().cpu_for_start(package, argv0, path)
+    } else {
+        profile_policy().cpu_for_exec(argv0, path)
+    });
+    *task::process().cpu.lock().unwrap() = Some(Arc::clone(&model));
+    let loaded = map_image(&program, path, model.regs())?;
     let info = loaded.image.info.clone();
     let interp = match &loaded.interp {
-        Some(i) if translated::is_set() => Some(map_image(&image_of(i)?, i)?),
+        Some(i) if translated::is_set() => Some(map_image(&image_of(i)?, i, model.regs())?),
         Some(i) => return Err(format!("{path} needs {i}: run it with --translated")),
         None => None,
     };
@@ -524,15 +515,6 @@ fn start_inner(
     // SAFETY: random holds 16 bytes.
     unsafe { libc::arc4random_buf(random.as_mut_ptr().cast(), random.len()) };
     let (uid, euid, gid, egid) = ids::with(|c| (c.uid, c.euid, c.gid, c.egid));
-    let argv0 = args
-        .first()
-        .and_then(|a| std::str::from_utf8(a.as_ref()).ok());
-    let model = Arc::new(if package.is_some() {
-        profile_policy().cpu_for_start(package, argv0, path)
-    } else {
-        profile_policy().cpu_for_exec(argv0, path)
-    });
-    *task::process().cpu.lock().unwrap() = Some(Arc::clone(&model));
     let cpu = model;
     let mut aux = vec![
         (AT_HWCAP, cpu.hwcap()),

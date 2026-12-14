@@ -5,4 +5,7 @@ midr ok
 mpidr ok
 isar0 ok
 hwcap atomics ok
+hwcap crc32 ok
+hwcap fp ok
+hwcap asimd ok
 id_reads ok

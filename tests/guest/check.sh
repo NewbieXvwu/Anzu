@@ -21,3 +21,14 @@ printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --uid 0 
     "$anzu" "$here/root" > "$runner"
 chmod +x "$runner"
 GUEST_TESTS=${GUEST_TESTS:-$tests} "$here/run.sh" "$dir" "$runner"
+
+cons_out=$("$here/timeout.pl" 60 "$anzu" run --root "$here/root" --uid 0 \
+    --cpu-profile conservative "$dir/sysregs.anzu" --conservative) || {
+    printf 'sysregs conservative failed:\n%s\n' "$cons_out" >&2
+    exit 1
+}
+if ! printf '%s\n' "$cons_out" | grep -qx 'conservative ok'; then
+    printf 'sysregs conservative mismatch:\n%s\n' "$cons_out" >&2
+    exit 1
+fi
+echo "sysregs conservative: ok"
