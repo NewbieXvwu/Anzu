@@ -13,8 +13,9 @@ use anzu_image::{Image, MappedSegment, PAGE, PT_LOAD, ProgramHeader, prot, slot}
 
 /// The output directory of `anzu translate --tree`.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
-/// What every slot segment holds: the system call entry and the TSD offset.
-static SLOTS: OnceLock<[u64; 2]> = OnceLock::new();
+/// What every slot segment holds: syscall entry, TSD offset, and emulated
+/// system-register values (`CTR_EL0`, `MIDR_EL1`, `ID_AA64*`).
+static SLOTS: OnceLock<[u64; slot::COUNT]> = OnceLock::new();
 /// Translated files by guest path; `None` for files with no image.
 static LIBS: Mutex<Option<HashMap<String, Option<Arc<Lib>>>>> = Mutex::new(None);
 
@@ -72,7 +73,7 @@ pub fn set_dir(dir: &Path) {
 }
 
 /// Sets what every slot segment gets.
-pub fn set_slots(slots: [u64; 2]) {
+pub fn set_slots(slots: [u64; slot::COUNT]) {
     let _ = SLOTS.set(slots);
 }
 
@@ -98,11 +99,10 @@ pub fn image_path(guest: &str) -> Option<PathBuf> {
 /// # Safety
 /// `at` must point at a writable slot area.
 pub unsafe fn fill_slots(at: u64) {
-    let [entry, tsd] = *SLOTS.get().expect("slot values set");
-    // SAFETY: the caller vouches for the slot area.
+    let slots = SLOTS.get().expect("slot values set");
+    // SAFETY: the caller vouches for the slot area of `slot::SIZE` bytes.
     unsafe {
-        *((at + slot::SYSCALL_ENTRY) as *mut u64) = entry;
-        *((at + slot::TP_TSD_OFFSET) as *mut u64) = tsd;
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), at as *mut u64, slots.len());
     }
 }
 

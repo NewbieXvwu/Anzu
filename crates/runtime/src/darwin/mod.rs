@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anzu_abi::auxv::*;
-use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode};
+use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode, slot};
 
 use crate::cpu::{CpuModel, DARWIN_FEATURE_SYSCTLS, Features, HostCpu};
 use crate::profile::{Profile, ProfilePolicy, ProfileTable};
@@ -266,6 +266,20 @@ fn host_cpu() -> HostCpu {
     })
 }
 
+/// Slot table values for rewritten `CTR_EL0` and ID-register reads, taken
+/// directly from `regs` so `AT_HWCAP`, `/proc/cpuinfo` and `mrs` reads
+/// all describe the same CPU.
+fn build_slots(
+    entry_fn: u64,
+    tp_tsd_offset: u64,
+    regs: &crate::cpu::SysRegs,
+) -> [u64; slot::COUNT] {
+    let mut slots = crate::cpu::sysreg_slots(regs);
+    slots[(slot::SYSCALL_ENTRY / 8) as usize] = entry_fn;
+    slots[(slot::TP_TSD_OFFSET / 8) as usize] = tp_tsd_offset;
+    slots
+}
+
 fn profile_policy() -> &'static ProfilePolicy {
     PROFILE_POLICY.get_or_init(|| ProfilePolicy::from_host(host_cpu(), ProfileTable::new(), None))
 }
@@ -391,7 +405,11 @@ pub fn run(
     } else {
         entry::anzu_syscall_entry as *const () as u64
     };
-    translated::set_slots([entry_fn, 8 * key as u64]);
+    translated::set_slots(build_slots(
+        entry_fn,
+        8 * key as u64,
+        CpuModel::from_host(host_cpu()).regs(),
+    ));
     let _ = PROFILE_POLICY.set(ProfilePolicy::from_host(
         host_cpu(),
         opts.cpu_profiles.clone().unwrap_or_default(),

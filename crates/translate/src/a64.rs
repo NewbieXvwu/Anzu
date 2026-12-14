@@ -68,6 +68,11 @@ pub fn blr(rn: u32) -> u32 {
     0xd63f_0000 | rn << 5
 }
 
+/// `mov xd, #0` (`movz xd, #0`).
+pub fn movz_zero(rd: u32) -> u32 {
+    0xd280_0000 | rd
+}
+
 /// `mrs xt, tpidrro_el0`.
 pub fn mrs_tpidrro_el0(rt: u32) -> u32 {
     0xd53b_d060 | rt
@@ -114,6 +119,9 @@ mod tests {
         assert_eq!(push(16), 0xf81f_0ff0); // str x16, [sp, #-16]!
         assert_eq!(pop(16), 0xf841_07f0); // ldr x16, [sp], #16
         assert_eq!(blr(16), 0xd63f_0200);
+        assert_eq!(movz_zero(0), 0xd280_0000);
+        assert_eq!(movz_zero(8), 0xd280_0008);
+        assert_eq!(movz_zero(31), 0xd280_001f);
         assert_eq!(mrs_tpidrro_el0(0), 0xd53b_d060);
         assert_eq!(mrs_tpidr2_el0(8), 0xd53b_d0a8);
         assert_eq!(msr_tpidr2_el0(1), 0xd51b_d0a1);

@@ -57,6 +57,7 @@ jobs:
             target/guest/memory
             target/guest/faults
             target/guest/uffd
+            target/guest/sysregs
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk
