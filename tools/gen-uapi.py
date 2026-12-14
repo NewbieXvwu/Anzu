@@ -10,6 +10,7 @@ Tested with libclang 19.1.7 and the repository's rustfmt. No NDK is needed.
 """
 
 import argparse
+import difflib
 import io
 import os
 import random
@@ -166,7 +167,6 @@ def generate(ref, work, cache_dir=None):
 // @generated from bionic's libc/kernel/uapi and libc/include at {ref}.
 // UAPI definitions are covered by GPL-2.0 WITH Linux-syscall-note.
 // Regenerate with tools/gen-uapi.py --ref {ref}. Do not edit.
-
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
 """
@@ -190,7 +190,16 @@ def main():
         print(f"error: {err}", file=sys.stderr)
         raise SystemExit(FETCH_TEMPFAIL)
     if args.check:
-        if not OUTPUT.exists() or OUTPUT.read_bytes() != result:
+        current = OUTPUT.read_bytes() if OUTPUT.exists() else b""
+        if current != result:
+            diff = difflib.unified_diff(
+                current.decode(errors="replace").splitlines(keepends=True),
+                result.decode(errors="replace").splitlines(keepends=True),
+                fromfile=str(OUTPUT.relative_to(ROOT)),
+                tofile="generated",
+                n=2,
+            )
+            sys.stderr.writelines(list(diff)[:80])
             raise SystemExit("crates/abi/src/uapi.rs is stale; run tools/gen-uapi.py")
     else:
         OUTPUT.write_bytes(result)
