@@ -109,34 +109,38 @@ is a `userfaultfd` fault if that page is missing. The runtime delivers guest
 the guest's other synchronous signals (ART's implicit null, stack-overflow
 and suspend checks need that path anyway). If the page is being installed by
 another thread, the runtime waits for it and retries instead, as the kernel
-does. A fault whose PC is in the runtime (a system call writing a guest
-buffer) makes that call fail with `EFAULT`, as Linux does; calls that the
-runtime passes to Darwin get `EFAULT` from XNU without help.
+does. A system call that hands a missing page to Darwin gets `EFAULT` from
+XNU, as Linux returns; the runtime's own reads and writes of guest memory do
+not yet turn such a fault into `EFAULT`.
 
-**Installing.** At registration the runtime maps the range a second time
-with `mach_vm_remap(copy = false)`, a writable view only it uses.
+**Installing.** The runtime maps the region a second time with
+`mach_vm_remap(copy = false)`, a writable view only it uses, on the first
+fill there.
 `UFFDIO_COPY` claims the page (missing to installing, or `EEXIST`), copies
 through that view, then `mprotect`s the page to the guest's protection.
 Other threads see either `PROT_NONE` or the whole page, which is the
 atomicity `UFFDIO_COPY` promises. A multi-page copy takes the pages one claim
 at a time and stops early with the count done, as the kernel's partial copy.
-`UFFDIO_ZEROPAGE` zeroes through the view, or only `mprotect`s a page known
-never to have been written. The view is rebuilt when `mmap`, `mremap` or
-`munmap` changes the memory behind a registered range, since ART registers
-linear-alloc arenas before moving their pages away.
+`UFFDIO_ZEROPAGE` zeroes through the view. A view still shows the memory it
+was made over, so `mmap`, `munmap`, `mremap`, `MADV_DONTNEED` and a fork's
+return drop the views of what they replace, and the next fill makes a new
+one.
 
 **The other calls.** `MREMAP_DONTUNMAP` extends `vm::move_pages`: after moving
 the memory, the old range gets fresh zero memory with its old protection, or
 `PROT_NONE` where it is registered. `MADV_DONTNEED` on private anonymous
 memory replaces the range with fresh zero memory (`mmap` with `MAP_FIXED`),
-and on a registered range also marks the pages missing.
+and on a registered range also marks the pages missing. `mmap`, `munmap` and a
+moving `mremap` end the registrations over the ranges they replace, as the
+old mapping ends, and `mprotect` leaves missing pages `PROT_NONE`.
 
 **Threads, fork and the thread pointer.** Page claims are atomic per page, so
 the GC thread and any number of faulting threads install concurrently. A
 registration belongs to one process and is not inherited by a fork child
 (Linux needs `UFFD_FEATURE_EVENT_FORK` for that, which ART does not ask for);
-the child sees missing pages as zero pages, and the in-process fork saves and
-restores host protections with the pages it saves. Fault delivery happens in
+the child sees missing pages as zero pages, so the in-process fork gives
+them their protection while the child runs and hides them again when the
+parent's memory is put back. Fault delivery happens in
 the runtime's host signal handler, which already switches the thread pointer
 (TPIDR2 on the SME path) before running a guest handler; the ioctls ART makes
 from its `SIGBUS` handler are ordinary nested system calls.
@@ -168,13 +172,9 @@ installs one by one coalesce back into a single VM entry, so the next
 one VM entry per page. The runners are virtual machines, so the numbers are
 relative, not what an iPhone measures.
 
-Work, in order: `MADV_DONTNEED` zero-fill and `MREMAP_DONTUNMAP` (small; CMC
-already runs, stop-the-world, after these); the guest ART build settings with
-#118; then the `userfaultfd` object, ioctls and fault routing, the one
-delicate part (fault classification, the alias view's lifetime across
-`mremap`, fork). The main risk is a missed corner of the kernel's semantics,
-which shows as heap corruption far from its cause; the conformance tests and
-the stop-the-world switch below are how it is caught.
+The main risk is a missed corner of the kernel's semantics, which shows as
+heap corruption far from its cause; a conformance test checked against Linux
+(#150) and the stop-the-world switch below are how it is caught.
 
 ## Other ART features on the same machinery
 

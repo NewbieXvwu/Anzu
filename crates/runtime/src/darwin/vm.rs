@@ -132,6 +132,9 @@ pub(super) fn unmap_all() {
         unsafe { libc::munmap(start as *mut _, (r.end - start) as usize) };
     }
     m.clear();
+    let mm = &super::task::process().uffd;
+    mm.registry.clear();
+    mm.forget_all();
 }
 
 /// Rounds a length up to whole guest pages.

@@ -5,6 +5,7 @@
 mod binder;
 mod entry;
 mod events;
+mod fault;
 mod files;
 mod fork;
 mod fs;
@@ -17,17 +18,19 @@ mod signal;
 mod syscall;
 mod task;
 mod translated;
+mod uffd;
 mod vm;
 
 use std::ffi::CString;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anzu_abi::auxv::*;
 use anzu_image::{GUEST_OFFSET, Image, PAGE, TpMode};
 
 use crate::cpu::{CpuModel, DARWIN_FEATURE_SYSCTLS, Features, HostCpu};
+use crate::profile::{Profile, ProfilePolicy, ProfileTable};
 use crate::vfs::Root;
 
 pub use syscall::set_strace;
@@ -227,17 +230,20 @@ fn map_image(path: &Path, shown: &str) -> Result<Loaded, String> {
     })
 }
 
-static CPU: OnceLock<CpuModel> = OnceLock::new();
+static HOST_CPU: OnceLock<HostCpu> = OnceLock::new();
+static PROFILE_POLICY: OnceLock<ProfilePolicy> = OnceLock::new();
 
-/// The guest-visible CPU model, computed once from Darwin sysctls and the
-/// interpreter's feature set.
-pub(crate) fn cpu() -> &'static CpuModel {
-    CPU.get_or_init(|| {
+/// Host CPU capabilities probed once from Darwin `sysctl`s.
+fn host_cpu() -> HostCpu {
+    *HOST_CPU.get_or_init(|| {
         let mut features = Features::FP;
         for &(name, flag) in DARWIN_FEATURE_SYSCTLS {
             if sysctl_u64(name) == Some(1) {
                 features.insert(flag);
             }
+        }
+        if sysctl_u64("hw.optional.armv8_1_atomics") == Some(1) {
+            features.insert(Features::FEAT_LSE);
         }
         if sysctl_u64("hw.optional.armv8_crc32") == Some(1) {
             features.insert(Features::FEAT_CRC32);
@@ -250,14 +256,27 @@ pub(crate) fn cpu() -> &'static CpuModel {
             .or_else(|| sysctl_u64("hw.ncpu"))
             .unwrap_or(1) as u32;
         let cpu_family = sysctl_u64("hw.cpufamily").unwrap_or(0) as u32;
-        CpuModel::from_host(HostCpu {
+        HostCpu {
             features,
             icache_line: line,
             dcache_line: line,
             cpus,
             cpu_family,
-        })
+        }
     })
+}
+
+fn profile_policy() -> &'static ProfilePolicy {
+    PROFILE_POLICY.get_or_init(|| ProfilePolicy::from_host(host_cpu(), ProfileTable::new(), None))
+}
+
+/// Active guest CPU model for the current process (kept across threads and
+/// `fork`, re-selected on `execve`).
+pub(crate) fn cpu() -> Arc<CpuModel> {
+    if let Some(model) = task::process().cpu.lock().unwrap().as_ref() {
+        return Arc::clone(model);
+    }
+    Arc::new(CpuModel::from_host(host_cpu()))
 }
 
 /// The host's mappings, one line each, for diagnosing address clashes.
@@ -312,6 +331,13 @@ pub struct Options<'a> {
     /// The guest's credentials; when `None`, the host's real ids, with
     /// every capability for root.
     pub creds: Option<crate::cred::Creds>,
+    /// Run-wide CPU feature profile override (`--cpu-profile`), overriding any
+    /// profile table.
+    pub cpu_profile: Option<Profile>,
+    /// Per-app/per-process CPU feature profile table (`--cpu-profiles`).
+    pub cpu_profiles: Option<ProfileTable>,
+    /// Optional Android package name for initial profile selection.
+    pub package: Option<String>,
 }
 
 /// Loads the image at `path` and runs it with `args` (the first is the
@@ -366,10 +392,15 @@ pub fn run(
         entry::anzu_syscall_entry as *const () as u64
     };
     translated::set_slots([entry_fn, 8 * key as u64]);
+    let _ = PROFILE_POLICY.set(ProfilePolicy::from_host(
+        host_cpu(),
+        opts.cpu_profiles.clone().unwrap_or_default(),
+        opts.cpu_profile.clone(),
+    ));
     task::init()?;
     futex::init()?;
     signal::init(sme)?;
-    start(path, args, env)
+    start_inner(path, args, env, opts.package.as_deref())
 }
 
 /// The translated image of guest path `guest`, or with no translated tree
@@ -422,6 +453,15 @@ pub(super) fn start(
     args: &[impl AsRef<[u8]>],
     env: &[impl AsRef<[u8]>],
 ) -> Result<std::convert::Infallible, String> {
+    start_inner(path, args, env, None)
+}
+
+fn start_inner(
+    path: &str,
+    args: &[impl AsRef<[u8]>],
+    env: &[impl AsRef<[u8]>],
+    package: Option<&str>,
+) -> Result<std::convert::Infallible, String> {
     let program = image_of(path)?;
     let sme = signal::sme();
     let loaded = map_image(&program, path)?;
@@ -466,7 +506,16 @@ pub(super) fn start(
     // SAFETY: random holds 16 bytes.
     unsafe { libc::arc4random_buf(random.as_mut_ptr().cast(), random.len()) };
     let (uid, euid, gid, egid) = ids::with(|c| (c.uid, c.euid, c.gid, c.egid));
-    let cpu = cpu();
+    let argv0 = args
+        .first()
+        .and_then(|a| std::str::from_utf8(a.as_ref()).ok());
+    let model = Arc::new(if package.is_some() {
+        profile_policy().cpu_for_start(package, argv0, path)
+    } else {
+        profile_policy().cpu_for_exec(argv0, path)
+    });
+    *task::process().cpu.lock().unwrap() = Some(Arc::clone(&model));
+    let cpu = model;
     let mut aux = vec![
         (AT_HWCAP, cpu.hwcap()),
         (AT_PAGESZ, PAGE),

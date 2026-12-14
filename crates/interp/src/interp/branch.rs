@@ -112,7 +112,7 @@ impl Aarch64Interp {
     }
 
     /// The System instruction class (bits 31:22 = `1101010100`).
-    fn exec_system<M: Memory, S: SysRegHandler>(
+    pub(super) fn exec_system<M: Memory, S: SysRegHandler>(
         &mut self,
         instr: u32,
         mem: &mut M,

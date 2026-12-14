@@ -1,0 +1,33 @@
+userfaultfd(O_CLOEXEC | UFFD_USER_MODE_ONLY): ok
+userfaultfd invalid flags returns EINVAL: ok
+ioctl before UFFDIO_API returns EINVAL: ok
+UFFDIO_API wrong api returns EINVAL: ok
+UFFDIO_API with UFFD_FEATURE_SIGBUS: ok
+second UFFDIO_API returns EINVAL: ok
+UFFDIO_REGISTER unaligned start returns EINVAL: ok
+UFFDIO_REGISTER unaligned len returns EINVAL: ok
+UFFDIO_REGISTER unmapped returns EINVAL: ok
+UFFDIO_REGISTER MODE_WP matches advertised feature: ok
+UFFDIO_REGISTER unknown mode returns EINVAL: ok
+UFFDIO_REGISTER MODE_MISSING: ok
+missing page raises SIGBUS with BUS_ADRERR and exact addr: ok
+UFFDIO_COPY from SIGBUS handler: ok
+second touch of copied page does not fault: ok
+UFFDIO_ZEROPAGE from SIGBUS handler: ok
+second touch of zeroed page does not fault: ok
+UFFDIO_COPY from another thread: ok
+UFFDIO_ZEROPAGE from another thread: ok
+UFFDIO_COPY from another thread during SIGBUS: ok
+UFFDIO_ZEROPAGE from another thread during SIGBUS: ok
+UFFDIO_COPY on present page returns EEXIST: ok
+UFFDIO_ZEROPAGE on present page returns EEXIST: ok
+multi-page UFFDIO_COPY over present page returns EAGAIN with partial count: ok
+UFFDIO_UNREGISTER: ok
+UFFDIO_COPY after UFFDIO_UNREGISTER returns ENOENT: ok
+UFFDIO_ZEROPAGE after UFFDIO_UNREGISTER returns ENOENT: ok
+read into missing page returns EFAULT: ok
+write from missing page returns EFAULT: ok
+MADV_DONTNEED makes registered page missing again: ok
+fork child sees registered missing page as zero without SIGBUS: ok
+parent page remains missing after fork child read: ok
+0 failures

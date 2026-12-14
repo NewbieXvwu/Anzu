@@ -67,8 +67,17 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
             None => vm::anon(prot, shared, None),
         };
         maps.map(r as u64, vm::pages(len), region);
+        forget_uffd(r as u64, vm::pages(len));
     }
     r
+}
+
+/// A mapping call replaced `start..start + len`: userfaultfd registrations
+/// there end, as the old mapping does, and views of it go.
+fn forget_uffd(start: u64, len: u64) {
+    let mm = &super::task::process().uffd;
+    mm.registry.unmap(start, len);
+    mm.forget(start, len);
 }
 
 /// `mmap` on the host, for each kind of file.
@@ -254,6 +263,7 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i6
             // SAFETY: the tail of the guest's own mapping.
             unsafe { libc::munmap((old + new_len) as *mut _, (old_len - new_len) as usize) };
             maps.unmap(old + new_len, old_len - new_len);
+            forget_uffd(old + new_len, old_len - new_len);
         }
         return old as i64;
     }
@@ -269,8 +279,30 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i6
     );
     if r >= 0 {
         maps.remap(old, old_len, r as u64, new_len);
+        drop(maps);
+        uffd_moved(old, old_len, r as u64, new_len, false);
     }
     r
+}
+
+/// After `mremap` moved `old..old + old_len` to `new`: the new range is
+/// not registered, so pages that were hidden there become ordinary memory;
+/// the old range is unmapped, or with `MREMAP_DONTUNMAP` stays registered
+/// with every page missing.
+fn uffd_moved(old: u64, old_len: u64, new: u64, new_len: u64, dontunmap: bool) {
+    let p = super::task::process();
+    let mm = &p.uffd;
+    mm.forget(old, old_len);
+    mm.forget(new, new_len);
+    mm.registry.moved(old, new, old_len.min(new_len), dontunmap);
+    if !dontunmap {
+        mm.registry.unmap(old, old_len);
+    }
+    super::uffd::Host(p).restore(new, new_len);
+    mm.rehide(new, new_len);
+    if dontunmap {
+        mm.rehide(old, old_len);
+    }
 }
 
 /// `mremap` with `MREMAP_DONTUNMAP`: the pages move, and the old range
@@ -305,6 +337,8 @@ fn mremap_dontunmap(old: u64, len: u64, to: Option<u64>) -> i64 {
         }
         maps.map(start, part, region);
     }
+    drop(maps);
+    uffd_moved(old, len, r as u64, len, true);
     r
 }
 
@@ -324,12 +358,18 @@ fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
     }
     let maps = vm::maps();
     let (parts, hole) = maps.within(addr, end);
+    let mm = &super::task::process().uffd;
     for (start, region) in parts {
         if !region.shared && matches!(region.backing, crate::mm::Backing::Anon(_)) {
-            let z = vm::zero(start, region.end - start, region.prot);
+            let len = region.end - start;
+            let z = vm::zero(start, len, region.prot);
             if z < 0 {
                 return z;
             }
+            // Registered pages are missing again and fault, as on Linux.
+            mm.forget(start, len);
+            mm.registry.mark_missing(start, len);
+            mm.rehide(start, len);
         }
     }
     if hole { -ENOMEM } else { 0 }
@@ -672,6 +712,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 ret(libc::readv(f.fd(), a[1] as *const _, a[2] as i32) as i64)
             }),
             nr::EVENTFD2 => super::events::eventfd2(a[0], a[1]),
+            nr::USERFAULTFD => super::uffd::userfaultfd(a[0]),
             nr::TIMERFD_CREATE => super::events::timerfd_create(a[0], a[1]),
             nr::TIMERFD_SETTIME => super::events::timerfd_settime(a[0], a[1], a[2], a[3]),
             nr::TIMERFD_GETTIME => super::events::timerfd_gettime(a[0], a[1]),
@@ -753,6 +794,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 let r = ret(libc::munmap(a[0] as *mut _, a[1] as usize).into());
                 if r == 0 {
                     maps.unmap(a[0], vm::pages(a[1]));
+                    forget_uffd(a[0], vm::pages(a[1]));
                 }
                 r
             }
@@ -766,6 +808,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 .into());
                 if r == 0 {
                     maps.protect(a[0], vm::pages(a[1]), vm::anon(a[2], false, None).prot);
+                    // Missing registered pages stay inaccessible.
+                    super::task::process().uffd.rehide(a[0], vm::pages(a[1]));
                 }
                 r
             }
@@ -781,7 +825,9 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::PRLIMIT64 => prlimit(a[0] as i32, a[1], a[2], a[3]),
             nr::PRCTL => prctl(a),
             nr::IOCTL => match files::get(a[0] as i32) {
-                Ok(f) => super::binder::ioctl(&f, a[1], a[2]).unwrap_or(-ENOTTY),
+                Ok(f) => super::uffd::ioctl(&f, a[1], a[2])
+                    .or_else(|| super::binder::ioctl(&f, a[1], a[2]))
+                    .unwrap_or(-ENOTTY),
                 Err(e) => -e,
             },
             nr::OPENAT => fs::openat(a[0] as i32, a[1], a[2], a[3]),
