@@ -59,6 +59,9 @@ pub(super) struct Process {
     /// userfaultfd registrations of this process's memory. A fork child
     /// starts without any, as on Linux.
     pub uffd: super::uffd::Mm,
+    /// `membarrier(2)` registrations of this process. A fork child starts
+    /// unregistered, as on Linux (`mm_init` zeroes `membarrier_state`).
+    pub membarrier: crate::membarrier::MembarrierState,
     pub signals: super::signal::ProcessSignals,
     pub cpu: Mutex<Option<Arc<CpuModel>>>,
     /// What the running program was started with.
@@ -96,6 +99,7 @@ impl Process {
             fs: Mutex::new(None),
             maps: Mutex::new(Maps::new()),
             uffd: Default::default(),
+            membarrier: crate::membarrier::MembarrierState::new(),
             signals: Default::default(),
             exec: Mutex::new(Exec::default()),
             cpu: Mutex::new(None),

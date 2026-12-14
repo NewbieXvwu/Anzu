@@ -11,6 +11,7 @@ mod fork;
 mod fs;
 mod futex;
 mod ids;
+mod membarrier;
 mod process;
 mod props;
 mod propsock;

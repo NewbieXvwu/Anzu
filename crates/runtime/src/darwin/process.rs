@@ -226,6 +226,7 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         super::vm::unmap_all();
         files::exec();
         super::ids::with(|c| c.exec());
+        task::process().membarrier.reset();
         fs::set_exe(program.clone());
         signal::restore_mask(&mask);
         let argv: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
