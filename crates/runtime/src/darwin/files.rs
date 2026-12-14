@@ -28,6 +28,7 @@ pub(super) enum Object {
     TimerFd(Arc<TimerFd>),
     Epoll(Arc<Epoll>),
     PropSock(Arc<PropSock>),
+    Userfaultfd(Arc<super::uffd::Uffd>),
 }
 
 /// An open file.
@@ -53,6 +54,7 @@ impl Drop for File {
             Some(Object::TimerFd(t)) => t.close(),
             Some(Object::Epoll(e)) => e.close(),
             Some(Object::PropSock(p)) => p.close(),
+            Some(Object::Userfaultfd(u)) => u.close(),
             None => {}
         }
     }
@@ -76,6 +78,7 @@ impl File {
             Some(Object::TimerFd(t)) => Some(t.clone() as Arc<dyn Pollable>),
             Some(Object::Epoll(e)) => Some(e.clone() as Arc<dyn Pollable>),
             Some(Object::PropSock(p)) => Some(p.clone() as Arc<dyn Pollable>),
+            Some(Object::Userfaultfd(u)) => Some(u.pollable()),
             None => self
                 .binder
                 .as_ref()

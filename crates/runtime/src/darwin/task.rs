@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 
 use super::signal::TaskSignals;
+use crate::cpu::CpuModel;
 use crate::cred::Creds;
 use crate::fdtable::FdTable;
 use crate::mm::Maps;
@@ -53,7 +54,11 @@ pub(super) struct Process {
     pub creds: Mutex<Creds>,
     pub fs: Mutex<Option<super::fs::Fs>>,
     pub maps: Mutex<Maps>,
+    /// userfaultfd registrations of this process's memory. A fork child
+    /// starts without any, as on Linux.
+    pub uffd: super::uffd::Mm,
     pub signals: super::signal::ProcessSignals,
+    pub cpu: Mutex<Option<Arc<CpuModel>>>,
 }
 
 impl Process {
@@ -76,7 +81,9 @@ impl Process {
             creds: Mutex::new(Creds::new(0, 0)),
             fs: Mutex::new(None),
             maps: Mutex::new(Maps::new()),
+            uffd: Default::default(),
             signals: Default::default(),
+            cpu: Mutex::new(None),
         }
     }
 
@@ -95,6 +102,7 @@ impl Process {
         *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
         *p.maps.lock().unwrap() = parent.maps.lock().unwrap().clone();
         p.signals.copy_from(&parent.signals);
+        *p.cpu.lock().unwrap() = parent.cpu.lock().unwrap().clone();
         let p = Arc::new(p);
         PROCESSES.lock().unwrap().insert(pid, Arc::downgrade(&p));
         parent

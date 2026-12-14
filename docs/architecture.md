@@ -35,7 +35,10 @@ From the top:
    runtime, every `tpidr_el0` access is rewritten (XNU keeps the CPU number
    there, see [thread pointer](thread-pointer.md)), and so are `x18` uses
    where the host needs it. A dynamic loader maps the result at the ELF's own addresses.
-   Code that was not translated runs in an interpreter, slowly.
+   Code that was not translated runs in an interpreter, slowly; its
+   dispatcher hands control back to native code as soon as a branch target
+   reaches a translated address, passing the full `#[repr(C)]` register
+   state across the boundary.
 
 A build pipeline unpacks a system image, translates it, signs the result and
 packages one app per ROM. An image it has not translated still runs, in the
@@ -71,6 +74,7 @@ interpreter.
 | `crates/binder` (`anzu-binder`) | Binder's `/dev/binder` without a kernel driver: the protocol (commands, returns, transaction objects, `ioctl`s) and a `Device` that routes it between processes over `rsbinder-broker`. Host-neutral. |
 | `crates/props` (`anzu-props`) | System properties: builds the `/dev/__properties__` files bionic reads (`property_info` and the property areas) from an image's `property_contexts` and `build.prop`, and changes values as `init`'s property service does, including its `setprop` socket protocol. Host-neutral. |
 | `crates/logd` (`anzu-logd`) | `logd` stand-in: decodes `logdw` datagrams, keeps per-buffer ring stores with monotonic sequence numbers, formats `threadtime` output and filters lines for a sink. Host-neutral. |
+| `crates/selinux` (`anzu-selinux`) | SELinux context lookup from an image: parses `file_contexts`, `service_contexts`, `hwservice_contexts` and `seapp_contexts` with `libselinux` precedence rules. Host-neutral. |
 | `crates/translate` (`anzu-translate`) | Turns an ELF executable into an image: rewrites `svc` and `tpidr_el0` access into stubs. Host-neutral. |
 | `crates/runtime` (`anzu-runtime`) | Loads an image and answers its system calls; the Darwin backend sits behind `cfg(target_vendor = "apple")`. |
 | `crates/cli` (`anzu`) | Developer commands: `anzu elf`, `anzu translate`, `anzu run`, `anzu props`. |

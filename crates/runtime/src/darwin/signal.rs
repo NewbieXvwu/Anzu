@@ -32,6 +32,7 @@ use anzu_abi::errno::*;
 use anzu_abi::nr;
 
 use super::entry::{self, Frame};
+use super::fault::Fault;
 use super::task;
 use crate::signal::*;
 
@@ -212,8 +213,13 @@ fn install(s: u32) {
         return;
     }
     let a = *actions().get(s);
-    // SIGTRAP always reaches the runtime, which uses it to switch contexts.
-    let handler = if a.catches() || s == sig::SIGTRAP || ROUTE_ALL.load(Ordering::Relaxed) {
+    // SIGTRAP always reaches the runtime, which uses it to switch contexts;
+    // memory faults too, since which of SIGSEGV and SIGBUS the guest gets
+    // is the runtime's decision (fault.rs).
+    let handler = if a.catches()
+        || matches!(s, sig::SIGTRAP | sig::SIGSEGV | sig::SIGBUS)
+        || ROUTE_ALL.load(Ordering::Relaxed)
+    {
         on_signal as *const () as libc::sighandler_t
     } else if a.handler == SIG_IGN && SYNCHRONOUS & bit(s) == 0 {
         libc::SIG_IGN
@@ -410,8 +416,18 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         let uc = &mut *(uc as *mut libc::ucontext_t);
         (&*info, &mut *uc.uc_mcontext)
     };
-    // Only guest threads have a task, and only they get signals.
-    let Some(task) = task::current() else { return };
+    // Only guest threads have a task, and only they get signals. A fault in
+    // another thread runs again under the default action.
+    let Some(task) = task::current() else {
+        if matches!(
+            d,
+            libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
+        ) {
+            // SAFETY: resets one signal's action.
+            unsafe { libc::signal(d, libc::SIG_DFL) };
+        }
+        return;
+    };
     if d == libc::SIGTRAP && mc.__ss.__pc == entry::anzu_switch_trap as *const () as u64 {
         // SAFETY: host code filled the switch target before trapping.
         let sw = unsafe { task.signals.switch.get() };
@@ -470,8 +486,17 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         return;
     }
     let Some(s) = to_linux(d as u32) else { return };
-    let linfo = linux_info(s, info);
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
+    let fault = if synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS) {
+        super::fault::guest_fault(info.si_addr as u64, mc.__es.__esr)
+    } else {
+        Fault::Host
+    };
+    let (s, linfo) = match fault {
+        Fault::Signal(i) => (u32::from_le_bytes(i[0..4].try_into().unwrap()), i),
+        Fault::Retry => return,
+        Fault::Host => (s, linux_info(s, info)),
+    };
     if synchronous {
         let deliverable = in_guest && actions().get(s).catches() && thread().mask & bit(s) == 0;
         if !deliverable && in_guest && !task.process.is_first() {
@@ -484,6 +509,15 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             // the faulting instruction run again under the default action.
             // SAFETY: resets one signal's action.
             unsafe { libc::signal(d, libc::SIG_DFL) };
+            if let Some(l) = to_darwin(s).filter(|&l| l as i32 != d) {
+                // The process dies of the signal Linux would report; the
+                // host delivers it as this handler returns.
+                // SAFETY: resets and raises one signal.
+                unsafe {
+                    libc::signal(l as i32, libc::SIG_DFL);
+                    libc::raise(l as i32);
+                }
+            }
             return;
         }
         let ctx = from_mcontext(mc);

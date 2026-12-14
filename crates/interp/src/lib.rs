@@ -9,40 +9,23 @@
 //! real host atomics for exclusives and LSE instructions) and [`SysRegHandler`]
 //! callback for runtime-owned system registers.
 
+pub mod dispatch;
 pub mod features;
 mod interp;
 pub mod mem;
+pub mod state;
 pub mod sysreg;
 
+pub use dispatch::{BlockCache, Dispatcher, run_until_translated};
 pub use features::{DEFAULT_CTR_EL0, Features, INTERP_FEATURES, INTERP_ID_REGS, IdRegs};
 pub use mem::{AtomicRmwOp, AtomicSize, HostMemory, MemOrder, Memory};
+pub use state::CpuState;
 pub use sysreg::{DefaultSysRegs, PstateImm, SysRegHandler};
 
 use interp::{Aarch64Interp, Flags};
 
-/// Architectural EL0 CPU state of an AArch64 guest thread.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CpuState {
-    /// General-purpose registers `X0`–`X30`.
-    pub x: [u64; 31],
-    /// Stack pointer `SP_EL0`.
-    pub sp: u64,
-    /// Program counter `PC`.
-    pub pc: u64,
-    /// Condition flags `NZCV` in architectural bits `31:28` (`N`=31, `Z`=30,
-    /// `C`=29, `V`=28).
-    pub nzcv: u32,
-    /// SIMD / floating-point registers `V0`–`V31` (128-bit little-endian).
-    pub v: [u128; 32],
-    /// Floating-point Control Register `FPCR`.
-    pub fpcr: u32,
-    /// Floating-point Status Register `FPSR`.
-    pub fpsr: u32,
-    /// Guest thread pointer (`TPIDR_EL0`).
-    pub tpidr_el0: u64,
-}
-
-/// Reason [`Interpreter::step`] or [`Interpreter::run`] stopped executing.
+/// Reason [`Interpreter::step`], [`Interpreter::run`], or
+/// [`run_until_translated`] stopped executing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     /// `SVC #imm`: `pc` remains on the `SVC` instruction.
@@ -57,6 +40,9 @@ pub enum Exit {
         write: bool,
         misaligned: bool,
     },
+    /// Branch target `pc` has translated native code; `cpu.pc()` equals `pc`
+    /// and all registers hold the architectural state at entry to `pc`.
+    Translated { pc: u64 },
 }
 
 /// User-mode AArch64 interpreter instance.

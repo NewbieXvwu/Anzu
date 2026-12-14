@@ -974,6 +974,34 @@ impl Registry {
         self.inner.wake_waiters();
     }
 
+    /// The registered pages of `[start, start + len)` that are not
+    /// [`Page::Present`], as coalesced `(start, len)` ranges: the pages a
+    /// backend keeps inaccessible, to hide again after a call changed their
+    /// host protection.
+    pub fn absent(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let ps = self.inner.page_size;
+        let lo = start & !(ps - 1);
+        let hi = start.saturating_add(len).saturating_add(ps - 1) & !(ps - 1);
+        let mut out = Vec::new();
+        let regions = self.inner.regions.read().unwrap();
+        for r in regions.iter() {
+            if r.end() <= lo {
+                continue;
+            }
+            if r.start >= hi {
+                break;
+            }
+            collect_missing_ranges(r, r.start.max(lo), r.end().min(hi), ps, &mut out);
+        }
+        coalesce_addr_ranges(out)
+    }
+
+    /// Drops every registration (on `execve`, which replaces the memory).
+    pub fn clear(&self) {
+        self.inner.regions.write().unwrap().clear();
+        self.inner.wake_waiters();
+    }
+
     /// Updates registrations on `mremap(old, len, len, ...)`.
     ///
     /// - Any pre-existing registration at `[new, new + len)` is dropped first.
@@ -1728,5 +1756,24 @@ mod tests {
         };
         assert_eq!(u.api(&mut second), Err(EINVAL));
         assert_eq!((second.api, second.features, second.ioctls), (0, 0, 0));
+    }
+
+    #[test]
+    fn absent_lists_the_pages_not_present() {
+        let reg = Registry::new();
+        let u = make_api_uffd(UFFD_USER_MODE_ONLY);
+        let base = 0x2000_0000;
+        reg.register(&u, base, 4 * P, UFFDIO_REGISTER_MODE_MISSING, |a| {
+            a != base + P
+        })
+        .unwrap();
+        assert_eq!(
+            reg.absent(0, u64::MAX),
+            vec![(base, P), (base + 2 * P, 2 * P)]
+        );
+        assert_eq!(reg.absent(base + 3 * P, 1), vec![(base + 3 * P, P)]);
+        reg.clear();
+        assert!(reg.absent(0, u64::MAX).is_empty());
+        assert_eq!(reg.state(base), Page::Unregistered);
     }
 }
