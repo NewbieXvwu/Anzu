@@ -3,11 +3,12 @@
 //! open file remembers its guest path ([`super::files`]), for `*at` calls,
 //! `fchdir` and `/proc/self/fd`. `/proc/self` and `/proc/thread-self` are
 //! synthetic: `exe`, `fd` and `attr/current`, the SELinux context.
-//! `/dev/kmsg` opened for writing is the runtime's standard error, and
-//! `/proc/sys/kernel/random/boot_id` a UUID made for the run.
+//! `/dev/kmsg` opened for writing is the runtime's standard error,
+//! `/proc/sys/kernel/random/boot_id` a UUID made for the run, and
+//! `/sys/fs/selinux` a permissive selinuxfs.
 
 use std::ffi::{CStr, CString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirEntryExt, FileTypeExt};
 use std::path::Path;
 
@@ -105,6 +106,29 @@ enum Target {
     Device,
 }
 
+/// Where libselinux looks for selinuxfs.
+const SELINUXFS: &str = "/sys/fs/selinux";
+/// `SELINUX_MAGIC`, selinuxfs's `f_type`.
+const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
+
+/// A permissive selinuxfs, enough for libselinux to see SELinux on and
+/// allow everything: `status` (`struct selinux_kernel_status`: version 1,
+/// not enforcing), `enforce` and `deny_unknown`, so that every class is
+/// unknown and allowed.
+fn selinuxfs(rest: &str) -> Result<Target, i64> {
+    match rest {
+        "" => Ok(Target::Dir),
+        "/status" => Ok(Target::Text(
+            [1u32, 0, 0, 0, 0]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
+        )),
+        "/enforce" | "/deny_unknown" => Ok(Target::Text(b"0".to_vec())),
+        _ => Err(ENOENT),
+    }
+}
+
 /// This run's `/proc/sys/kernel/random/boot_id`, a random UUID.
 fn boot_id() -> Vec<u8> {
     static ID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -145,6 +169,9 @@ impl Fs {
         }
         if g == "/proc/sys/kernel/random/boot_id" {
             return Ok(Target::Text(boot_id()));
+        }
+        if let Some(rest) = g.strip_prefix(SELINUXFS) {
+            return selinuxfs(rest);
         }
         let pid = super::task::process().pid().to_string();
         let rest = g
@@ -291,31 +318,35 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
     })
 }
 
-/// A synthetic file as a pipe that holds its text and reaches end of file
-/// after it.
+/// A synthetic file as an unlinked copy of its text, which can be read,
+/// seeked and mapped.
 fn open_text(text: &[u8], f: i32) -> i64 {
     if f & libc::O_ACCMODE != libc::O_RDONLY {
         return -EACCES;
     }
-    let mut h = [0i32; 2];
-    // SAFETY: h has room for two descriptors.
-    if unsafe { libc::pipe(h.as_mut_ptr()) } < 0 {
+    let mut name = std::env::temp_dir()
+        .join("anzu-proc-XXXXXX")
+        .into_os_string()
+        .into_vec();
+    name.push(0);
+    // SAFETY: name is a writable NUL-terminated template.
+    let fd = unsafe { libc::mkstemp(name.as_mut_ptr().cast()) };
+    if fd < 0 {
         return errno();
     }
-    // SAFETY: a write of a small buffer into a fresh, empty pipe, whose
-    // write end is closed after it.
-    let n = unsafe {
-        let n = libc::write(h[1], text.as_ptr().cast(), text.len());
-        libc::close(h[1]);
-        libc::fcntl(h[0], libc::F_SETFD, libc::FD_CLOEXEC);
-        n
+    // SAFETY: the file just made, and a write of text into it.
+    let ok = unsafe {
+        libc::unlink(name.as_ptr().cast());
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::write(fd, text.as_ptr().cast(), text.len()) == text.len() as isize
+            && libc::lseek(fd, 0, libc::SEEK_SET) == 0
     };
-    if n != text.len() as isize {
-        // SAFETY: the read end nobody else has.
-        unsafe { libc::close(h[0]) };
+    if !ok {
+        // SAFETY: the descriptor nobody else has.
+        unsafe { libc::close(fd) };
         return -EIO;
     }
-    files::install_host(h[0], None, f & libc::O_CLOEXEC != 0)
+    files::install_host(fd, None, f & libc::O_CLOEXEC != 0)
 }
 
 pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
@@ -609,6 +640,11 @@ pub fn statfs(path: u64, buf: u64) -> i64 {
     let r = ret(unsafe { libc::statfs(cstr(&host).as_ptr(), &mut s) }.into());
     if r == 0 {
         linux_statfs(&s, buf);
+        let g = with(|fs| crate::vfs::normalize(&fs.cwd, &path));
+        if g == SELINUXFS || g.starts_with("/sys/fs/selinux/") {
+            // SAFETY: f_type, the first word of the guest's struct statfs.
+            unsafe { *(buf as *mut u64) = SELINUX_MAGIC };
+        }
     }
     r
 }
