@@ -9,16 +9,15 @@
 //! and is left alone. The SME variant also parks the guest's `TPIDR2_EL0`
 //! and zeroes it while host code runs ([thread pointer] design).
 //!
+//! Both mark the thread's task as running host code (`in_host`) for as long
+//! as the guest's own registers are not live, reaching the task through
+//! its TSD slot without a call (see [`super::task`]).
+//!
 //! [thread pointer]: https://github.com/NewbieXvwu/anzu/blob/main/docs/thread-pointer.md
 
 use std::arch::global_asm;
-use std::sync::atomic::AtomicU32;
 
-/// Set while runtime code runs on the guest thread: from system-call entry
-/// until the guest's thread pointer is back, and before the program starts.
-/// The signal handler reads it to tell guest code from host code.
-#[unsafe(no_mangle)]
-pub static ANZU_IN_HOST: AtomicU32 = AtomicU32::new(1);
+use super::task::ANZU_TASK_KEY;
 
 /// The registers of a guest at a system call, as the entry saves them.
 #[repr(C)]
@@ -56,6 +55,15 @@ global_asm!(
     \op x27, x28, [sp, #216]
     .endm
 
+    // \reg = this thread's task, through its TSD slot; clobbers \tmp.
+    .macro ANZU_TASK reg, tmp
+    mrs \reg, tpidrro_el0
+    and \reg, \reg, #0xfffffffffffffff8
+    adrp \tmp, {task_key}@PAGE
+    ldr \tmp, [\tmp, {task_key}@PAGEOFF]
+    ldr \reg, [\reg, \tmp, lsl #3]
+    .endm
+
     .macro ANZU_VECTORS opq
     add x9, sp, #288
     \opq q0, q1, [x9, #0]
@@ -82,8 +90,7 @@ global_asm!(
 \name:
     sub sp, sp, #800
     ANZU_SAVE_RESTORE stp
-    adrp x9, {in_host}@PAGE
-    add x9, x9, {in_host}@PAGEOFF
+    ANZU_TASK x9, x10
     mov w10, #1
     str w10, [x9]
     str x29, [sp, #232]
@@ -107,8 +114,7 @@ global_asm!(
     .if \sme
     msr S3_3_C13_C0_5, x9
     .endif
-    adrp x9, {in_host}@PAGE
-    add x9, x9, {in_host}@PAGEOFF
+    ANZU_TASK x9, x10
     str wzr, [x9]
     ldp x9, x10, [sp, #256]
     msr fpsr, x9
@@ -130,8 +136,7 @@ global_asm!(
     .globl _anzu_enter
     .p2align 2
 _anzu_enter:
-    adrp x4, {in_host}@PAGE
-    add x4, x4, {in_host}@PAGEOFF
+    ANZU_TASK x4, x5
     str wzr, [x4]
     cbz x3, 1f
     msr S3_3_C13_C0_5, x2
@@ -196,7 +201,7 @@ _anzu_restore_rt_sme:
     brk #0xa28
 "#,
     dispatch = sym anzu_syscall_dispatch,
-    in_host = sym ANZU_IN_HOST,
+    task_key = sym ANZU_TASK_KEY,
 );
 
 unsafe extern "C" {

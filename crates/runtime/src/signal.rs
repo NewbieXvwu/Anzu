@@ -363,47 +363,71 @@ pub fn handler_context(ctx: &Context, addrs: &FrameAddrs, sig: u32, action: &Act
     h
 }
 
-/// The guest's signal state for one process: actions, the mask, and the
-/// alternate stack.
+/// A process's signal actions, which all its threads share.
 #[derive(Clone, Debug)]
-pub struct State {
-    pub actions: [Action; NSIG as usize],
+pub struct Actions(pub [Action; NSIG as usize]);
+
+impl Default for Actions {
+    fn default() -> Self {
+        Actions([Action::default(); NSIG as usize])
+    }
+}
+
+impl Actions {
+    pub fn get(&self, sig: u32) -> &Action {
+        &self.0[sig as usize - 1]
+    }
+
+    pub fn set(&mut self, sig: u32, action: Action) {
+        self.0[sig as usize - 1] = action;
+    }
+
+    /// The actions a new program starts with after `execve`: caught
+    /// signals go back to their default action; ignored ones stay.
+    pub fn exec(&mut self) {
+        for a in &mut self.0 {
+            if a.catches() {
+                *a = Action::default();
+            }
+        }
+    }
+}
+
+/// One guest thread's signal state: its mask and alternate stack.
+#[derive(Clone, Debug)]
+pub struct Thread {
     pub mask: u64,
     pub altstack: AltStack,
 }
 
-impl Default for State {
+impl Default for Thread {
     fn default() -> Self {
-        State {
-            actions: [Action::default(); NSIG as usize],
+        Thread {
             mask: 0,
             altstack: AltStack::disabled(),
         }
     }
 }
 
-impl State {
-    pub fn action(&self, sig: u32) -> &Action {
-        &self.actions[sig as usize - 1]
-    }
-
+impl Thread {
     /// The lowest signal in `pending` that the mask lets through.
     pub fn next(&self, pending: u64) -> Option<u32> {
         let ready = pending & (!self.mask | UNBLOCKABLE);
         (ready != 0).then(|| ready.trailing_zeros() + 1)
     }
 
-    /// Delivers `sig` to a guest at `ctx`: the frame to write (where and
-    /// what goes in it is up to the caller) and the handler's registers.
-    /// `saved_mask` is the mask the frame restores, the current one unless
-    /// a call like `rt_sigsuspend` changed it for its duration.
+    /// Delivers `sig` to this thread at `ctx`: the frame to write (where
+    /// and what goes in it is up to the caller) and the handler's
+    /// registers. `saved_mask` is the mask the frame restores, the current
+    /// one unless a call like `rt_sigsuspend` changed it for its duration.
     pub fn deliver(
         &mut self,
+        actions: &mut Actions,
         ctx: &Context,
         sig: u32,
         saved_mask: u64,
     ) -> (FrameAddrs, AltStack, Context) {
-        let action = *self.action(sig);
+        let action = *actions.get(sig);
         let sp = if action.flags & SA_ONSTACK != 0
             && self.altstack.flags & SS_DISABLE == 0
             && !self.altstack.contains(ctx.sp)
@@ -421,19 +445,14 @@ impl State {
         }
         self.mask &= !UNBLOCKABLE;
         if action.flags & SA_RESETHAND != 0 {
-            self.actions[sig as usize - 1] = Action::default();
+            actions.set(sig, Action::default());
         }
         (addrs, stack, handler)
     }
 
-    /// The state a new program starts with after `execve`: caught signals
-    /// go back to their default action; ignored ones and the mask stay.
+    /// The thread a new program starts on after `execve` keeps its mask
+    /// and loses its alternate stack.
     pub fn exec(&mut self) {
-        for a in &mut self.actions {
-            if a.catches() {
-                *a = Action::default();
-            }
-        }
         self.altstack = AltStack::disabled();
     }
 }
@@ -538,8 +557,9 @@ mod tests {
 
     #[test]
     fn delivery_follows_the_action() {
-        let mut st = State::default();
-        st.actions[9] = Action {
+        let mut acts = Actions::default();
+        let mut st = Thread::default();
+        acts.0[9] = Action {
             handler: 0x5000,
             flags: SA_SIGINFO | SA_RESTORER | SA_RESETHAND,
             restorer: 0x6000,
@@ -547,7 +567,7 @@ mod tests {
         };
         assert_eq!(st.next(bit(10) | bit(17)), Some(10));
         let ctx = sample();
-        let (addrs, _, h) = st.deliver(&ctx, 10, 0);
+        let (addrs, _, h) = st.deliver(&mut acts, &ctx, 10, 0);
         assert_eq!(addrs.frame % 16, 0);
         assert!(addrs.frame + FRAME_SIZE as u64 <= ctx.sp);
         assert_eq!((h.x[0], h.x[1], h.x[2]), (10, addrs.info, addrs.ucontext));
@@ -557,26 +577,27 @@ mod tests {
         );
         assert_eq!(h.x[5], ctx.x[5]);
         assert_eq!(st.mask, bit(10) | bit(12));
-        assert_eq!(*st.action(10), Action::default());
+        assert_eq!(*acts.get(10), Action::default());
         assert_eq!(st.next(bit(10) | bit(17)), Some(17));
     }
 
     #[test]
     fn alternate_stack() {
-        let mut st = State {
+        let mut st = Thread {
             altstack: AltStack {
                 sp: 0x9000_0000,
                 flags: 0,
                 size: 0x10000,
             },
-            ..State::default()
+            ..Thread::default()
         };
-        st.actions[10] = Action {
+        let mut acts = Actions::default();
+        acts.0[10] = Action {
             handler: 1 << 20,
             flags: SA_ONSTACK,
             ..Action::default()
         };
-        let (addrs, stack, _) = st.deliver(&sample(), 11, 0);
+        let (addrs, stack, _) = st.deliver(&mut acts, &sample(), 11, 0);
         assert!(addrs.frame > 0x9000_0000 && addrs.frame < 0x9001_0000);
         assert_eq!(stack.flags & SS_ONSTACK, 0);
         assert_eq!(st.altstack.report(addrs.frame).flags, SS_ONSTACK);
@@ -595,13 +616,17 @@ mod tests {
 
     #[test]
     fn exec_keeps_ignored_signals() {
-        let mut st = State::default();
-        st.actions[0].handler = SIG_IGN;
-        st.actions[1].handler = 0x1234;
+        let mut acts = Actions::default();
+        let mut st = Thread::default();
+        acts.0[0].handler = SIG_IGN;
+        acts.0[1].handler = 0x1234;
         st.mask = bit(3);
+        st.altstack.flags = 0;
+        acts.exec();
         st.exec();
-        assert_eq!(st.actions[0].handler, SIG_IGN);
-        assert_eq!(st.actions[1].handler, SIG_DFL);
+        assert_eq!(acts.0[0].handler, SIG_IGN);
+        assert_eq!(acts.0[1].handler, SIG_DFL);
         assert_eq!(st.mask, bit(3));
+        assert_eq!(st.altstack.flags, SS_DISABLE);
     }
 }
