@@ -194,7 +194,6 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         env:
-          CCACHE_DIR: ~/.cache/ccache
           CCACHE_MAXSIZE: 2G
         run: |
           cmake --build build/art-bionic -- -k 0
