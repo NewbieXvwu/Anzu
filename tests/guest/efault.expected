@@ -1,3 +1,15 @@
 fstat unmapped: ok
 fstat read-only: ok
 fstat retry: ok
+openat split path: ok
+mkdirat path: ok
+readlinkat path: ok
+statx path: ok
+statx output: ok
+statx retry: ok
+newfstatat output: ok
+getdents64 output: ok
+getdents64 retry: ok
+getcwd output: ok
+fstatfs output: ok
+pipe2 output: ok
