@@ -8,19 +8,28 @@ name: art
 on:
   push:
     branches: [main]
-    paths: ['art/**', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
+    paths: ['art/**', '!art/**/*.md', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
   pull_request:
-    paths: ['art/**', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
+    paths: ['art/**', '!art/**/*.md', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
+  # macOS 15 once a day; see ci.yml for the time.
+  schedule:
+    - cron: '47 3 * * *'
   workflow_dispatch:
+    inputs:
+      macos:
+        description: macOS runner
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
 
 permissions:
   contents: read
 
-# A newer push to the same branch supersedes a run still waiting for macOS
-# runners.
+# A newer push to a pull request supersedes its run still waiting for macOS
+# runners; runs on main finish.
 concurrency:
-  group: art-${{ github.ref }}
-  cancel-in-progress: true
+  group: art-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   sources:
@@ -71,11 +80,12 @@ jobs:
           find work/boot-root -type f | sort
 
   macos:
-    needs: boot-root
+    # After the Linux jobs: a series that no longer applies never queues for
+    # a Mac. Pull requests and main run macOS 26, the daily run macOS 15.
+    needs: [sources, boot-root]
     strategy:
-      fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: ["${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
