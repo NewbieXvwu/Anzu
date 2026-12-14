@@ -189,7 +189,7 @@ An agent that works through issues on its own, one after another, runs this
 loop in a lane the owner gives it.
 
 - **Lanes.** Each agent-ready issue carries one lane label (`lane:cpu`,
-  `lane:runtime`, `lane:services`, `lane:astra`). An agent takes issues with
+  `lane:runtime`, `lane:services`, `lane:gpu`, `lane:astra`). An agent takes issues with
   its own lane's label. If its lane has nothing it can take, it may take an
   unclaimed issue from another lane, except `lane:astra`.
 - **Hardest tasks.** `lane:astra` holds the hardest conformance and
