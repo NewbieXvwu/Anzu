@@ -14,7 +14,7 @@ fn store() -> Properties {
 
 #[test]
 fn set_and_get() {
-    let mut props = store();
+    let props = store();
     props.set("ro.a", "1").unwrap();
     props.set("sys.b", "x").unwrap();
     props.set("other", "y").unwrap();
@@ -31,7 +31,7 @@ fn set_and_get() {
 
 #[test]
 fn rules_of_init() {
-    let mut props = store();
+    let props = store();
     props.set("ro.once", "1").unwrap();
     assert_eq!(props.set("ro.once", "2"), Err(SetError::ReadOnly));
     assert_eq!(props.get("ro.once").as_deref(), Some("1"));
@@ -63,7 +63,7 @@ fn rules_of_init() {
 
 #[test]
 fn every_change_counts_in_the_serial_area() {
-    let mut props = store();
+    let props = store();
     let mut woken = 0;
     props.set_with("sys.a", "1", &mut |_| woken += 1).unwrap();
     assert_eq!(woken, 1);
@@ -103,7 +103,7 @@ fn types() {
 
 #[test]
 fn written_files() {
-    let mut props = store();
+    let props = store();
     props.set("ro.x", "1").unwrap();
     let dir = tempfile::tempdir().unwrap();
     props.write_dir(dir.path()).unwrap();
@@ -119,7 +119,7 @@ fn written_files() {
     let area = std::fs::read(dir.path().join("u:object_r:build_prop:s0")).unwrap();
     assert_eq!(area.len(), area::AREA_SIZE);
     let index = props.area_index("ro.x").unwrap();
-    assert_eq!(area, props.areas[index].bytes());
+    assert_eq!(area, props.areas[index].snapshot());
     assert!(
         std::fs::metadata(dir.path().join(SERIAL_FILE))
             .unwrap()

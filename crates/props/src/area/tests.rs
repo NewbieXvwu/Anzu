@@ -20,7 +20,7 @@ fn layout_matches_bionic() {
     assert_eq!(LONG_MESSAGE.len(), 50);
 
     let area = Area::new();
-    let bytes = area.bytes();
+    let bytes = &area.snapshot();
     assert_eq!(bytes.len(), 128 * 1024);
     assert_eq!(u32_at(bytes, 8), Some(0x504f_5250));
     assert_eq!(u32_at(bytes, 12), Some(0xfc6e_d0ab));
@@ -31,9 +31,10 @@ fn layout_matches_bionic() {
 /// The bytes of one short property, field by field.
 #[test]
 fn one_property_bytes() {
-    let mut area = Area::new();
+    let area = Area::new();
     area.add("a", "xy").unwrap();
-    let data = &area.bytes()[HEADER..];
+    let snap = area.snapshot();
+    let data = &snap[HEADER..];
     // The root's children point at the first allocation, after the
     // backup area.
     assert_eq!(u32_at(data, N_CHILDREN), Some(112));
@@ -44,12 +45,12 @@ fn one_property_bytes() {
     assert_eq!(u32_at(data, 136), Some(2 << 24));
     assert_eq!(&data[136 + I_VALUE..136 + I_VALUE + 3], b"xy\0");
     assert_eq!(&data[136 + I_NAME..136 + I_NAME + 2], b"a\0");
-    assert_eq!(u32_at(area.bytes(), 0), Some(136 + 96 + 4));
+    assert_eq!(u32_at(&area.snapshot(), 0), Some(136 + 96 + 4));
 }
 
 #[test]
 fn levels_are_search_trees() {
-    let mut area = Area::new();
+    let area = Area::new();
     for name in ["ro.b", "ro.a", "ro.ccc", "ro.bb", "sys.x", "ro"] {
         area.add(name, name).unwrap();
     }
@@ -65,7 +66,8 @@ fn levels_are_search_trees() {
     // Shorter names sort first: under "ro", "b" is the level's root,
     // "a" (same length, smaller) is its left and "ccc" its right; "bb"
     // goes right of "b", then left of "ccc".
-    let data = &area.bytes()[HEADER..];
+    let snap = area.snapshot();
+    let data = &snap[HEADER..];
     let word = |off: usize| u32_at(data, off).unwrap() as usize;
     let name = |node: usize| &data[node + N_NAME..node + N_NAME + word(node)];
     let ro = word(N_CHILDREN);
@@ -81,10 +83,11 @@ fn levels_are_search_trees() {
 
 #[test]
 fn long_values() {
-    let mut area = Area::new();
+    let area = Area::new();
     let value = "v".repeat(200);
     let info = area.add("ro.long", &value).unwrap();
-    let data = &area.bytes()[HEADER..];
+    let snap = area.snapshot();
+    let data = &snap[HEADER..];
     let serial = u32_at(data, info).unwrap();
     assert_eq!(serial, (50 << 24) | LONG_FLAG);
     assert_eq!(
@@ -109,7 +112,7 @@ fn long_values() {
 /// value changes, then the new length and a counter that moves by two.
 #[test]
 fn update_follows_the_writer_protocol() {
-    let mut area = Area::new();
+    let area = Area::new();
     let info = area.add("sys.x", "old").unwrap();
     assert_eq!(area.read(info).2, 3 << 24);
 
@@ -119,7 +122,8 @@ fn update_follows_the_writer_protocol() {
     })
     .unwrap();
     assert_eq!(woken, [(5 << 24) | 2]);
-    let data = &area.bytes()[HEADER..];
+    let snap = area.snapshot();
+    let data = &snap[HEADER..];
     // The old value, with its NUL, stays in the backup area.
     assert_eq!(&data[BACKUP..BACKUP + 4], b"old\0");
     assert_eq!(
@@ -130,7 +134,7 @@ fn update_follows_the_writer_protocol() {
     area.update(info, "", &mut |_| {}).unwrap();
     assert_eq!(area.read(info).2, 4);
     assert_eq!(
-        &area.bytes()[HEADER + BACKUP..HEADER + BACKUP + 6],
+        &area.snapshot()[HEADER + BACKUP..HEADER + BACKUP + 6],
         b"newer\0"
     );
     assert_eq!(
@@ -141,7 +145,7 @@ fn update_follows_the_writer_protocol() {
 
 #[test]
 fn a_full_area_says_so() {
-    let mut area = Area::new();
+    let area = Area::new();
     let mut added = 0;
     loop {
         match area.add(&format!("p.n{added}"), "value") {
