@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Callback interface for system registers not owned by the interpreter.
+//!
+//! The interpreter owns thread-local architectural state that instructions
+//! directly mutate (`NZCV`, `DIT`, `FPCR`, `FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`,
+//! `DCZID_EL0`, `CNTFRQ_EL0`, `CNTVCT_EL0`). Every other `MRS`/`MSR` (such as
+//! `CTR_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1`, `ID_AA64*`, `TPIDR2_EL0`,
+//! `SVCR`, and `TCO`) is delegated to [`SysRegHandler`] so the runtime controls
+//! the guest's CPU model and hidden-extension behaviour.
+
+use crate::features::{DEFAULT_CTR_EL0, INTERP_ID_REGS, IdRegs};
+
+/// Encodes a 16-bit system-register key `op0:op1:CRn:CRm:op2` (instruction
+/// bits `20:5`).
+#[must_use]
+pub const fn key(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+}
+
+pub const CTR_EL0: u32 = key(3, 3, 0, 0, 1);
+pub const MIDR_EL1: u32 = key(3, 0, 0, 0, 0);
+pub const MPIDR_EL1: u32 = key(3, 0, 0, 0, 5);
+pub const REVIDR_EL1: u32 = key(3, 0, 0, 0, 6);
+
+pub const ID_AA64PFR0_EL1: u32 = key(3, 0, 0, 4, 0);
+pub const ID_AA64PFR1_EL1: u32 = key(3, 0, 0, 4, 1);
+pub const ID_AA64ZFR0_EL1: u32 = key(3, 0, 0, 4, 4);
+pub const ID_AA64SMFR0_EL1: u32 = key(3, 0, 0, 4, 5);
+pub const ID_AA64DFR0_EL1: u32 = key(3, 0, 0, 5, 0);
+pub const ID_AA64DFR1_EL1: u32 = key(3, 0, 0, 5, 1);
+pub const ID_AA64ISAR0_EL1: u32 = key(3, 0, 0, 6, 0);
+pub const ID_AA64ISAR1_EL1: u32 = key(3, 0, 0, 6, 1);
+pub const ID_AA64ISAR2_EL1: u32 = key(3, 0, 0, 6, 2);
+pub const ID_AA64MMFR0_EL1: u32 = key(3, 0, 0, 7, 0);
+pub const ID_AA64MMFR1_EL1: u32 = key(3, 0, 0, 7, 1);
+pub const ID_AA64MMFR2_EL1: u32 = key(3, 0, 0, 7, 2);
+pub const ID_AA64MMFR3_EL1: u32 = key(3, 0, 0, 7, 3);
+pub const ID_AA64MMFR4_EL1: u32 = key(3, 0, 0, 7, 4);
+
+pub const TPIDR2_EL0: u32 = key(3, 3, 13, 0, 5);
+pub const SVCR: u32 = key(3, 3, 4, 2, 2);
+pub const TCO: u32 = key(3, 3, 4, 2, 7);
+
+/// Immediate `MSR` PSTATE field updates not owned by the interpreter
+/// (`MSR SVCRSM/SVCRZA/SVCRSMZA, #imm` and `MSR TCO, #imm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PstateImm {
+    /// `MSR SVCRSM, #imm` (`op1=011, CRm=001x, op2=011`).
+    SvcrSm(bool),
+    /// `MSR SVCRZA, #imm` (`op1=011, CRm=010x, op2=011`).
+    SvcrZa(bool),
+    /// `MSR SVCRSMZA, #imm` (`op1=011, CRm=011x, op2=011`).
+    SvcrSmZa(bool),
+    /// `MSR TCO, #imm` (`op1=011, CRm=000x, op2=100`).
+    Tco(bool),
+}
+
+/// Callback invoked for `MRS`/`MSR` of system registers the interpreter does
+/// not own.
+pub trait SysRegHandler {
+    /// Handles `MRS Xt, <sysreg>`. Return `None` to raise `Exit::Undefined`.
+    fn read(&mut self, reg: u32) -> Option<u64>;
+
+    /// Handles `MSR <sysreg>, Xt`. Return `false` to raise `Exit::Undefined`.
+    fn write(&mut self, _reg: u32, _value: u64) -> bool {
+        false
+    }
+
+    /// Handles immediate PSTATE writes (`SVCRSM`/`SVCRZA`/`SVCRSMZA`/`TCO`).
+    /// Return `false` to raise `Exit::Undefined`.
+    fn write_pstate_imm(&mut self, _field: PstateImm) -> bool {
+        false
+    }
+}
+
+/// Default handler reporting [`DEFAULT_CTR_EL0`] and the full interpreter ID
+/// register set ([`INTERP_ID_REGS`]), matching Linux's EL0 `HWCAP_CPUID` space.
+///
+/// `TPIDR2_EL0`, `SVCR`, and `TCO` are left unimplemented (`None` / `false`)
+/// unless overridden by a runtime handler.
+#[derive(Clone, Copy, Debug)]
+pub struct DefaultSysRegs {
+    pub ctr_el0: u64,
+    pub id_regs: IdRegs,
+}
+
+impl Default for DefaultSysRegs {
+    fn default() -> Self {
+        Self {
+            ctr_el0: DEFAULT_CTR_EL0,
+            id_regs: INTERP_ID_REGS,
+        }
+    }
+}
+
+impl DefaultSysRegs {
+    /// Returns the EL0 `HWCAP_CPUID` value for `reg`, or `None` outside the
+    /// Linux-emulated identification space (`MIDR_EL1`, `MPIDR_EL1`,
+    /// `REVIDR_EL1`, and `op0=3, op1=0, CRn=0, CRm=1..=7`).
+    #[must_use]
+    pub fn read_id_reg(&self, reg: u32) -> Option<u64> {
+        match reg {
+            MIDR_EL1 => Some(self.id_regs.midr_el1),
+            MPIDR_EL1 => Some(1 << 31),
+            REVIDR_EL1 => Some(0),
+            ID_AA64PFR0_EL1 => Some(self.id_regs.id_aa64pfr0_el1),
+            ID_AA64ISAR0_EL1 => Some(self.id_regs.id_aa64isar0_el1),
+            ID_AA64ISAR1_EL1 => Some(self.id_regs.id_aa64isar1_el1),
+            ID_AA64MMFR2_EL1 => Some(self.id_regs.id_aa64mmfr2_el1),
+            ID_AA64DFR0_EL1 => Some(0x6),
+            ID_AA64MMFR0_EL1 => Some(0xFF00_0000),
+            // Linux emulates the entire EL1 ID space (op0=3, op1=0, CRn=0,
+            // CRm=1..=7) at EL0, returning 0 for reserved/unadvertised regs.
+            k if (k >> 7) == (3 << 7) && (1..=7).contains(&((k >> 3) & 0xf)) => Some(0),
+            _ => None,
+        }
+    }
+}
+
+impl SysRegHandler for DefaultSysRegs {
+    fn read(&mut self, reg: u32) -> Option<u64> {
+        if reg == CTR_EL0 {
+            return Some(self.ctr_el0);
+        }
+        self.read_id_reg(reg)
+    }
+}
