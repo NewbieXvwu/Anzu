@@ -7,6 +7,7 @@
 
 pub mod backend;
 pub mod fake;
+pub mod file;
 pub mod gem;
 pub mod mem;
 
@@ -15,5 +16,9 @@ pub use backend::{
     MAX_RINGS,
 };
 pub use fake::FakeBackend;
+pub use file::{
+    DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL,
+    DrmDevice, DrmFile,
+};
 pub use gem::{GemObject, GemTable};
 pub use mem::{NoMemory, TestMemory, UserMemory};
