@@ -8,6 +8,7 @@ mod fs;
 mod process;
 mod signal;
 mod syscall;
+mod task;
 mod translated;
 mod vm;
 
@@ -361,6 +362,7 @@ pub fn run(
         entry::anzu_syscall_entry as *const () as u64
     };
     translated::set_slots([entry_fn, 8 * key as u64]);
+    task::init()?;
     signal::init(opts.sigmask, opts.sigign, sme)?;
 
     let loaded = map_image(&program)?;
