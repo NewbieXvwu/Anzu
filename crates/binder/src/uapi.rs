@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Binder's user ABI on arm64 (64-bit `binder_size_t` and `binder_uintptr_t`).
 //!
-//! Written from bionic's `libc/kernel/uapi/linux/android/binder.h` at
-//! `android17-release` (bionic 06356e41c5ed7b12220b24c05ba4fdb873b126a7),
-//! which `main` matched when this was written. Structures are encoded and
-//! decoded field by field in little-endian order, so their layout does not
-//! depend on the host.
+//! Structures follow bionic's `libc/kernel/uapi/linux/android/binder.h` and
+//! are encoded and decoded field by field in little-endian order, so their
+//! layout does not depend on the host. Their sizes, and every ioctl, command
+//! and type number, are checked against or taken from the generated
+//! `anzu_abi::uapi`.
 
 /// A structure with a fixed little-endian wire layout.
 pub trait Wire: Sized + Copy {
@@ -230,125 +230,39 @@ wire_struct! {
     }
 }
 
-const fn pack_chars(c1: u8, c2: u8, c3: u8, c4: u8) -> u32 {
-    (c1 as u32) << 24 | (c2 as u32) << 16 | (c3 as u32) << 8 | c4 as u32
-}
-const B_TYPE_LARGE: u8 = 0x85;
+// Every number below comes from `anzu_abi::uapi`, which `tools/gen-uapi.py`
+// generates from bionic's header, so the codec cannot drift from it.
+pub use anzu_abi::uapi::{
+    BC_ACQUIRE, BC_ACQUIRE_DONE, BC_ACQUIRE_RESULT, BC_ATTEMPT_ACQUIRE,
+    BC_CLEAR_DEATH_NOTIFICATION, BC_CLEAR_FREEZE_NOTIFICATION, BC_DEAD_BINDER_DONE, BC_DECREFS,
+    BC_ENTER_LOOPER, BC_EXIT_LOOPER, BC_FREE_BUFFER, BC_FREEZE_NOTIFICATION_DONE, BC_INCREFS,
+    BC_INCREFS_DONE, BC_REGISTER_LOOPER, BC_RELEASE, BC_REPLY, BC_REPLY_SG,
+    BC_REQUEST_DEATH_NOTIFICATION, BC_REQUEST_FREEZE_NOTIFICATION, BC_TRANSACTION,
+    BC_TRANSACTION_SG, BINDER_BUFFER_FLAG_HAS_PARENT, BINDER_ENABLE_ONEWAY_SPAM_DETECTION,
+    BINDER_FREEZE, BINDER_GET_EXTENDED_ERROR, BINDER_GET_FROZEN_INFO, BINDER_GET_NODE_DEBUG_INFO,
+    BINDER_GET_NODE_INFO_FOR_REF, BINDER_SET_CONTEXT_MGR, BINDER_SET_CONTEXT_MGR_EXT,
+    BINDER_SET_IDLE_PRIORITY, BINDER_SET_IDLE_TIMEOUT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
+    BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_FDA, BINDER_TYPE_HANDLE, BINDER_TYPE_PTR,
+    BINDER_TYPE_WEAK_BINDER, BINDER_TYPE_WEAK_HANDLE, BINDER_VERSION, BINDER_WRITE_READ,
+    BR_ACQUIRE, BR_ACQUIRE_RESULT, BR_ATTEMPT_ACQUIRE, BR_CLEAR_DEATH_NOTIFICATION_DONE,
+    BR_CLEAR_FREEZE_NOTIFICATION_DONE, BR_DEAD_BINDER, BR_DEAD_REPLY, BR_DECREFS, BR_ERROR,
+    BR_FAILED_REPLY, BR_FINISHED, BR_FROZEN_BINDER, BR_FROZEN_REPLY, BR_INCREFS, BR_NOOP, BR_OK,
+    BR_ONEWAY_SPAM_SUSPECT, BR_RELEASE, BR_REPLY, BR_SPAWN_LOOPER, BR_TRANSACTION,
+    BR_TRANSACTION_COMPLETE, BR_TRANSACTION_PENDING_FROZEN, BR_TRANSACTION_SEC_CTX,
+    FLAT_BINDER_FLAG_ACCEPTS_FDS, FLAT_BINDER_FLAG_INHERIT_RT, FLAT_BINDER_FLAG_PRIORITY_MASK,
+    FLAT_BINDER_FLAG_SCHED_POLICY_MASK, FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT,
+    FLAT_BINDER_FLAG_TXN_SECURITY_CTX, TF_ACCEPT_FDS, TF_CLEAR_BUF, TF_ONE_WAY, TF_ROOT_OBJECT,
+    TF_STATUS_CODE, TF_UPDATE_TXN,
+};
 
-pub const BINDER_TYPE_BINDER: u32 = pack_chars(b's', b'b', b'*', B_TYPE_LARGE);
-pub const BINDER_TYPE_WEAK_BINDER: u32 = pack_chars(b'w', b'b', b'*', B_TYPE_LARGE);
-pub const BINDER_TYPE_HANDLE: u32 = pack_chars(b's', b'h', b'*', B_TYPE_LARGE);
-pub const BINDER_TYPE_WEAK_HANDLE: u32 = pack_chars(b'w', b'h', b'*', B_TYPE_LARGE);
-pub const BINDER_TYPE_FD: u32 = pack_chars(b'f', b'd', b'*', B_TYPE_LARGE);
-pub const BINDER_TYPE_FDA: u32 = pack_chars(b'f', b'd', b'a', B_TYPE_LARGE);
-pub const BINDER_TYPE_PTR: u32 = pack_chars(b'p', b't', b'*', B_TYPE_LARGE);
-
-pub const FLAT_BINDER_FLAG_PRIORITY_MASK: u32 = 0xff;
-pub const FLAT_BINDER_FLAG_ACCEPTS_FDS: u32 = 0x100;
-pub const FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT: u32 = 9;
-pub const FLAT_BINDER_FLAG_SCHED_POLICY_MASK: u32 = 3 << FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT;
-pub const FLAT_BINDER_FLAG_INHERIT_RT: u32 = 0x800;
-pub const FLAT_BINDER_FLAG_TXN_SECURITY_CTX: u32 = 0x1000;
-
-pub const BINDER_BUFFER_FLAG_HAS_PARENT: u32 = 0x01;
-
-pub const BINDER_CURRENT_PROTOCOL_VERSION: i32 = 8;
-
-pub const TF_ONE_WAY: u32 = 0x01;
-pub const TF_ROOT_OBJECT: u32 = 0x04;
-pub const TF_STATUS_CODE: u32 = 0x08;
-pub const TF_ACCEPT_FDS: u32 = 0x10;
-pub const TF_CLEAR_BUF: u32 = 0x20;
-pub const TF_UPDATE_TXN: u32 = 0x40;
-
-// asm-generic/ioctl.h, which arm64 uses.
-const IOC_NONE: u32 = 0;
-const IOC_WRITE: u32 = 1;
-const IOC_READ: u32 = 2;
-
-const fn ioc(dir: u32, ty: u8, nr: u32, size: usize) -> u32 {
-    dir << 30 | (size as u32) << 16 | (ty as u32) << 8 | nr
-}
-const fn io(ty: u8, nr: u32) -> u32 {
-    ioc(IOC_NONE, ty, nr, 0)
-}
-const fn iow(ty: u8, nr: u32, size: usize) -> u32 {
-    ioc(IOC_WRITE, ty, nr, size)
-}
-const fn ior(ty: u8, nr: u32, size: usize) -> u32 {
-    ioc(IOC_READ, ty, nr, size)
-}
-const fn iowr(ty: u8, nr: u32, size: usize) -> u32 {
-    ioc(IOC_READ | IOC_WRITE, ty, nr, size)
-}
+/// `BINDER_CURRENT_PROTOCOL_VERSION`, typed as `struct binder_version` holds it.
+pub const BINDER_CURRENT_PROTOCOL_VERSION: i32 =
+    anzu_abi::uapi::BINDER_CURRENT_PROTOCOL_VERSION as i32;
 
 /// The size field of an ioctl or command number (`_IOC_SIZE`).
 pub const fn ioc_size(nr: u32) -> usize {
     ((nr >> 16) & 0x3fff) as usize
 }
-
-pub const BINDER_WRITE_READ: u32 = iowr(b'b', 1, WriteRead::SIZE);
-pub const BINDER_SET_IDLE_TIMEOUT: u32 = iow(b'b', 3, 8);
-pub const BINDER_SET_MAX_THREADS: u32 = iow(b'b', 5, 4);
-pub const BINDER_SET_IDLE_PRIORITY: u32 = iow(b'b', 6, 4);
-pub const BINDER_SET_CONTEXT_MGR: u32 = iow(b'b', 7, 4);
-pub const BINDER_THREAD_EXIT: u32 = iow(b'b', 8, 4);
-pub const BINDER_VERSION: u32 = iowr(b'b', 9, Version::SIZE);
-pub const BINDER_GET_NODE_DEBUG_INFO: u32 = iowr(b'b', 11, NodeDebugInfo::SIZE);
-pub const BINDER_GET_NODE_INFO_FOR_REF: u32 = iowr(b'b', 12, NodeInfoForRef::SIZE);
-pub const BINDER_SET_CONTEXT_MGR_EXT: u32 = iow(b'b', 13, FlatBinderObject::SIZE);
-pub const BINDER_FREEZE: u32 = iow(b'b', 14, FreezeInfo::SIZE);
-pub const BINDER_GET_FROZEN_INFO: u32 = iowr(b'b', 15, FrozenStatusInfo::SIZE);
-pub const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u32 = iow(b'b', 16, 4);
-pub const BINDER_GET_EXTENDED_ERROR: u32 = iowr(b'b', 17, ExtendedError::SIZE);
-
-pub const BR_ERROR: u32 = ior(b'r', 0, 4);
-pub const BR_OK: u32 = io(b'r', 1);
-pub const BR_TRANSACTION_SEC_CTX: u32 = ior(b'r', 2, TransactionDataSecctx::SIZE);
-pub const BR_TRANSACTION: u32 = ior(b'r', 2, TransactionData::SIZE);
-pub const BR_REPLY: u32 = ior(b'r', 3, TransactionData::SIZE);
-pub const BR_ACQUIRE_RESULT: u32 = ior(b'r', 4, 4);
-pub const BR_DEAD_REPLY: u32 = io(b'r', 5);
-pub const BR_TRANSACTION_COMPLETE: u32 = io(b'r', 6);
-pub const BR_INCREFS: u32 = ior(b'r', 7, PtrCookie::SIZE);
-pub const BR_ACQUIRE: u32 = ior(b'r', 8, PtrCookie::SIZE);
-pub const BR_RELEASE: u32 = ior(b'r', 9, PtrCookie::SIZE);
-pub const BR_DECREFS: u32 = ior(b'r', 10, PtrCookie::SIZE);
-pub const BR_ATTEMPT_ACQUIRE: u32 = ior(b'r', 11, 20);
-pub const BR_NOOP: u32 = io(b'r', 12);
-pub const BR_SPAWN_LOOPER: u32 = io(b'r', 13);
-pub const BR_FINISHED: u32 = io(b'r', 14);
-pub const BR_DEAD_BINDER: u32 = ior(b'r', 15, 8);
-pub const BR_CLEAR_DEATH_NOTIFICATION_DONE: u32 = ior(b'r', 16, 8);
-pub const BR_FAILED_REPLY: u32 = io(b'r', 17);
-pub const BR_FROZEN_REPLY: u32 = io(b'r', 18);
-pub const BR_ONEWAY_SPAM_SUSPECT: u32 = io(b'r', 19);
-pub const BR_TRANSACTION_PENDING_FROZEN: u32 = io(b'r', 20);
-pub const BR_FROZEN_BINDER: u32 = ior(b'r', 21, FrozenStateInfo::SIZE);
-pub const BR_CLEAR_FREEZE_NOTIFICATION_DONE: u32 = ior(b'r', 22, 8);
-
-pub const BC_TRANSACTION: u32 = iow(b'c', 0, TransactionData::SIZE);
-pub const BC_REPLY: u32 = iow(b'c', 1, TransactionData::SIZE);
-pub const BC_ACQUIRE_RESULT: u32 = iow(b'c', 2, 4);
-pub const BC_FREE_BUFFER: u32 = iow(b'c', 3, 8);
-pub const BC_INCREFS: u32 = iow(b'c', 4, 4);
-pub const BC_ACQUIRE: u32 = iow(b'c', 5, 4);
-pub const BC_RELEASE: u32 = iow(b'c', 6, 4);
-pub const BC_DECREFS: u32 = iow(b'c', 7, 4);
-pub const BC_INCREFS_DONE: u32 = iow(b'c', 8, PtrCookie::SIZE);
-pub const BC_ACQUIRE_DONE: u32 = iow(b'c', 9, PtrCookie::SIZE);
-pub const BC_ATTEMPT_ACQUIRE: u32 = iow(b'c', 10, 8);
-pub const BC_REGISTER_LOOPER: u32 = io(b'c', 11);
-pub const BC_ENTER_LOOPER: u32 = io(b'c', 12);
-pub const BC_EXIT_LOOPER: u32 = io(b'c', 13);
-pub const BC_REQUEST_DEATH_NOTIFICATION: u32 = iow(b'c', 14, HandleCookie::SIZE);
-pub const BC_CLEAR_DEATH_NOTIFICATION: u32 = iow(b'c', 15, HandleCookie::SIZE);
-pub const BC_DEAD_BINDER_DONE: u32 = iow(b'c', 16, 8);
-pub const BC_TRANSACTION_SG: u32 = iow(b'c', 17, TransactionDataSg::SIZE);
-pub const BC_REPLY_SG: u32 = iow(b'c', 18, TransactionDataSg::SIZE);
-pub const BC_REQUEST_FREEZE_NOTIFICATION: u32 = iow(b'c', 19, HandleCookie::SIZE);
-pub const BC_CLEAR_FREEZE_NOTIFICATION: u32 = iow(b'c', 20, HandleCookie::SIZE);
-pub const BC_FREEZE_NOTIFICATION_DONE: u32 = iow(b'c', 21, 8);
 
 #[cfg(test)]
 mod tests {
@@ -372,6 +286,47 @@ mod tests {
     }
 
     #[test]
+    fn sizes_match_the_generated_bindings() {
+        use anzu_abi::uapi as g;
+        use core::mem::size_of;
+        assert_eq!(WriteRead::SIZE, size_of::<g::binder_write_read>());
+        assert_eq!(Version::SIZE, size_of::<g::binder_version>());
+        assert_eq!(NodeDebugInfo::SIZE, size_of::<g::binder_node_debug_info>());
+        assert_eq!(
+            NodeInfoForRef::SIZE,
+            size_of::<g::binder_node_info_for_ref>()
+        );
+        assert_eq!(FreezeInfo::SIZE, size_of::<g::binder_freeze_info>());
+        assert_eq!(
+            FrozenStatusInfo::SIZE,
+            size_of::<g::binder_frozen_status_info>()
+        );
+        assert_eq!(
+            FrozenStateInfo::SIZE,
+            size_of::<g::binder_frozen_state_info>()
+        );
+        assert_eq!(ExtendedError::SIZE, size_of::<g::binder_extended_error>());
+        assert_eq!(
+            TransactionData::SIZE,
+            size_of::<g::binder_transaction_data>()
+        );
+        assert_eq!(
+            TransactionDataSecctx::SIZE,
+            size_of::<g::binder_transaction_data_secctx>()
+        );
+        assert_eq!(
+            TransactionDataSg::SIZE,
+            size_of::<g::binder_transaction_data_sg>()
+        );
+        assert_eq!(PtrCookie::SIZE, size_of::<g::binder_ptr_cookie>());
+        assert_eq!(HandleCookie::SIZE, size_of::<g::binder_handle_cookie>());
+        assert_eq!(FlatBinderObject::SIZE, size_of::<g::flat_binder_object>());
+        assert_eq!(FdObject::SIZE, size_of::<g::binder_fd_object>());
+        assert_eq!(BufferObject::SIZE, size_of::<g::binder_buffer_object>());
+        assert_eq!(FdArrayObject::SIZE, size_of::<g::binder_fd_array_object>());
+    }
+
+    #[test]
     fn numbers_match_the_header() {
         assert_eq!(BINDER_WRITE_READ, 0xc030_6201);
         assert_eq!(BINDER_VERSION, 0xc004_6209);
@@ -385,6 +340,9 @@ mod tests {
         assert_eq!(BR_TRANSACTION, 0x8040_7202);
         assert_eq!(BR_TRANSACTION_SEC_CTX, 0x8048_7202);
         assert_eq!(BR_ERROR, 0x8004_7200);
+        // struct binder_pri_ptr_cookie is 24 bytes on arm64 (padding after
+        // its __s32 priority).
+        assert_eq!(BR_ATTEMPT_ACQUIRE, 0x8018_720b);
         assert_eq!(BINDER_TYPE_BINDER, 0x7362_2a85);
         assert_eq!(BINDER_TYPE_PTR, 0x7074_2a85);
     }
