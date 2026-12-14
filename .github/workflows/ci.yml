@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Linux first, macOS last: host-neutral checks run on Linux, and the guest
-# workflow, whose macOS job is the only part that needs a Mac, starts only
-# once they pass. Pull requests run macOS 26; macOS 15 runs once a day.
+# The guest workflow starts after the Linux Rust checks. The full image
+# survey runs independently. Pull requests run macOS 26, macOS 15 runs daily.
 name: CI
 
 on:
@@ -75,7 +74,7 @@ jobs:
       - run: python3 -m py_compile tools/*.py
 
   guest:
-    needs: [changes, rust, image]
+    needs: [changes, rust]
     if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/guest.yml
     with:
