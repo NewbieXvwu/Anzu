@@ -1,0 +1,7 @@
+ctr lines ok
+sysconf dcache ok
+sysconf icache ok
+midr ok
+mpidr ok
+isar0 ok
+id_reads ok
