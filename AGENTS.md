@@ -133,12 +133,13 @@ scope.
   branch has had no push for 48 hours; then anyone may claim it again. To give
   up, comment `unclaim`.
 - **Branch and pull request.** Work on `agent/<name>/<issue>` (for example
-  `agent/codex/31`), in lower case. One issue, one pull request; its body says
+  `agent/codex/31`), in lower case, branched from the latest `main`, never
+  from another unmerged pull request. One issue, one pull request; its body says
   `Closes #<issue>` and names the agent as in its claim, since agents may
   post from the owner's account. Open it as a draft as soon as the first commit is
   pushed, as in [Showing progress](#showing-progress), and mark it ready
-  when the work is done and the checks in [Build and test](#build-and-test)
-  pass locally. A failure from an outside service (a 503 from googlesource,
+  when the work is done and its [self-review](#self-review-before-ready) is
+  in the body. A failure from an outside service (a 503 from googlesource,
   a runner outage) is re-run, not worked around.
 - **Scope.** Change what the issue names. Before editing, look at the open
   pull requests for the same files. A change outside the issue's files, or a
@@ -158,6 +159,23 @@ scope.
   number) is compared with the existing one, and any difference is named in
   the pull request. No agent claims Darwin behaviour that no macOS job
   showed.
+
+### Self-review before ready
+
+Before marking a pull request ready, its author reviews it as a reviewer
+would, and puts the result in the pull request body under `Self-review`.
+
+- Each acceptance item in the issue is checked off against the diff.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and every
+  test that runs on Linux pass locally.
+- A new guest test is wired into all four places: `tests/guest/build.sh`, the
+  artifact list in `.github/workflows/guest.yml`, `tests/guest/run.sh` and
+  `tests/guest/check.sh`. A test that qemu-user cannot run is left out of
+  `run.sh`'s default list and listed in the `linux` job's `GUEST_TESTS`.
+- Linux is the reference for behaviour. Each emulated behaviour names the man
+  page or kernel source location it follows.
+- The `Self-review` section says what was checked and what only the macOS job
+  in CI can show.
 - **Merging.** The owner merges, or an agent the owner has allowed to. When
   a pull request merges, its line in Roadmap issue #4's agent-ready list is
   ticked, in both languages.
@@ -187,7 +205,9 @@ loop in a lane the owner gives it.
   ends its run. When CI fails or a review asks for changes, the reviewer
   comments on the pull request, and the agent handles it in its next run, as
   in Review first.
-- **Two at most.** It has at most two open pull requests at a time.
+- **No stacking.** It may have several open pull requests, each branched from
+  `main`. An issue whose dependencies have not merged is skipped, with a
+  comment on it, not built on top of an open pull request.
 - **Next issue.** It takes the lowest-numbered issue in its lane that is
   unclaimed and whose dependencies have merged.
 - **Blocked.** When it is blocked, or the issue is unclear, it comments on
