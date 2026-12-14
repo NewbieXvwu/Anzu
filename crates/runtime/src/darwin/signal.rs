@@ -65,7 +65,20 @@ impl<T> Shared<T> {
 pub(super) struct ProcessSignals {
     actions: Shared<Actions>,
 }
+
+impl ProcessSignals {
+    /// Copies `from`'s actions, as `fork` does.
+    pub fn copy_from(&self, from: &ProcessSignals) {
+        // SAFETY: called for a new process, before any of its threads runs,
+        // by the one thread of the process `from` belongs to.
+        unsafe { *self.actions.get() = from.actions.get().clone() };
+    }
+}
+
 static SME: AtomicBool = AtomicBool::new(false);
+/// Set once a second guest process exists: every host signal then reaches
+/// the runtime, which applies the action of the process it arrives in.
+static ROUTE_ALL: AtomicBool = AtomicBool::new(false);
 
 /// A guest thread's signal state, kept in its task.
 pub(super) struct TaskSignals {
@@ -156,7 +169,7 @@ pub(super) fn init(sme: bool) -> Result<(), String> {
 /// Gives the calling host thread its own stack for the host handler:
 /// guest frames go just below the guest's stack pointer, where Darwin
 /// would otherwise put its own.
-fn host_altstack() -> Result<(), String> {
+pub(super) fn host_altstack() -> Result<(), String> {
     const ALT: usize = 256 << 10;
     // SAFETY: a fresh mapping that lives as long as the thread.
     unsafe {
@@ -200,7 +213,7 @@ fn install(s: u32) {
     }
     let a = *actions().get(s);
     // SIGTRAP always reaches the runtime, which uses it to switch contexts.
-    let handler = if a.catches() || s == sig::SIGTRAP {
+    let handler = if a.catches() || s == sig::SIGTRAP || ROUTE_ALL.load(Ordering::Relaxed) {
         on_signal as *const () as libc::sighandler_t
     } else if a.handler == SIG_IGN && SYNCHRONOUS & bit(s) == 0 {
         libc::SIG_IGN
@@ -219,7 +232,46 @@ fn install(s: u32) {
     }
 }
 
-fn block_all() -> libc::sigset_t {
+/// Routes every host signal through the runtime, for a second process;
+/// see [`ROUTE_ALL`].
+pub(super) fn route_all() {
+    if !ROUTE_ALL.swap(true, Ordering::SeqCst) {
+        reinstall_all();
+    }
+}
+
+/// Makes every host action match the calling thread's process.
+pub(super) fn reinstall_all() {
+    for s in 1..=NSIG {
+        install(s);
+    }
+}
+
+/// Whether the calling thread's process ignores `s`.
+fn ignored(s: u32) -> bool {
+    let a = actions().get(s);
+    a.handler == SIG_IGN || (a.handler == SIG_DFL && DEFAULT_IGNORED & bit(s) != 0)
+}
+
+/// The next pending signal the calling thread would take now, after
+/// dropping pending signals it ignores and does not block, which Linux
+/// discards.
+fn next_deliverable() -> Option<u32> {
+    let mask = thread().mask;
+    let mut drop = 0;
+    let p = pending().load(Ordering::SeqCst);
+    for s in 1..=NSIG {
+        if p & bit(s) != 0 && mask & bit(s) == 0 && ignored(s) {
+            drop |= bit(s);
+        }
+    }
+    if drop != 0 {
+        pending().fetch_and(!drop, Ordering::SeqCst);
+    }
+    thread().next(pending().load(Ordering::SeqCst))
+}
+
+pub(super) fn block_all() -> libc::sigset_t {
     // SAFETY: plain mask calls.
     unsafe {
         let mut all: libc::sigset_t = std::mem::zeroed();
@@ -312,21 +364,34 @@ fn take_pending() -> Option<(u32, SigInfo)> {
     Some((s, unsafe { sigs().info.get()[s as usize - 1] }))
 }
 
-/// Ends the process the way the default action of `s` would.
+/// Ends the process the way the default action of `s` would, from host
+/// code: the host process for the first guest process, only the guest
+/// process for any other.
 fn default_action(s: u32) -> ! {
-    if let Some(d) = to_darwin(s) {
-        // SAFETY: plain signal calls.
-        unsafe {
-            libc::signal(d as i32, libc::SIG_DFL);
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, d as i32);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            libc::raise(d as i32);
-        }
+    if task::process().is_first() {
+        task::exit_host(s as i32);
     }
-    // SAFETY: plain exit.
-    unsafe { libc::_exit(128 + s as i32) }
+    end_group(s as i32)
+}
+
+/// [`default_action`] from the host handler, with guest code interrupted
+/// at `uc`: the handler returns into the end of the process, on the
+/// thread's host stack with every host signal blocked, so that Darwin
+/// knows the alternate stack is free again.
+fn default_action_in_handler(s: u32, uc: *mut libc::ucontext_t) {
+    if task::process().is_first() {
+        task::exit_host(s as i32);
+    }
+    // SAFETY: Darwin passed a valid ucontext.
+    unsafe {
+        let uc = &mut *uc;
+        uc.uc_sigmask = !0;
+        let mc = &mut *uc.uc_mcontext;
+        mc.__ss.__pc = killed as *const () as u64;
+        mc.__ss.__x[0] = s as u64;
+        mc.__ss.__sp = task::this().exit_stack;
+        mc.__ss.__lr = 0;
+    }
 }
 
 /// Queues `s` for the calling thread from runtime code (a signal the host
@@ -384,8 +449,8 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         // Another thread queued a signal for this one: deliver it now in
         // guest code; in host code, the EINTR this caused is enough.
         if in_guest {
-            deliver_pending(mc);
-        } else if thread().next(pending().load(Ordering::SeqCst)).is_some() {
+            deliver_pending(mc, uc.cast());
+        } else if next_deliverable().is_some() {
             super::futex::signalled(task);
         }
         return;
@@ -395,6 +460,11 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
     if synchronous {
         let deliverable = in_guest && actions().get(s).catches() && thread().mask & bit(s) == 0;
+        if !deliverable && in_guest && !task.process.is_first() {
+            // A later process ends alone.
+            default_action_in_handler(s, uc.cast());
+            return;
+        }
         if !deliverable {
             // A fault in the runtime, or one the guest does not handle: let
             // the faulting instruction run again under the default action.
@@ -411,20 +481,24 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         to_mcontext(&handler, mc);
         return;
     }
+    if thread().mask & bit(s) == 0 && ignored(s) {
+        // Linux discards an ignored signal the thread does not block.
+        return;
+    }
     // SAFETY: every host signal is blocked while this handler runs, and
     // host code reads the slot only with them blocked.
     unsafe { task.signals.info.get()[s as usize - 1] = linfo };
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
     if in_guest {
-        deliver_pending(mc);
+        deliver_pending(mc, uc.cast());
     } else if thread().mask & bit(s) == 0 {
         super::futex::signalled(task);
     }
 }
 
-/// In the host handler, with guest code interrupted at `mc`: delivers the
-/// next pending signal the mask lets through, if any.
-fn deliver_pending(mc: &mut libc::__darwin_mcontext64) {
+/// In the host handler, with guest code interrupted at `mc` (of `uc`):
+/// delivers the next pending signal the mask lets through, if any.
+fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t) {
     let Some((s, linfo)) = take_pending() else {
         return;
     };
@@ -433,7 +507,8 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64) {
         if a.handler == SIG_IGN || DEFAULT_IGNORED & bit(s) != 0 {
             return;
         }
-        default_action(s);
+        default_action_in_handler(s, uc);
+        return;
     }
     let ctx = from_mcontext(mc);
     let mask = thread().mask;
@@ -451,14 +526,48 @@ const WAKE: i32 = libc::SIGINFO;
 
 /// Queues `s` for the guest thread `task` from another thread and wakes
 /// it. The caller keeps `task` alive while this runs.
+/// A task on the calling host thread, a fork parent waiting for its child,
+/// is not woken: it takes the signal when it runs again.
 pub(super) fn queue_to(task: &task::Task, s: u32, info: SigInfo) {
     // A signal the target's own handler records at the same moment may
     // overwrite this siginfo; Linux keeps only one of them as well.
     // SAFETY: the slot is plain data; see above.
     unsafe { task.signals.info.get()[s as usize - 1] = info };
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
-    // SAFETY: the thread is live while the caller keeps its task.
-    unsafe { libc::pthread_kill(task.host as libc::pthread_t, WAKE) };
+    // SAFETY: a plain thread query.
+    if task.host != unsafe { libc::pthread_self() } as usize {
+        // SAFETY: the thread is live while the caller keeps its task.
+        unsafe { libc::pthread_kill(task.host as libc::pthread_t, WAKE) };
+    }
+}
+
+/// Sends `parent` the `SIGCHLD` for child `pid`, which ended with Linux
+/// wait status `status`.
+pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    let (code, st) = if status & 0x7f == 0 {
+        (CLD_EXITED, (status >> 8) & 0xff)
+    } else {
+        (CLD_KILLED, status & 0x7f)
+    };
+    // SAFETY: a plain process query.
+    let uid = unsafe { libc::getuid() };
+    let info = siginfo_child(code, pid as u32, uid, st);
+    parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
+}
+
+/// The signal mask of `t`, the calling thread's task.
+pub(super) fn mask_of(t: &task::Task) -> u64 {
+    // SAFETY: host code of the thread itself reads its own mask.
+    unsafe { t.signals.thread.get().mask }
+}
+
+/// Copies the mask and alternate stack of `from` to `to`, a fork child's
+/// first thread.
+pub(super) fn inherit_thread(from: &task::Task, to: &task::Task) {
+    // SAFETY: `from` is suspended in its fork, and `to` has not run.
+    unsafe { *to.signals.thread.get() = from.signals.thread.get().clone() };
 }
 
 /// Switches to `ctx`, writing `frame` first. Host code on the current stack
@@ -522,7 +631,7 @@ fn restartable(nr: u32) -> bool {
 
 /// Whether a signal the calling thread would take now is pending.
 pub(super) fn deliverable_pending() -> bool {
-    thread().next(pending().load(Ordering::SeqCst)).is_some()
+    next_deliverable().is_some()
 }
 
 /// Answers the system call `frame` holds, then delivers what is pending.
@@ -559,10 +668,7 @@ pub(super) fn syscall(frame: &mut Frame) {
         }
         // An EINTR for a signal the guest is not about to handle would
         // never have happened on Linux.
-        if r == -EINTR
-            && restartable(nr)
-            && thread().next(pending().load(Ordering::SeqCst)).is_none()
-        {
+        if r == -EINTR && restartable(nr) && next_deliverable().is_none() {
             continue;
         }
         break r;
@@ -860,9 +966,16 @@ extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
         unsafe { libc::_exit(127) };
     }
     thread().mask = s.mask;
-    // Asynchronous host signals stay blocked here, so Darwin delivers a
-    // process's signals to its first thread; faults and the context
-    // switch's trap reach this one.
+    unblock_for_thread();
+    set_tp_slot(s.tp);
+    let Start { ctx, tp, .. } = *s;
+    switch_to(ctx, tp, None)
+}
+
+/// Unblocks the host signals a later host thread takes. Asynchronous ones
+/// stay blocked, so Darwin delivers a process's signals to the first host
+/// thread; faults and the context switch's trap reach this one.
+fn unblock_for_thread() {
     // SAFETY: plain mask calls.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -878,31 +991,154 @@ extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
             libc::sigaddset(&mut set, d);
         }
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-        if !SME.load(Ordering::Relaxed) {
-            libc::pthread_setspecific(super::translated::tp_key(), s.tp as *const libc::c_void);
-        }
     }
-    let Start { ctx, tp, .. } = *s;
-    switch_to(ctx, tp, None)
 }
 
-/// Ends the calling guest thread for its `exit` system call, or the whole
-/// process when it is the last one.
-pub(super) fn exit_thread(code: i32) -> ! {
+/// The guest thread pointer slot of the stub path, on the calling host
+/// thread; zero on the SME path.
+pub(super) fn tp_slot() -> u64 {
+    if SME.load(Ordering::Relaxed) {
+        return 0;
+    }
+    // SAFETY: reads this thread's slot of the thread-pointer key.
+    unsafe { libc::pthread_getspecific(super::translated::tp_key()) as u64 }
+}
+
+/// Sets the slot [`tp_slot`] reads; nothing on the SME path.
+pub(super) fn set_tp_slot(tp: u64) {
+    if !SME.load(Ordering::Relaxed) {
+        // SAFETY: a plain TSD store.
+        unsafe {
+            libc::pthread_setspecific(super::translated::tp_key(), tp as *const libc::c_void)
+        };
+    }
+}
+
+/// What the host thread of a fork child's new program starts with.
+struct ProgramStart {
+    process: std::sync::Arc<task::Process>,
+    pid: i32,
+    program: String,
+    argv: Vec<std::ffi::CString>,
+    envp: Vec<std::ffi::CString>,
+    mask: u64,
+}
+
+/// Starts `program` for `process`, a fork child that called `execve`, on a
+/// new host thread, its first thread with id `pid` and signal mask `mask`.
+pub(super) fn spawn_program(
+    process: std::sync::Arc<task::Process>,
+    pid: i32,
+    program: String,
+    argv: Vec<std::ffi::CString>,
+    envp: Vec<std::ffi::CString>,
+    mask: u64,
+) -> Result<(), i64> {
+    process.add_starting();
+    let p = process.clone();
+    let start = Box::into_raw(Box::new(ProgramStart {
+        process,
+        pid,
+        program,
+        argv,
+        envp,
+        mask,
+    }));
+    // SAFETY: as in spawn_thread; program_start takes over `start`. The
+    // caller has every host signal blocked, which the thread inherits.
+    let r = unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        libc::pthread_attr_init(&mut attr);
+        libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED);
+        libc::pthread_attr_setstacksize(&mut attr, 512 << 10);
+        let mut t: libc::pthread_t = std::mem::zeroed();
+        let r = libc::pthread_create(&mut t, &attr, program_start, start.cast());
+        libc::pthread_attr_destroy(&mut attr);
+        r
+    };
+    if r != 0 {
+        p.remove_starting();
+        // SAFETY: the thread was not created, so `start` is still ours.
+        drop(unsafe { Box::from_raw(start) });
+        return Err(EAGAIN);
+    }
+    Ok(())
+}
+
+extern "C" fn program_start(p: *mut libc::c_void) -> *mut libc::c_void {
+    // SAFETY: spawn_program passed a boxed ProgramStart.
+    let s = unsafe { Box::from_raw(p.cast::<ProgramStart>()) };
+    if let Err(e) = task::start(s.pid, 0, s.process.clone()).and_then(|()| host_altstack()) {
+        eprintln!("anzu: starting process {}: {e}", s.pid);
+        // SAFETY: plain exit.
+        unsafe { libc::_exit(127) };
+    }
+    thread().mask = s.mask;
+    unblock_for_thread();
+    let argv: Vec<&[u8]> = s.argv.iter().map(|a| a.as_bytes()).collect();
+    let envp: Vec<&[u8]> = s.envp.iter().map(|e| e.as_bytes()).collect();
+    let Err(e) = super::start(&s.program, &argv, &envp);
+    eprintln!("anzu: execve {}: {e}", s.program);
+    drop(argv);
+    drop(envp);
+    drop(s);
+    // Linux kills a process whose execve fails this late.
+    end_group(sig::SIGKILL as i32)
+}
+
+/// Ends the calling guest thread for its `exit` system call, with Linux
+/// wait status `status`, or the whole process when it is the last one.
+pub(super) fn exit_thread(status: i32) -> ! {
+    on_host_stack(end_thread, status)
+}
+
+/// Ends the calling thread's process with Linux wait status `status`, for
+/// `exit_group` or a signal's default action in a later process.
+pub(super) fn end_group(status: i32) -> ! {
+    on_host_stack(group_end, status)
+}
+
+/// Blocks every host signal and calls `f(arg)` on the thread's host stack;
+/// nothing on the guest stack is used again.
+fn on_host_stack(f: extern "C" fn(i32) -> !, arg: i32) -> ! {
     block_all();
     let stack = task::this().exit_stack;
-    // SAFETY: the exit stack is free host stack of this thread; nothing on
-    // the guest stack is used again.
+    // SAFETY: the exit stack is free host stack of this thread.
     unsafe {
         std::arch::asm!(
             "mov sp, {stack}",
-            "bl {end}",
+            "blr {f}",
             stack = in(reg) stack,
-            end = sym end_thread,
-            in("x0") code,
+            f = in(reg) f,
+            in("x0") arg,
             options(noreturn),
         )
     }
+}
+
+/// Where the host handler sends a thread whose process a signal's default
+/// action ends, with the Linux signal in `s`.
+extern "C" fn killed(s: i32) -> ! {
+    if SME.load(Ordering::Relaxed) {
+        // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
+        unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
+    }
+    group_end(s)
+}
+
+/// The rest of [`end_group`], on the thread's host stack.
+extern "C" fn group_end(status: i32) -> ! {
+    if super::fork::borrowed() {
+        super::fork::child_ends(status);
+    }
+    if task::process().is_first() {
+        task::exit_host(status);
+    }
+    if !task::zap_others(wake) {
+        // Another thread's execve or exit_group ends this one.
+        end_thread(0);
+    }
+    end_thread(status)
 }
 
 /// Whether the guest thread pointer lives in `TPIDR2_EL0`.
@@ -921,9 +1157,13 @@ extern "C" fn zapped() -> ! {
 }
 
 /// The rest of [`exit_thread`], on the thread's host stack: the guest
-/// may reuse its stack as soon as `clear_tid` reads zero.
-extern "C" fn end_thread(code: i32) -> ! {
-    task::exit(code);
+/// may reuse its stack as soon as `clear_tid` reads zero. A fork child
+/// on its parent's thread gives the thread back.
+extern "C" fn end_thread(status: i32) -> ! {
+    if super::fork::borrowed() {
+        super::fork::child_ends(status);
+    }
+    task::exit(status);
     task::release();
     // SAFETY: queries and removes this thread's alternate stack, which the
     // runtime mapped and nothing uses once signals are blocked.

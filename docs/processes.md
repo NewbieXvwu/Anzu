@@ -2,17 +2,18 @@
 
 Every guest process and thread of one Android system lives inside one host
 process, on macOS and on iOS alike, since iOS gives an app neither `fork` nor
-a second process. Threads, in-process `execve` and the split between
-per-thread and per-process state (`Task` and `Process` in
-`crates/runtime/src/darwin/task.rs`) are implemented; `fork` follows in the
-order below. Until then a guest `fork` on macOS is a host `fork`, and there
-is one `Process`.
+a second process. Threads, in-process `execve`, `fork` from a process with
+one thread, and the split between per-thread and per-process state (`Task`
+and `Process` in `crates/runtime/src/darwin/task.rs`) are implemented. A
+process with several threads still forks the host process on macOS.
 
 ## Costs
 
 - One crash in the runtime takes the whole Android system down.
 - All guest processes share one address space, so there is no memory
   isolation between them: Android's app sandbox does not hold.
+- The first process ending ends the host process, and every other guest
+  process with it.
 
 ## Model
 
@@ -45,31 +46,43 @@ memory everywhere.
 
 ## Processes without `fork`
 
-`clone` without `CLONE_VM` works the way Android uses it, followed by
-`execve`:
+`clone` without `CLONE_VM` or `CLONE_THREAD`, from a process with one
+thread, runs the child inside the host process (`darwin/fork.rs`):
 
-1. The parent's threads stop. The child runs as a new `Process` on the
-   calling thread's stack, with a copy of the descriptor table.
-2. The parent's private writable mappings are made read-only. The first
-   write to a page saves its contents, then makes it writable again.
-3. When the child calls `execve`, or exits before it, every saved page is
-   put back, the parent's protections are restored and the parent resumes,
-   with the child's pid as the result. The child continues in its new image.
+1. The parent stops in its `clone`. The kernel copies each of the parent's
+   private regions that holds no code, copy-on-write (`mach_vm_remap` with
+   `copy`).
+2. The child runs on the parent's host thread and stack as a new `Process`
+   with copies of the descriptor table, credentials, working directory,
+   signal actions, mask and mapping record. Its `munmap` of a parent range
+   makes the range inaccessible instead, so that it can come back.
+3. When the child exits, is killed, or calls `execve`, its own mappings go,
+   the copies move back over the parent's regions, the parent's protections
+   return, and the parent's `clone` returns the child's pid. A child that
+   called `execve` continues in its new program on a host thread of its own,
+   next to the parent.
 
-Shared mappings (`MAP_SHARED` files, ashmem and memfd regions, binder
-buffers, the mapped boot image) are not protected or saved: the child's
-writes to them are real and stay, as with a real `fork`. While the parent is
-stopped, other processes keep running; they see its shared mappings as the
-child leaves them and none of the child's private writes, and a binder call
-to the parent waits until it resumes.
+Shared mappings are neither copied nor restored: the child's writes to them
+stay, as with a real `fork`. A `vfork` child (`CLONE_VM | CLONE_VFORK`)
+shares all memory, so nothing is copied. While the parent is stopped, other
+processes keep running, and a binder call to the parent waits until it
+resumes.
 
-This keeps bionic's `fork` intact, including the atfork handlers and the
-cached pid it writes in the child. A child that keeps running without
-`execve` cannot work this way. In Android that is zygote, which is replaced
-instead: the zygote stand-in (M5) starts each app as a new process whose ART
-VM shares the mapped boot image, as the [architecture](architecture.md)
-describes. `vfork` and `posix_spawn` take the same path without the write
-tracking.
+Until it calls `execve`, a child cannot run beside its parent, so a child
+that waits for its parent, or writes more to a pipe than the pipe holds
+before the parent reads, never finishes. Zygote is the Android program that
+relies on that; it is replaced instead: the zygote stand-in (M5) starts each
+app as a new process whose ART VM shares the mapped boot image, as the
+[architecture](architecture.md) describes. A fork child cannot start
+threads before `execve` (`EAGAIN`).
+
+Children are reported through the runtime: `wait4` reads their status,
+`SIGCHLD` carries it, and `getpid`, `getppid`, `kill`, `tkill` and `tgkill`
+use runtime pids, queueing signals for a guest process instead of using the
+host's. Stop signals do nothing, since there is no job control. Once a
+second process exists, every host signal goes to the runtime's handler,
+which applies the action of the process it arrives in; a default action that
+ends a later process ends only that process.
 
 ## `execve`
 
@@ -89,8 +102,8 @@ over.
 
 The runtime records what the guest maps (`crates/runtime/src/mm.rs`): each
 range's protection, whether it is shared, and the file or name behind it,
-split and joined as Linux splits and joins its areas. Fork emulation saves
-the private writable ranges it lists, and `execve` unmaps what it lists.
+split and joined as Linux splits and joins its areas. Fork emulation copies
+the private ranges it lists, and `execve` unmaps what it lists.
 The runtime's own memory, such as host thread stacks, is not in it. Each
 `Process` has its own record.
 
@@ -120,7 +133,8 @@ for the whole host process, and binder's thread ids are the runtime's tids.
 2. Guest threads and `futex` (done).
 3. The guest's own descriptor table, the record of mappings, and
    credentials (done).
-4. In-process `execve` (done), then `clone` without `CLONE_VM` and `wait4`
-   on runtime pids; host `fork` leaves the runtime.
+4. In-process `execve` (done), `clone` without `CLONE_VM` and `wait4` on
+   runtime pids (done); then stopping a parent's other threads, so that host
+   `fork` leaves the runtime.
 5. The image's `servicemanager` and a client in one host process, over
    binder, with `epoll` wired to binder.

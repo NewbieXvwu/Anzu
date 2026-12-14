@@ -334,23 +334,67 @@ pub(super) fn not_implemented_clone(flags: u64) -> i64 {
     not_implemented(nr::CLONE)
 }
 
-/// `tkill` or `tgkill` to a later thread of this process: queued for it,
-/// and delivered when it next runs guest code or returns from the runtime.
-fn thread_kill(tid: i32, sig: u32) -> i64 {
-    if sig == 0 {
-        return 0;
-    }
-    if !(1..=crate::signal::NSIG).contains(&sig) {
+/// `kill(pid, sig)`, `tkill(tid, sig)`, and `tgkill` and
+/// `rt_tgsigqueueinfo(tgid, tid, sig, ..)`. A guest process or thread of
+/// this runtime gets the signal queued, and takes it when it next runs
+/// guest code or returns from the runtime; the first process sending
+/// itself a signal, a process group and any other process go through the
+/// host. Stop signals queued this way do nothing: there is no job control.
+fn send(nr: u32, a: [u64; 6]) -> i64 {
+    let (tgid, tid, sig) = match nr {
+        nr::KILL => (Some(a[0] as i32), None, a[1] as u32),
+        nr::TKILL => (None, Some(a[0] as i32), a[1] as u32),
+        _ => (Some(a[0] as i32), Some(a[1] as i32), a[2] as u32),
+    };
+    if sig > crate::signal::NSIG {
         return -EINVAL;
     }
-    // SAFETY: plain process queries.
-    let (pid, uid) = unsafe { (libc::getpid(), libc::getuid()) };
-    let info = crate::signal::siginfo_sent(sig, crate::signal::SI_TKILL, pid as u32, uid);
-    if tid == gettid() {
-        super::signal::queue(sig, info);
-        return 0;
+    let me = super::task::process();
+    // SAFETY: a plain process query.
+    let uid = unsafe { libc::getuid() };
+    let code = if nr == nr::KILL {
+        crate::signal::SI_USER
+    } else {
+        crate::signal::SI_TKILL
+    };
+    let info = crate::signal::siginfo_sent(sig, code, me.pid() as u32, uid);
+    const STOPS: [u32; 4] = [19, 20, 21, 22];
+    let queue = |t: &super::task::Task| {
+        if sig == 0 || STOPS.contains(&sig) {
+            return;
+        }
+        if t.tid() == gettid() {
+            super::signal::queue(sig, info);
+        } else {
+            super::signal::queue_to(t, sig, info);
+        }
+    };
+    if let Some(tid) = tid {
+        if tgid.is_some_and(|g| g <= 0) || tid <= 0 {
+            return -EINVAL;
+        }
+        return super::task::with_task(tgid, tid, queue).map_or(-ESRCH, |()| 0);
     }
-    super::task::with_live(tid, |t| super::signal::queue_to(t, sig, info)).map_or(-ESRCH, |()| 0)
+    let pid = tgid.unwrap_or(0);
+    if pid > 0
+        && let Some(p) = super::task::find_process(pid)
+        && !(p.is_first() && me.is_first())
+    {
+        return p.with_thread(queue).map_or(-ESRCH, |()| 0);
+    }
+    // SAFETY: plain signal calls.
+    unsafe {
+        match crate::signal::to_darwin(sig) {
+            Some(d) => ret(libc::kill(pid, d as i32).into()),
+            None if sig == 0 => ret(libc::kill(pid, 0).into()),
+            // A signal Darwin lacks can still go to this process.
+            None if pid == me.pid() => {
+                super::signal::queue(sig, info);
+                0
+            }
+            None => -EINVAL,
+        }
+    }
 }
 
 pub(super) fn not_implemented(nr: u32) -> i64 {
@@ -417,16 +461,17 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 }
                 r
             }),
-            nr::EXIT => super::signal::exit_thread(a[0] as i32 & 0xff),
-            nr::EXIT_GROUP => libc::_exit(a[0] as i32 & 0xff),
-            nr::GETPID => libc::getpid().into(),
+            nr::EXIT => super::signal::exit_thread((a[0] as i32 & 0xff) << 8),
+            nr::EXIT_GROUP if super::task::process().is_first() => libc::_exit(a[0] as i32 & 0xff),
+            nr::EXIT_GROUP => super::signal::end_group((a[0] as i32 & 0xff) << 8),
+            nr::GETPID => super::task::process().pid().into(),
             nr::SET_TID_ADDRESS => {
                 let t = super::task::this();
                 t.clear_tid.store(a[0], Ordering::Relaxed);
                 t.tid().into()
             }
             nr::GETTID => gettid().into(),
-            nr::GETPPID => libc::getppid().into(),
+            nr::GETPPID => super::task::process().ppid.load(Ordering::Relaxed).into(),
             nr::GETPGID => ret(libc::getpgid(a[0] as i32).into()),
             nr::SETPGID => ret(libc::setpgid(a[0] as i32, a[1] as i32).into()),
             nr::GETSID => ret(libc::getsid(a[0] as i32).into()),
@@ -437,48 +482,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 ret(libc::getrusage(a[0] as i32, a[1] as *mut _).into())
             }
             nr::GETRUSAGE => -EINVAL,
-            nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => {
-                // kill(pid, sig), tkill(tid, sig); tgkill and
-                // rt_tgsigqueueinfo(tgid, tid, sig, ..). The first thread's
-                // id is the process id; a later thread's names no host
-                // process.
-                let pid = a[0] as i32;
-                let sig = if nr == nr::KILL || nr == nr::TKILL {
-                    a[1]
-                } else {
-                    a[2]
-                } as u32;
-                let tid = match nr {
-                    nr::KILL => pid,
-                    nr::TKILL => a[0] as i32,
-                    _ => a[1] as i32,
-                };
-                let me = libc::getpid();
-                if nr != nr::KILL
-                    && tid != me
-                    && (nr == nr::TKILL || pid == me)
-                    && super::task::is_live(tid)
-                {
-                    return thread_kill(tid, sig);
-                }
-                match crate::signal::to_darwin(sig) {
-                    Some(d) => ret(libc::kill(pid, d as i32).into()),
-                    None if sig == 0 => ret(libc::kill(pid, 0).into()),
-                    // A signal Darwin lacks can still go to this process.
-                    None if (1..=crate::signal::NSIG).contains(&sig) && pid == libc::getpid() => {
-                        let code = if nr == nr::KILL {
-                            crate::signal::SI_USER
-                        } else {
-                            crate::signal::SI_TKILL
-                        };
-                        let info =
-                            crate::signal::siginfo_sent(sig, code, pid as u32, libc::getuid());
-                        super::signal::queue(sig, info);
-                        0
-                    }
-                    None => -EINVAL,
-                }
-            }
+            nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => send(nr, a),
             nr::EXECVE => super::process::execve(a[0], a[1], a[2]),
             nr::EXECVEAT => super::process::execveat(a[0] as i32, a[1], a[2], a[3], a[4]),
             nr::WAIT4 => super::process::wait4(a[0], a[1], a[2], a[3]),
@@ -515,6 +519,9 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
             nr::MREMAP => mremap(a[0], a[1], a[2], a[3], a[4]),
             nr::MUNMAP => {
+                if let Some(r) = super::fork::munmap(a[0], a[1]) {
+                    return r;
+                }
                 let mut maps = vm::maps();
                 let r = ret(libc::munmap(a[0] as *mut _, a[1] as usize).into());
                 if r == 0 {

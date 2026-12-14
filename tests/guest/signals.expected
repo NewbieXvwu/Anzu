@@ -7,7 +7,9 @@ registers survive a handler: ok
 real-time signal to self: ok
 ignored signal: ok
 fork and exit status: ok
+fork child has a copy of memory: ok
 SIGCHLD: ok
+pipe from a child: ok
 child killed by a signal: ok
 sigsuspend: ok
 read restarted after SIGCHLD: ok
