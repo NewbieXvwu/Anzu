@@ -8,7 +8,7 @@
 //! `/sys/fs/selinux` a permissive selinuxfs and `/dev/__properties__` the
 //! system properties ([`super::props`]).
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirEntryExt, FileTypeExt};
 use std::path::Path;
@@ -17,7 +17,7 @@ use anzu_abi::errno::*;
 
 use anzu_binder::device::DEFAULT_SECURITY_CONTEXT;
 
-use super::files;
+use super::files::{self, guest};
 use super::syscall::{errno, linux_stat, ret};
 use crate::vfs::{Resolved, Root};
 
@@ -79,15 +79,6 @@ fn with<R>(f: impl FnOnce(&mut Fs) -> R) -> R {
         exe: String::new(),
     });
     f(fs)
-}
-
-fn guest_str(p: u64) -> Result<String, i64> {
-    if p == 0 {
-        return Err(EFAULT);
-    }
-    // SAFETY: the guest passed a NUL-terminated string.
-    let s = unsafe { CStr::from_ptr(p as *const libc::c_char) };
-    Ok(String::from_utf8_lossy(s.to_bytes()).into_owned())
 }
 
 fn cstr(p: &Path) -> CString {
@@ -287,7 +278,7 @@ fn open_flags(f: u64) -> Option<i32> {
 }
 
 pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
-    let path = match guest_str(path) {
+    let path = match guest::path(path) {
         Ok(p) => p,
         Err(e) => return -e,
     };
@@ -400,14 +391,65 @@ pub fn pipe2(fds: u64, flags: u64) -> i64 {
         files::close(r as i32);
         return w;
     }
-    let p = [r as i32, w as i32];
-    // SAFETY: the guest passed room for two ints.
-    unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), fds as *mut i32, 2) };
+    let mut pair = [0; 8];
+    pair[..4].copy_from_slice(&(r as i32).to_le_bytes());
+    pair[4..].copy_from_slice(&(w as i32).to_le_bytes());
+    if guest::write(fds, &pair) != pair.len() {
+        files::close(r as i32);
+        files::close(w as i32);
+        return -EFAULT;
+    }
     0
 }
 
 pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
-    let path = match guest_str(path) {
+    stat_at(dirfd, path, buf, flags, linux_stat)
+}
+
+pub fn statx(dirfd: i32, path: u64, flags: u64, mask: u64, buf: u64) -> i64 {
+    const AT_STATX_SYNC_TYPE: u64 = 0x6000;
+    const AT_NO_AUTOMOUNT: u64 = 0x800;
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE) != 0
+        || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+        || mask & 0x80000000 != 0
+    {
+        return -EINVAL;
+    }
+    stat_at(dirfd, path, buf, flags, linux_statx)
+}
+
+// bionic libc/kernel/uapi/linux/stat.h: struct statx, STATX_BASIC_STATS.
+fn linux_statx(s: &libc::stat, buf: u64) -> i64 {
+    let mut b = [0u8; 256];
+    let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+    put(0, &0x7ffu32.to_le_bytes());
+    put(4, &s.st_blksize.to_le_bytes());
+    put(16, &u32::from(s.st_nlink).to_le_bytes());
+    if !super::props::owns(s) {
+        put(20, &s.st_uid.to_le_bytes());
+        put(24, &s.st_gid.to_le_bytes());
+    }
+    put(28, &s.st_mode.to_le_bytes());
+    put(32, &s.st_ino.to_le_bytes());
+    put(40, &s.st_size.to_le_bytes());
+    put(48, &s.st_blocks.to_le_bytes());
+    for (at, sec, ns) in [
+        (64, s.st_atime, s.st_atime_nsec),
+        (96, s.st_ctime, s.st_ctime_nsec),
+        (112, s.st_mtime, s.st_mtime_nsec),
+    ] {
+        put(at, &sec.to_le_bytes());
+        put(at + 8, &(ns as u32).to_le_bytes());
+    }
+    for (at, dev) in [(128, s.st_rdev), (136, s.st_dev)] {
+        put(at, &((dev as u32) >> 24).to_le_bytes());
+        put(at + 4, &(dev & 0xffffff).to_le_bytes());
+    }
+    guest::output(buf, &b, 0)
+}
+
+fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u64) -> i64) -> i64 {
+    let path = match guest::path(path) {
         Ok(p) => p,
         Err(e) => return -e,
     };
@@ -419,10 +461,7 @@ pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
         };
         // SAFETY: s is a valid out-buffer.
         let r = ret(unsafe { libc::fstat(file.fd(), &mut s) }.into());
-        if r == 0 {
-            linux_stat(&s, buf as *mut u8);
-        }
-        return r;
+        return if r == 0 { emit(&s, buf) } else { r };
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let r = with(|fs| match fs.target(dirfd, &path, follow) {
@@ -460,14 +499,11 @@ pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
         Ok(Target::Prop(name)) => super::props::stat(name, &mut s),
         Err(e) => -e,
     });
-    if r == 0 {
-        linux_stat(&s, buf as *mut u8);
-    }
-    r
+    if r == 0 { emit(&s, buf) } else { r }
 }
 
 pub fn faccessat(dirfd: i32, path: u64, mode: u64, flags: u64) -> i64 {
-    let path = match guest_str(path) {
+    let path = match guest::path(path) {
         Ok(p) => p,
         Err(e) => return -e,
     };
@@ -483,7 +519,7 @@ pub fn faccessat(dirfd: i32, path: u64, mode: u64, flags: u64) -> i64 {
 }
 
 pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
-    let path = match guest_str(path) {
+    let path = match guest::path(path) {
         Ok(p) => p,
         Err(e) => return -e,
     };
@@ -509,9 +545,7 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     match target {
         Ok(t) => {
             let n = t.len().min(size as usize);
-            // SAFETY: the guest passed a buffer of `size` bytes.
-            unsafe { std::ptr::copy_nonoverlapping(t.as_ptr(), buf as *mut u8, n) };
-            n as i64
+            guest::output(buf, &t[..n], n as i64)
         }
         Err(e) => -e,
     }
@@ -561,27 +595,30 @@ pub fn getdents64(fd: i32, buf: u64, count: u64) -> i64 {
     }
     let dir = dir.as_mut().unwrap();
     let mut out = Vec::new();
+    let mut done = 0;
     while let Some((ino, t, name)) = dir.entries.get(dir.pos) {
         // struct linux_dirent64: ino, off, reclen, type, name, padding
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
-        if out.len() + reclen > count as usize {
+        if done + reclen > count as usize {
             break;
         }
-        let start = out.len();
+        out.clear();
         out.extend_from_slice(&ino.to_le_bytes());
         out.extend_from_slice(&((dir.pos + 1) as i64).to_le_bytes());
         out.extend_from_slice(&(reclen as u16).to_le_bytes());
         out.push(*t);
         out.extend_from_slice(name);
-        out.resize(start + reclen, 0);
+        out.resize(reclen, 0);
+        if guest::write(buf.saturating_add(done as u64), &out) != reclen {
+            return if done == 0 { -EFAULT } else { done as i64 };
+        }
+        done += reclen;
         dir.pos += 1;
     }
-    if out.is_empty() && dir.pos < dir.entries.len() {
+    if done == 0 && dir.pos < dir.entries.len() {
         return -EINVAL;
     }
-    // SAFETY: the guest passed a buffer of `count` bytes.
-    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), buf as *mut u8, out.len()) };
-    out.len() as i64
+    done as i64
 }
 
 pub fn lseek(fd: i32, off: u64, whence: u64) -> i64 {
@@ -607,11 +644,11 @@ pub fn lseek(fd: i32, off: u64, whence: u64) -> i64 {
     ret(unsafe { libc::lseek(file.fd(), off as libc::off_t, w) })
 }
 
-fn linux_statfs(s: &libc::statfs, out: u64) {
+fn linux_statfs(s: &libc::statfs, out: u64, magic: u64) -> i64 {
     // asm-generic struct statfs with 64-bit words: 120 bytes.
     let mut b = [0u8; 120];
     let words: [u64; 7] = [
-        0xef53, // EXT4_SUPER_MAGIC
+        magic,
         u64::from(s.f_bsize),
         s.f_blocks,
         s.f_bfree,
@@ -624,9 +661,10 @@ fn linux_statfs(s: &libc::statfs, out: u64) {
     }
     b[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
     b[72..80].copy_from_slice(&u64::from(s.f_bsize).to_le_bytes()); // f_frsize
-    // SAFETY: the guest passed a buffer for a struct statfs.
-    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, b.len()) };
+    guest::output(out, &b, 0)
 }
+
+const EXT4_SUPER_MAGIC: u64 = 0xef53;
 
 pub fn fstatfs(fd: i32, buf: u64) -> i64 {
     let file = match files::get(fd) {
@@ -637,13 +675,14 @@ pub fn fstatfs(fd: i32, buf: u64) -> i64 {
     // SAFETY: s is a valid out-buffer.
     let r = ret(unsafe { libc::fstatfs(file.fd(), &mut s) }.into());
     if r == 0 {
-        linux_statfs(&s, buf);
+        linux_statfs(&s, buf, EXT4_SUPER_MAGIC)
+    } else {
+        r
     }
-    r
 }
 
 pub fn statfs(path: u64, buf: u64) -> i64 {
-    let path = match guest_str(path) {
+    let path = match guest::path(path) {
         Ok(p) => p,
         Err(e) => return -e,
     };
@@ -655,15 +694,16 @@ pub fn statfs(path: u64, buf: u64) -> i64 {
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: s is a valid out-buffer.
     let r = ret(unsafe { libc::statfs(cstr(&host).as_ptr(), &mut s) }.into());
-    if r == 0 {
-        linux_statfs(&s, buf);
-        let g = with(|fs| crate::vfs::normalize(&fs.cwd, &path));
-        if g == SELINUXFS || g.starts_with("/sys/fs/selinux/") {
-            // SAFETY: f_type, the first word of the guest's struct statfs.
-            unsafe { *(buf as *mut u64) = SELINUX_MAGIC };
-        }
+    if r != 0 {
+        return r;
     }
-    r
+    let g = with(|fs| crate::vfs::normalize(&fs.cwd, &path));
+    let magic = if g == SELINUXFS || g.starts_with("/sys/fs/selinux/") {
+        SELINUX_MAGIC
+    } else {
+        EXT4_SUPER_MAGIC
+    };
+    linux_statfs(&s, buf, magic)
 }
 
 pub fn getcwd(buf: u64, size: u64) -> i64 {
@@ -672,12 +712,9 @@ pub fn getcwd(buf: u64, size: u64) -> i64 {
     if (size as usize) < n {
         return -ERANGE;
     }
-    // SAFETY: the guest passed a buffer of `size` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(cwd.as_ptr(), buf as *mut u8, cwd.len());
-        *((buf as *mut u8).add(cwd.len())) = 0;
-    }
-    n as i64
+    let mut bytes = cwd.into_bytes();
+    bytes.push(0);
+    guest::output(buf, &bytes, n as i64)
 }
 
 fn set_cwd(fs: &mut Fs, r: Resolved) -> i64 {
@@ -689,7 +726,7 @@ fn set_cwd(fs: &mut Fs, r: Resolved) -> i64 {
 }
 
 pub fn chdir(path: u64) -> i64 {
-    let path = match guest_str(path) {
+    let path = match guest::path(path) {
         Ok(p) => p,
         Err(e) => return -e,
     };
@@ -716,7 +753,7 @@ pub fn fchdir(fd: i32) -> i64 {
 
 /// Resolves a path whose last component is created or removed.
 fn host_of(dirfd: i32, path: u64) -> Result<std::path::PathBuf, i64> {
-    let path = guest_str(path)?;
+    let path = guest::path(path)?;
     with(|fs| match fs.target(dirfd, &path, false)? {
         Target::File(r) => Ok(r.host),
         _ => Err(EPERM),
@@ -758,7 +795,7 @@ pub fn renameat2(olddir: i32, old: u64, newdir: i32, new: u64, flags: u64) -> i6
 }
 
 pub fn symlinkat(target: u64, dirfd: i32, path: u64) -> i64 {
-    let target = match guest_str(target) {
+    let target = match guest::path(target) {
         Ok(t) => t,
         Err(e) => return -e,
     };

@@ -1,0 +1,26 @@
+fstat unmapped: ok
+fstat read-only: ok
+fstat retry: ok
+openat split path: ok
+path ends at boundary: ok
+mkdirat path: ok
+readlinkat path: ok
+statx path: ok
+statx output: ok
+statx retry: ok
+newfstatat output: ok
+getdents64 output: ok
+getdents64 retry: ok
+getcwd output: ok
+fstatfs output: ok
+pipe2 output: ok
+read unmapped: ok
+write unmapped: ok
+write protected: ok
+read protected: ok
+read prefix: ok
+write prefix: ok
+contents: ok
+pread prefix: ok
+pwrite prefix: ok
+zero length: ok
