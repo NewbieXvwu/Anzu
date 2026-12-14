@@ -6,10 +6,13 @@
 //! kernel tree (see CONTRIBUTING.md).
 
 pub mod auxv;
+/// DRM, virtio-gpu, dma-buf, dma-heap and sync_file arm64 UAPI definitions.
+pub mod drm;
 pub mod errno;
 mod syscalls;
 /// Android arm64 structures, flags and Binder protocol numbers.
 pub mod uapi;
+pub mod uffd;
 
 pub use syscalls::{TABLE as SYSCALLS, nr};
 
@@ -125,5 +128,84 @@ mod tests {
         assert_eq!(BR_TRANSACTION, 0x8040_7202);
         assert_eq!(BR_TRANSACTION_SEC_CTX, 0x8048_7202);
         assert_eq!(BR_ATTEMPT_ACQUIRE, 0x8018_720b);
+    }
+
+    #[test]
+    fn arm64_uffd_layouts_and_numbers() {
+        use uffd::*;
+        assert_eq!(size_of::<uffdio_api>(), 24);
+        assert_eq!(offset_of!(uffdio_api, features), 8);
+        assert_eq!(offset_of!(uffdio_api, ioctls), 16);
+        assert_eq!(size_of::<uffdio_range>(), 16);
+        assert_eq!(size_of::<uffdio_register>(), 32);
+        assert_eq!(offset_of!(uffdio_register, mode), 16);
+        assert_eq!(offset_of!(uffdio_register, ioctls), 24);
+        assert_eq!(size_of::<uffdio_copy>(), 40);
+        assert_eq!(offset_of!(uffdio_copy, mode), 24);
+        assert_eq!(offset_of!(uffdio_copy, copy), 32);
+        assert_eq!(size_of::<uffdio_zeropage>(), 32);
+        assert_eq!(offset_of!(uffdio_zeropage, mode), 16);
+        assert_eq!(offset_of!(uffdio_zeropage, zeropage), 24);
+        assert_eq!(size_of::<uffdio_writeprotect>(), 24);
+        assert_eq!(size_of::<uffdio_continue>(), 32);
+        assert_eq!(size_of::<uffdio_poison>(), 32);
+        assert_eq!(size_of::<uffdio_move>(), 40);
+        assert_eq!(UFFDIO_API, 0xc018_aa3f);
+        assert_eq!(UFFDIO_REGISTER, 0xc020_aa00);
+        assert_eq!(UFFDIO_UNREGISTER, 0x8010_aa01);
+        assert_eq!(UFFDIO_WAKE, 0x8010_aa02);
+        assert_eq!(UFFDIO_COPY, 0xc028_aa03);
+        assert_eq!(UFFDIO_ZEROPAGE, 0xc020_aa04);
+        assert_eq!(UFFDIO_MOVE, 0xc028_aa05);
+        assert_eq!(UFFDIO_WRITEPROTECT, 0xc018_aa06);
+        assert_eq!(UFFDIO_CONTINUE, 0xc020_aa07);
+        assert_eq!(UFFDIO_POISON, 0xc020_aa08);
+        assert_eq!(UFFD_API, 0xAA);
+        assert_eq!(UFFD_FEATURE_SIGBUS, 1 << 7);
+        assert_eq!(UFFD_USER_MODE_ONLY, 1);
+    }
+
+    #[test]
+    fn arm64_drm_layouts_and_numbers() {
+        use drm::*;
+        // Layouts and ioctl encodings follow Linux arm64 UAPI (from bionic's
+        // cleaned headers: include/uapi/drm/{drm,drm_mode,virtgpu_drm}.h,
+        // include/uapi/linux/{dma-buf,dma-heap,sync_file}.h, and
+        // include/uapi/asm-generic/ioctl.h).
+        assert_eq!(size_of::<drm_version>(), 64);
+        assert_eq!(offset_of!(drm_version, name_len), 16);
+        assert_eq!(offset_of!(drm_version, name), 24);
+        assert_eq!(size_of::<drm_virtgpu_resource_create_blob>(), 48);
+        assert_eq!(offset_of!(drm_virtgpu_resource_create_blob, size), 16);
+        assert_eq!(offset_of!(drm_virtgpu_resource_create_blob, blob_id), 40);
+        assert_eq!(size_of::<drm_virtgpu_execbuffer>(), 64);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, fence_fd), 28);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, out_syncobjs), 56);
+        assert_eq!(size_of::<drm_mode_atomic>(), 56);
+        assert_eq!(offset_of!(drm_mode_atomic, objs_ptr), 8);
+        assert_eq!(offset_of!(drm_mode_atomic, user_data), 48);
+        assert_eq!(size_of::<drm_event_vblank>(), 32);
+        assert_eq!(size_of::<sync_merge_data>(), 48);
+        assert_eq!(size_of::<sync_fence_info>(), 80);
+        assert_eq!(size_of::<sync_file_info>(), 56);
+        assert_eq!(offset_of!(sync_file_info, status), 32);
+        assert_eq!(offset_of!(sync_file_info, sync_fence_info), 48);
+        assert_eq!(size_of::<dma_buf_sync>(), 8);
+        assert_eq!(size_of::<dma_heap_allocation_data>(), 24);
+
+        assert_eq!(DRM_IOCTL_VERSION, 0xc040_6400);
+        assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
+        assert_eq!(DRM_IOCTL_GET_CAP, 0xc010_640c);
+        assert_eq!(DRM_IOCTL_SET_CLIENT_CAP, 0x4010_640d);
+        assert_eq!(DRM_IOCTL_PRIME_HANDLE_TO_FD, 0xc00c_642d);
+        assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xc00c_642e);
+        assert_eq!(DRM_IOCTL_MODE_ATOMIC, 0xc038_64bc);
+        assert_eq!(DRM_IOCTL_VIRTGPU_EXECBUFFER, 0xc040_6442);
+        assert_eq!(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, 0xc030_644a);
+        assert_eq!(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, 0xc010_644b);
+        assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);
+        assert_eq!(DMA_HEAP_IOCTL_ALLOC, 0xc018_4800);
+        assert_eq!(SYNC_IOC_MERGE, 0xc030_3e03);
+        assert_eq!(SYNC_IOC_FILE_INFO, 0xc038_3e04);
     }
 }

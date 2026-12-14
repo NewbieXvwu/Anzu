@@ -91,6 +91,10 @@ impl Features {
             | Self::FEAT_BTI.0,
     );
 
+    /// Baseline Armv8.0 features (`FP` and `ASIMD`), used by the conservative
+    /// profile.
+    pub const ARMV8_0_BASE: Self = Self(Self::FP.0 | Self::ASIMD.0);
+
     /// Features Anzu always advertises when the interpreter supports them
     /// (CRC32 for ART's boot image, LSE to keep outline atomics off
     /// exclusives, plus baseline FP and AdvSIMD).
@@ -329,6 +333,33 @@ impl SysRegs {
     }
 }
 
+/// Fills the `__ANZU_DATA` slot table with the emulated system-register
+/// values from `regs`, leaving runtime-owned slots (`SYSCALL_ENTRY`,
+/// `TP_TSD_OFFSET`) zeroed for the caller to populate.
+#[must_use]
+pub const fn sysreg_slots(regs: &SysRegs) -> [u64; anzu_image::slot::COUNT] {
+    use anzu_image::slot;
+    let mut slots = [0u64; slot::COUNT];
+    slots[(slot::CTR_EL0 / 8) as usize] = regs.ctr_el0;
+    slots[(slot::MIDR_EL1 / 8) as usize] = regs.midr_el1;
+    slots[(slot::MPIDR_EL1 / 8) as usize] = regs.mpidr_el1;
+    slots[(slot::REVIDR_EL1 / 8) as usize] = regs.revidr_el1;
+    slots[(slot::ID_AA64PFR0_EL1 / 8) as usize] = regs.id_aa64pfr0_el1;
+    slots[(slot::ID_AA64PFR1_EL1 / 8) as usize] = regs.id_aa64pfr1_el1;
+    slots[(slot::ID_AA64PFR2_EL1 / 8) as usize] = regs.id_aa64pfr2_el1;
+    slots[(slot::ID_AA64ZFR0_EL1 / 8) as usize] = regs.id_aa64zfr0_el1;
+    slots[(slot::ID_AA64SMFR0_EL1 / 8) as usize] = regs.id_aa64smfr0_el1;
+    slots[(slot::ID_AA64DFR0_EL1 / 8) as usize] = regs.id_aa64dfr0_el1;
+    slots[(slot::ID_AA64DFR1_EL1 / 8) as usize] = regs.id_aa64dfr1_el1;
+    slots[(slot::ID_AA64ISAR0_EL1 / 8) as usize] = regs.id_aa64isar0_el1;
+    slots[(slot::ID_AA64ISAR1_EL1 / 8) as usize] = regs.id_aa64isar1_el1;
+    slots[(slot::ID_AA64ISAR2_EL1 / 8) as usize] = regs.id_aa64isar2_el1;
+    slots[(slot::ID_AA64MMFR0_EL1 / 8) as usize] = regs.id_aa64mmfr0_el1;
+    slots[(slot::ID_AA64MMFR1_EL1 / 8) as usize] = regs.id_aa64mmfr1_el1;
+    slots[(slot::ID_AA64MMFR2_EL1 / 8) as usize] = regs.id_aa64mmfr2_el1;
+    slots
+}
+
 /// Complete guest-visible CPU model computed from `host ∩ interpreter`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CpuModel {
@@ -358,7 +389,33 @@ impl CpuModel {
             .intersection(interp)
             .union(Features::ALWAYS_ADVERTISED.intersection(interp))
             .difference(Features::NEVER_ADVERTISED);
+        Self::from_features(host, effective)
+    }
 
+    /// Builds a guest CPU model using a resolved [`crate::profile::Profile`].
+    pub fn with_profile(
+        host: HostCpu,
+        interp: Features,
+        profile: &crate::profile::Profile,
+    ) -> Result<Self, crate::profile::ProfileError> {
+        let effective = profile.resolve(host.features, interp)?;
+        Ok(Self::from_features(host, effective))
+    }
+
+    /// Builds a guest CPU model for `host` using the default interpreter
+    /// feature set and `profile`.
+    pub fn from_host_with_profile(
+        host: HostCpu,
+        profile: &crate::profile::Profile,
+    ) -> Result<Self, crate::profile::ProfileError> {
+        Self::with_profile(host, INTERP_FEATURES, profile)
+    }
+
+    /// Builds a guest CPU model directly from a resolved effective feature set
+    /// (always stripping [`Features::NEVER_ADVERTISED`]).
+    #[must_use]
+    pub(crate) fn from_features(host: HostCpu, effective: Features) -> Self {
+        let effective = effective.difference(Features::NEVER_ADVERTISED);
         let cpus = host.cpus.max(1);
         let regs = build_sysregs(
             effective,
@@ -590,7 +647,9 @@ const fn build_sysregs(
         0
     };
     let sb: u64 = if f.contains(Features::FEAT_SB) { 1 } else { 0 };
-    let bf16: u64 = if f.contains(Features::FEAT_BF16) {
+    let bf16: u64 = if f.contains(Features::FEAT_EBF16) {
+        2
+    } else if f.contains(Features::FEAT_BF16) {
         1
     } else {
         0
@@ -609,6 +668,41 @@ const fn build_sysregs(
         | (bf16 << 44)
         | (i8mm << 52);
 
+    // ID_AA64PFR1_EL1: SSBS (bits 7:4); BT=0, MTE=0, SME=0, GCS=0.
+    let ssbs: u64 = if f.contains(Features::FEAT_SSBS) {
+        2
+    } else {
+        0
+    };
+    let id_aa64pfr1_el1 = ssbs << 4;
+
+    // ID_AA64ISAR2_EL1: WFxT (3:0), RPRES (7:4), BC/HBC (47:44), CSSC (55:52).
+    let wfxt: u64 = if f.contains(Features::FEAT_WFXT) {
+        2
+    } else {
+        0
+    };
+    let rpres: u64 = if f.contains(Features::FEAT_RPRES) {
+        1
+    } else {
+        0
+    };
+    let bc: u64 = if f.contains(Features::FEAT_HBC) { 1 } else { 0 };
+    let cssc: u64 = if f.contains(Features::FEAT_CSSC) {
+        1
+    } else {
+        0
+    };
+    let id_aa64isar2_el1 = wfxt | (rpres << 4) | (bc << 44) | (cssc << 52);
+
+    // ID_AA64MMFR0_EL1: TGran4=0xf, TGran64=0xf, ECV (63:60).
+    let ecv: u64 = if f.contains(Features::FEAT_ECV) { 1 } else { 0 };
+    let id_aa64mmfr0_el1 = 0xFF00_0000 | (ecv << 60);
+
+    // ID_AA64MMFR1_EL1: AFP (47:44).
+    let afp: u64 = if f.contains(Features::FEAT_AFP) { 1 } else { 0 };
+    let id_aa64mmfr1_el1 = afp << 44;
+
     // ID_AA64MMFR2_EL1: AT (bits 35:32) indicates LSE2 (`HWCAP_USCAT`).
     let at: u64 = if f.contains(Features::FEAT_LSE2) {
         1
@@ -624,8 +718,7 @@ const fn build_sysregs(
         revidr_el1: 0,
         ctr_el0: build_ctr_el0(icache_line, dcache_line),
         id_aa64pfr0_el1,
-        // BT=0, SSBS=0, MTE=0, SME=0, GCS=0.
-        id_aa64pfr1_el1: 0,
+        id_aa64pfr1_el1,
         id_aa64pfr2_el1: 0,
         // SVE/SVE2 absent.
         id_aa64zfr0_el1: 0,
@@ -633,11 +726,9 @@ const fn build_sysregs(
         id_aa64smfr0_el1: 0,
         id_aa64isar0_el1,
         id_aa64isar1_el1,
-        // WFxT=0, MOPS=0, HBC=0, CSSC=0.
-        id_aa64isar2_el1: 0,
-        // Linux safe EL0 MMFR0: TGran4=0xf, TGran64=0xf, rest 0.
-        id_aa64mmfr0_el1: 0xFF00_0000,
-        id_aa64mmfr1_el1: 0,
+        id_aa64isar2_el1,
+        id_aa64mmfr0_el1,
+        id_aa64mmfr1_el1,
         id_aa64mmfr2_el1,
         // Linux safe EL0 DFR0: DebugVer=6 (Armv8 debug).
         id_aa64dfr0_el1: 0x6,
@@ -749,10 +840,37 @@ const fn derive_hwcaps(r: &SysRegs) -> (u64, u64) {
     if ufield(isar1, 44) >= 1 {
         h2 |= HWCAP2_BF16;
     }
+    if ufield(isar1, 44) >= 2 {
+        h2 |= HWCAP2_EBF16;
+    }
     if ufield(isar1, 52) >= 1 {
         h2 |= HWCAP2_I8MM;
     }
 
+    if ufield(r.id_aa64pfr1_el1, 4) >= 2 {
+        h |= HWCAP_SSBS;
+    }
+
+    let isar2 = r.id_aa64isar2_el1;
+    if ufield(isar2, 0) >= 2 {
+        h2 |= HWCAP2_WFXT;
+    }
+    if ufield(isar2, 4) >= 1 {
+        h2 |= HWCAP2_RPRES;
+    }
+    if ufield(isar2, 44) >= 1 {
+        h2 |= HWCAP2_HBC;
+    }
+    if ufield(isar2, 52) >= 1 {
+        h2 |= HWCAP2_CSSC;
+    }
+
+    if ufield(r.id_aa64mmfr0_el1, 60) >= 1 {
+        h2 |= HWCAP2_ECV;
+    }
+    if ufield(r.id_aa64mmfr1_el1, 44) >= 1 {
+        h2 |= HWCAP2_AFP;
+    }
     if ufield(r.id_aa64mmfr2_el1, 32) >= 1 {
         h |= HWCAP_USCAT;
     }
@@ -1059,9 +1177,15 @@ mod tests {
             // CRC32 and LSE are always advertised.
             assert_ne!(m.hwcap() & HWCAP_CRC32, 0);
             assert_ne!(m.hwcap() & HWCAP_ATOMICS, 0);
-            // SVE, SME, MTE, GCS ID registers/fields are zero.
+            // SVE, SME, MTE, GCS, BTI ID registers/fields are zero.
             assert_eq!(ufield(m.regs().id_aa64pfr0_el1, 32), 0); // SVE
-            assert_eq!(m.regs().id_aa64pfr1_el1, 0); // BT/MTE/SME/GCS
+            assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 0), 0); // BT
+            assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 8), 0); // MTE
+            assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 24), 0); // SME
+            assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 44), 0); // GCS
+            if interp == INTERP_FEATURES {
+                assert_eq!(m.regs().id_aa64pfr1_el1, 0);
+            }
             assert_eq!(m.regs().id_aa64zfr0_el1, 0);
             assert_eq!(m.regs().id_aa64smfr0_el1, 0);
         }
@@ -1135,5 +1259,67 @@ mod tests {
         let m = CpuModel::from_host(h);
         // IminLine = 4 (64B), DminLine = ERG = CWG = 5 (128B), L1Ip = PIPT (3), RES1 = 1.
         assert_eq!(m.regs().ctr_el0, 0x8555_c004);
+    }
+
+    #[test]
+    fn sysreg_slots_match_sysregs_get_for_every_slot() {
+        use anzu_image::slot;
+
+        // Distinct non-zero sentinel per register so no two slots can be swapped.
+        let sentinel = SysRegs {
+            midr_el1: 0x0101,
+            mpidr_el1: 0x0202,
+            revidr_el1: 0x0303,
+            ctr_el0: 0x0404,
+            id_aa64pfr0_el1: 0x0505,
+            id_aa64pfr1_el1: 0x0606,
+            id_aa64pfr2_el1: 0x0707,
+            id_aa64zfr0_el1: 0x0808,
+            id_aa64smfr0_el1: 0x0909,
+            id_aa64isar0_el1: 0x0a0a,
+            id_aa64isar1_el1: 0x0b0b,
+            id_aa64isar2_el1: 0x0c0c,
+            id_aa64mmfr0_el1: 0x0d0d,
+            id_aa64mmfr1_el1: 0x0e0e,
+            id_aa64mmfr2_el1: 0x0f0f,
+            id_aa64dfr0_el1: 0x1010,
+            id_aa64dfr1_el1: 0x1111,
+        };
+        let model = CpuModel::from_host(host_m4());
+
+        let mapping = [
+            (slot::CTR_EL0, SYSREG_CTR_EL0),
+            (slot::MIDR_EL1, SYSREG_MIDR_EL1),
+            (slot::MPIDR_EL1, SYSREG_MPIDR_EL1),
+            (slot::REVIDR_EL1, SYSREG_REVIDR_EL1),
+            (slot::ID_AA64PFR0_EL1, SYSREG_ID_AA64PFR0_EL1),
+            (slot::ID_AA64PFR1_EL1, SYSREG_ID_AA64PFR1_EL1),
+            (slot::ID_AA64PFR2_EL1, SYSREG_ID_AA64PFR2_EL1),
+            (slot::ID_AA64ZFR0_EL1, SYSREG_ID_AA64ZFR0_EL1),
+            (slot::ID_AA64SMFR0_EL1, SYSREG_ID_AA64SMFR0_EL1),
+            (slot::ID_AA64DFR0_EL1, SYSREG_ID_AA64DFR0_EL1),
+            (slot::ID_AA64DFR1_EL1, SYSREG_ID_AA64DFR1_EL1),
+            (slot::ID_AA64ISAR0_EL1, SYSREG_ID_AA64ISAR0_EL1),
+            (slot::ID_AA64ISAR1_EL1, SYSREG_ID_AA64ISAR1_EL1),
+            (slot::ID_AA64ISAR2_EL1, SYSREG_ID_AA64ISAR2_EL1),
+            (slot::ID_AA64MMFR0_EL1, SYSREG_ID_AA64MMFR0_EL1),
+            (slot::ID_AA64MMFR1_EL1, SYSREG_ID_AA64MMFR1_EL1),
+            (slot::ID_AA64MMFR2_EL1, SYSREG_ID_AA64MMFR2_EL1),
+        ];
+        // Runtime-owned slots (SYSCALL_ENTRY, TP_TSD_OFFSET) plus all sysreg slots.
+        assert_eq!(mapping.len() + 2, slot::COUNT);
+
+        for regs in [&sentinel, model.regs()] {
+            let slots = sysreg_slots(regs);
+            assert_eq!(slots[(slot::SYSCALL_ENTRY / 8) as usize], 0);
+            assert_eq!(slots[(slot::TP_TSD_OFFSET / 8) as usize], 0);
+            for (offset, key) in mapping {
+                assert_eq!(
+                    Some(slots[(offset / 8) as usize]),
+                    regs.get(key),
+                    "slot offset {offset} disagreed with SysRegs::get({key:#x})"
+                );
+            }
+        }
     }
 }

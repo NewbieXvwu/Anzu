@@ -20,11 +20,14 @@ From the top:
    virtio-gpu interface and renders through MoltenVK or KosmicKrisp on
    Metal, presenting to a `CAMetalLayer` ([graphics](graphics.md)). Audio,
    input and sensors are glue.
-4. **ART.** ART built as a native Apple program, starting from
-   [art-darwin](https://github.com/tiann/art-darwin)'s patches (high-address
-   heap, Darwin platform layer, interpreter only), moved to Android 17's ART
-   and extended to call guest native libraries and to host several VMs in one
-   host process, which replaces zygote's `fork`.
+4. **ART.** Android 17's ART, built from the image's own sources with
+   patches that move the managed heap above the low 4 GiB, which XNU keeps
+   unmapped. Android's processes run it as a guest library:
+   `libart.so`, built for bionic with the NDK (`art/bionic`), replaces the
+   image's copy and is translated like the rest, one VM per guest process.
+   A native Apple build of the same sources (`art/`, from
+   [art-darwin](https://github.com/tiann/art-darwin)) provides the host
+   `dex2oat` that writes the boot image and a reference for Java behaviour.
 5. **Linux ABI runtime.** The "kernel" Android sees, inside one host process:
    processes and threads, file descriptors, a VFS (the image's root plus
    `/proc`, `/sys` and `/dev`), `mmap`, signals, futex, epoll, Unix sockets,
@@ -35,7 +38,10 @@ From the top:
    runtime, every `tpidr_el0` access is rewritten (XNU keeps the CPU number
    there, see [thread pointer](thread-pointer.md)), and so are `x18` uses
    where the host needs it. A dynamic loader maps the result at the ELF's own addresses.
-   Code that was not translated runs in an interpreter, slowly.
+   Code that was not translated runs in an interpreter, slowly; its
+   dispatcher hands control back to native code as soon as a branch target
+   reaches a translated address, passing the full `#[repr(C)]` register
+   state across the boundary.
 
 A build pipeline unpacks a system image, translates it, signs the result and
 packages one app per ROM. An image it has not translated still runs, in the
@@ -70,6 +76,8 @@ interpreter.
 | `crates/imagefs` (`anzu-imagefs`) | Read-only ext4 and EROFS partition image backends exposing files, metadata and xattrs. Host-neutral. |
 | `crates/binder` (`anzu-binder`) | Binder's `/dev/binder` without a kernel driver: the protocol (commands, returns, transaction objects, `ioctl`s) and a `Device` that routes it between processes over `rsbinder-broker`. Host-neutral. |
 | `crates/props` (`anzu-props`) | System properties: builds the `/dev/__properties__` files bionic reads (`property_info` and the property areas) from an image's `property_contexts` and `build.prop`, and changes values as `init`'s property service does, including its `setprop` socket protocol. Host-neutral. |
+| `crates/logd` (`anzu-logd`) | `logd` stand-in: decodes `logdw` datagrams, keeps per-buffer ring stores with monotonic sequence numbers, formats `threadtime` output and filters lines for a sink. Host-neutral. |
+| `crates/selinux` (`anzu-selinux`) | SELinux context lookup from an image: parses `file_contexts`, `service_contexts`, `hwservice_contexts` and `seapp_contexts` with `libselinux` precedence rules. Host-neutral. |
 | `crates/translate` (`anzu-translate`) | Turns an ELF executable into an image: rewrites `svc` and `tpidr_el0` access into stubs. Host-neutral. |
 | `crates/runtime` (`anzu-runtime`) | Loads an image and answers its system calls; the Darwin backend sits behind `cfg(target_vendor = "apple")`. |
 | `crates/cli` (`anzu`) | Developer commands: `anzu elf`, `anzu translate`, `anzu run`, `anzu props`. |

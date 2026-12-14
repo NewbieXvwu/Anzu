@@ -472,10 +472,17 @@ fn a_nested_call_comes_back_to_the_waiting_caller() {
     let Object::Handle { handle: cb, .. } = got.objects[0] else {
         panic!()
     };
+    // A different looper is available, but the callback belongs on the stack.
+    let caller = client.thread;
+    client.thread.tid = 33;
+    client.talk(&[Command::EnterLooper], false, true).unwrap();
+    assert_eq!(client.dev.poll(client.thread), Ok(false));
     // While handling it, the service calls the callback.
     let nested = svc.call(cb, 9, 0, b"ping", &[]);
     assert_eq!(svc.talk(&[nested], true, true), Err(Error::Again));
 
+    assert_eq!(client.dev.poll(client.thread), Ok(false));
+    client.thread = caller;
     // It comes to the client's thread that waits for its reply.
     let rs = client.drain(&[]);
     let (reply, inner, _) = only_delivery(&mut client, &rs);
@@ -487,6 +494,10 @@ fn a_nested_call_comes_back_to_the_waiting_caller() {
     client.drain(&cmds);
 
     let rs = svc.drain(&[]);
+    assert!(matches!(
+        rs.as_slice(),
+        [Return::TransactionComplete, Return::Reply(_)]
+    ));
     let (reply, pong, _) = only_delivery(&mut svc, &rs);
     assert!(reply);
     assert_eq!(pong.data, b"pong");
@@ -1271,4 +1282,200 @@ fn a_new_context_manager_that_polls_has_nothing_to_read() {
     assert_eq!(sm.talk(&[Command::EnterLooper], false, false), Ok(vec![]));
     assert_eq!(dev.poll(sm.thread), Ok(false));
     assert_eq!(dev.poll(sm.thread), Ok(false));
+}
+
+#[test]
+fn nonblocking_read_does_not_reserve_the_next_call() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    assert_eq!(svc.talk(&[], true, true), Err(Error::Again));
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    assert_eq!(client.talk(&[call], true, true), Err(Error::Again));
+
+    svc.thread.tid = 22;
+    let rs = svc.talk(&[Command::EnterLooper], true, true).unwrap();
+    assert_eq!(deliveries(&rs)[0].1.code, ECHO);
+}
+
+#[test]
+fn interrupted_read_does_not_reserve_the_next_call() {
+    let World {
+        dev,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    dev.interrupt(svc.thread);
+    assert_eq!(svc.talk(&[], true, false), Err(Error::Interrupted));
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    client.talk(&[call], false, true).unwrap();
+    svc.thread.tid = 22;
+    let rs = svc.talk(&[Command::EnterLooper], true, true).unwrap();
+    assert_eq!(deliveries(&rs)[0].1.code, ECHO);
+}
+
+#[test]
+fn thread_exit_fails_the_call_on_its_stack() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    assert_eq!(client.talk(&[call], true, true), Err(Error::Again));
+    assert_eq!(deliveries(&svc.drain(&[]))[0].1.code, ECHO);
+    assert_eq!(svc.ioctl(BINDER_THREAD_EXIT, &[0; 4]).0, Ok(0));
+    assert_eq!(
+        client.talk(&[], true, true).unwrap(),
+        [Return::Noop, Return::TransactionComplete, Return::DeadReply]
+    );
+    assert_eq!(client.talk(&[], true, true), Err(Error::Again));
+}
+
+#[test]
+fn held_oneway_keeps_its_own_payload_when_another_node_overtakes_it() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    // Get a second node in the same service process.
+    let lookup = client.call(client_handle, GET_SERVICE, 0, b"", &[]);
+    client.drain(&[lookup]);
+    let request = deliveries(&svc.drain(&[]))[0].1;
+    let other = NODE + 0x100;
+    let reply = svc.reply(b"", &[(0, binder(other, 0))]);
+    svc.drain(&[Command::FreeBuffer(request.buffer), reply]);
+    let rs = client.drain(&[]);
+    let (_, got, _) = only_delivery(&mut client, &rs);
+    let Object::Handle { handle: second, .. } = got.objects[0] else {
+        panic!()
+    };
+    client.drain(&[Command::Acquire(second), Command::FreeBuffer(got.tr.buffer)]);
+    let refs = svc.drain(&[]);
+    svc.drain(&acks(&refs));
+
+    // Both queued parcels use identical inline bytes, including the pointer.
+    // Each must retain the bytes captured at submission time.
+    let first = client.call(client_handle, 1, TF_ONE_WAY, b"", &[]);
+    let src = client.put(b"held");
+    let objects = [(
+        0,
+        Object::Buffer {
+            flags: 0,
+            buffer: src,
+            length: 4,
+            parent: 0,
+            parent_offset: 0,
+        },
+    )];
+    let held = client.call_sg(client_handle, ECHO, TF_ONE_WAY, b"", &objects, 8);
+    client.drain(&[first, held]);
+    client.host.write(src, b"fast").unwrap();
+    let fast = client.call_sg(second, ECHO, TF_ONE_WAY, b"", &objects, 8);
+    let sync = client.call(client_handle, 3, 0, b"", &[]);
+    client.drain(&[fast, sync]);
+
+    let rs = svc.talk(&[], true, true).unwrap();
+    let first = deliveries(&rs)[0].1;
+    assert_eq!(first.code, 1);
+    let check = |svc: &mut P, rs: &[Return], target, bytes: &[u8]| {
+        let (_, got, _) = only_delivery(svc, rs);
+        assert_eq!(got.tr.target, target);
+        let [Object::Buffer { buffer, .. }] = got.objects.as_slice() else {
+            panic!("missing buffer")
+        };
+        assert_eq!(svc.get(*buffer, 4), bytes);
+    };
+    let rs = svc.talk(&[], true, true).unwrap();
+    check(&mut svc, &rs, other, b"fast");
+    let rs = svc.talk(&[], true, true).unwrap();
+    assert_eq!(deliveries(&rs)[0].1.code, 3);
+    let reply = svc.reply(b"", &[]);
+    assert_eq!(svc.drain(&[reply]), [Return::TransactionComplete]);
+    let rs = svc.drain(&[Command::FreeBuffer(first.buffer)]);
+    check(&mut svc, &rs, NODE, b"held");
+}
+
+#[test]
+fn looper_requests_a_worker_on_plain_reply_completion() {
+    let World {
+        mut client,
+        mut svc,
+        client_handle,
+        ..
+    } = world();
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    client.drain(&[call]);
+    let rs = svc.talk(&[], true, true).unwrap();
+    assert!(matches!(
+        rs.as_slice(),
+        [Return::Noop, Return::Transaction(_)]
+    ));
+    assert_eq!(
+        svc.ioctl(BINDER_SET_MAX_THREADS, &1u32.to_le_bytes()).0,
+        Ok(0)
+    );
+    let reply = svc.reply(b"", &[]);
+    assert_eq!(
+        svc.talk(&[reply], true, true).unwrap(),
+        [Return::SpawnLooper, Return::TransactionComplete]
+    );
+    let rs = client.talk(&[], true, true).unwrap();
+    assert!(matches!(
+        rs.as_slice(),
+        [Return::Noop, Return::TransactionComplete, Return::Reply(_)]
+    ));
+}
+
+#[test]
+fn spawn_waits_for_the_last_idle_looper_and_respects_registration() {
+    let World {
+        mut client,
+        mut svc,
+        client_handle,
+        ..
+    } = world();
+    assert_eq!(
+        svc.ioctl(BINDER_SET_MAX_THREADS, &1u32.to_le_bytes()).0,
+        Ok(0)
+    );
+    let main = svc.thread;
+    assert_eq!(svc.dev.poll(main), Ok(false));
+    svc.thread.tid = 22;
+    svc.talk(&[Command::EnterLooper], false, true).unwrap();
+    assert_eq!(svc.dev.poll(svc.thread), Ok(false));
+
+    let mut send = |svc: &mut P, prefix| {
+        let call = client.call(client_handle, ECHO, TF_ONE_WAY, b"", &[]);
+        assert_eq!(client.drain(&[call]), [Return::TransactionComplete]);
+        let rs = svc.talk(&[], true, true).unwrap();
+        assert_eq!(rs[0], prefix);
+        let tr = deliveries(&rs)[0].1;
+        svc.talk(&[Command::FreeBuffer(tr.buffer)], false, true)
+            .unwrap();
+    };
+    let spare = svc.thread;
+    svc.thread = main;
+    send(&mut svc, Return::Noop);
+    svc.thread = spare;
+    svc.talk(&[Command::ExitLooper], false, true).unwrap();
+    svc.thread = main;
+    send(&mut svc, Return::SpawnLooper);
+    send(&mut svc, Return::Noop); // Request still pending.
+    svc.thread.tid = 23;
+    svc.talk(&[Command::RegisterLooper], false, true).unwrap();
+    send(&mut svc, Return::Noop); // Pool at its limit.
+    assert_eq!(
+        svc.ioctl(BINDER_SET_MAX_THREADS, &2u32.to_le_bytes()).0,
+        Ok(0)
+    );
+    send(&mut svc, Return::SpawnLooper);
 }

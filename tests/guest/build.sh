@@ -38,6 +38,14 @@ mkdir -p "$out"
     "$here/events.c" -o "$out/events"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/memory.c" -o "$out/memory"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/faults.c" -o "$out/faults"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/efault.c" -o "$out/efault"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/uffd.c" -o "$out/uffd"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/sysregs.c" -o "$out/sysregs"
 # Dynamically linked, started through the image's linker64.
 "$cc" --target=aarch64-linux-android35 -O2 -Wall -Werror -Wl,-z,max-page-size=16384 \
     "$here/dynamic.c" -o "$out/dynamic"
@@ -45,4 +53,4 @@ mkdir -p "$out"
     "$here/exec.c" -o "$out/exec"
 "$cc" --target=aarch64-linux-android35 -O2 -Wall -Werror -Wl,-z,max-page-size=16384 \
     "$here/binderndk.c" -o "$out/binderndk"
-echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/threads $out/pthreads $out/creds $out/events $out/memory $out/dynamic $out/exec $out/binderndk"
+echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/threads $out/pthreads $out/creds $out/events $out/memory $out/faults $out/efault $out/uffd $out/sysregs $out/dynamic $out/exec $out/binderndk"

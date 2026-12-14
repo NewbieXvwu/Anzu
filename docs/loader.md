@@ -13,8 +13,7 @@ anzu run PROGRAM.anzu [ARGS...]
 
 ## Image layout
 
-The output is an `MH_BUNDLE` for arm64. Its segments, in file and address
-order:
+The output is an `MH_BUNDLE` for arm64. Its segments in the common case:
 
 | Segment | Holds | Protection |
 | --- | --- | --- |
@@ -40,6 +39,15 @@ sees the image.
 
 ## Rewriting
 
+The translator scans executable sections. AAELF64 `$x` and `$d` symbols
+(including dotted suffixes) mark code and data until the next mapping
+symbol in the same section. It preserves and reports an unknown prefix
+before the first mapping. Without mappings it treats executable bytes as
+code except for words referenced by A64 literal loads in the same range.
+This keeps stripped functions translatable but can miss unreferenced
+constants and jump tables. In a sectionless file the scan uses executable
+loads minus the ELF and program headers and known metadata ranges.
+
 Each instruction below is replaced by one instruction of the same size, so
 nothing else in the code moves:
 
@@ -53,17 +61,27 @@ nothing else in the code moves:
   `--tp stub` (the default) they become `b` to a stub that reads or writes
   the guest thread pointer in the host thread's TSD slot whose byte offset
   is in the `tp_tsd_offset` slot.
-- Other system registers that fault on Darwin or belong to Anzu (`CTR_EL0`,
-  the ID registers, `TPIDR2_EL0`, `SVCR`, `TCO`) are to be rewritten as
-  [ISA usage](isa-usage.md#contracts) says; the translator does not do it
-  yet.
+- `mrs` of `CTR_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1` and the named
+  `ID_AA64*_EL1` registers become `b` to a three-instruction stub (`adrp`,
+  `ldr`, `b`) that loads the runtime-filled value from the slot table in
+  `__ANZU_DATA` (`nop` in place when the target is `xzr`). Unimplemented
+  `ID_AA64*_EL1` reads and `mrs` of `TPIDR2_EL0`, `SVCR` and `TCO` become
+  `mov Xt, #0` in place (`nop` for `xzr`). `msr` of `TPIDR2_EL0`, `SVCR`
+  and `TCO`, and immediate `msr` to `SVCRSM`/`SVCRZA`/`SVCRSMZA`
+  (`smstart`/`smstop`) and `TCO`, become `nop`.
 
 The translator checks every instruction it emits and refuses to write an
-image in which a `tpidr_el0` access remains. The runtime refuses to run a
+image in which a `tpidr_el0` access or any of these disallowed
+system-register accesses remains (outside the `tpidr2_el0` accesses it
+just emitted in `--tp sme` mode). The runtime refuses to run a
 `--tp sme` image on a host that fails the SME check.
 
-Stubs are reached with `b`, so a code segment and the stubs must be within
-128 MiB of each other.
+Both the branch to a stub and its return must fit the signed 26-bit
+word displacement of `b`. If the tail is too far, the translator uses free
+16 KiB pages between loads. Widely separated groups of sites can use
+additional executable segments (`__ANZU_B1`, …). All share the same slots.
+Translation fails if there is no reachable free space or the slots are
+outside the range of `adrp`.
 
 ## Libraries and the file system (M2)
 
@@ -76,13 +94,22 @@ executable pages from signed images.
   ELF file under `ROOT` that has executable code into two files:
   `OUT/elf/PATH`, the ELF the guest sees, and `OUT/image/PATH.anzu`, its
   Mach-O image. The guest ELF is the original with code rewritten and two
-  more `PT_LOAD`s after the others, the stubs (`r-x`) and the slots
+  or more new `PT_LOAD`s in address order, the stubs (`r-x`) and the slots
   (`rw-`), so `linker64`'s address-space reservation covers them. Its
   program header table moves behind the stubs, and the header's
-  `e_phoff`/`e_phnum` with it, in the image too. The stub segment starts
-  past both the last segment and the end of the file, at the address its
+  `e_phoff`/`e_phnum` with it, in the image too. The first stub segment starts
+  past the original file, at the address its
   file offset implies, because `linker64` finds its own program headers at
   `base + e_phoff`.
+- **Legacy VNDK.** Both tree translation and the survey skip and count
+  arm64 ELF files under `/apex/com.android.vndk.v<version>/`. These libraries
+  support older vendor images, and Anzu supplies its own Android 17 vendor layer.
+- **Survey.** `anzu translate --tree ROOT --survey` translates in memory
+  and fails on translation errors. Per file it reports byte size, rewritten
+  sites, candidates left as metadata, mapped data, literals or unknowns,
+  and byte distances from the first branching site to the first stub
+  segment and from the farthest site to its own stub. In-place rewrites
+  have no branch distance.
 - **Self-checking code.** BoringSSL's FIPS module (`libcrypto.so`) checks an
   HMAC of its own code when it loads. The translator finds the module and
   its expected hash through the code that loads them (`crates/translate/src/fips.rs`)

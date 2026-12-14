@@ -162,6 +162,7 @@ struct PendingParcel<F> {
     from_proc: rb::ProcessId,
     to_proc: rb::ProcessId,
     reply: bool,
+    target_ptr: u64,
     sender_pid: i32,
     code: u32,
     flags: u32,
@@ -757,12 +758,18 @@ impl<F> Device<F> {
                         }
                     }
                 }
-                if nonblock {
-                    return Err(Error::Again);
-                }
                 let ts = st.threads.get_mut(&thread).ok_or(Error::Invalid)?;
-                if std::mem::take(&mut ts.interrupted) {
-                    return Err(Error::Interrupted);
+                if nonblock || std::mem::take(&mut ts.interrupted) {
+                    // The broker keeps Wait active until delivery. Its ExitLooper
+                    // withdraws that offer without clearing looper membership.
+                    if !ts.closed {
+                        st.thread_frame(thread, ToBroker::ExitLooper, Vec::new())?;
+                    }
+                    return Err(if nonblock {
+                        Error::Again
+                    } else {
+                        Error::Interrupted
+                    });
                 }
                 st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
             }
@@ -1018,6 +1025,7 @@ impl<F> State<F> {
         let pos = self.pending_parcels.iter().position(|p| {
             p.to_proc == to_proc
                 && p.reply == d.reply
+                && p.target_ptr == d.target.ptr
                 && p.sender_pid == d.sender_pid
                 && p.code == d.code
                 && p.flags == d.flags
@@ -1311,24 +1319,24 @@ impl<F> State<F> {
         let oneway = !reply && (tr.flags & TF_ONE_WAY != 0);
 
         // Determine target process and whether the target accepts fds.
-        let (target_proc, target_accepts_fds) = if reply {
+        let (target_proc, target_ptr, target_accepts_fds) = if reply {
             match self
                 .threads
                 .get(&thread)
                 .and_then(|ts| ts.handling.last().copied())
             {
                 Some((caller_proc, call_flags)) => {
-                    (Some(caller_proc), call_flags & TF_ACCEPT_FDS != 0)
+                    (Some(caller_proc), 0, call_flags & TF_ACCEPT_FDS != 0)
                 }
-                None => (None, false),
+                None => (None, 0, false),
             }
         } else {
             match self.resolve_handle(from_proc, tr.handle()) {
                 Some(key) => {
                     let accepts = self.node_accepts_fds.get(&key).copied().unwrap_or(false);
-                    (Some(key.0), accepts)
+                    (Some(key.0), key.1, accepts)
                 }
-                None => (None, false),
+                None => (None, 0, false),
             }
         };
 
@@ -1465,8 +1473,9 @@ impl<F> State<F> {
         }
 
         let mut flags = tr.flags;
-        let broker_has_objects = !broker_offsets.is_empty();
-        if reply && broker_has_objects {
+        // Even an empty reply ends a read on the replier. Let the broker
+        // order its completion and decide whether to request another looper.
+        if reply {
             flags |= REPLY_WANTS_COMPLETE;
         }
 
@@ -1475,7 +1484,8 @@ impl<F> State<F> {
         let parcel_id = if let Some(to_proc) = target_proc {
             let id = self.next_parcel_id;
             self.next_parcel_id += 1;
-            let sender_pid = if reply {
+            // Oneway deliveries carry pid zero and may overtake work for a different node.
+            let sender_pid = if reply || oneway {
                 0
             } else {
                 self.procs.get(&from_proc).map_or(0, |p| p.pid)
@@ -1491,6 +1501,7 @@ impl<F> State<F> {
                 from_proc,
                 to_proc,
                 reply,
+                target_ptr,
                 sender_pid,
                 code: tr.code,
                 flags: delivered_flags,
@@ -1563,13 +1574,6 @@ impl<F> State<F> {
         self.apply(out, pending_frozen_for);
         broker_res.map_err(|_| Error::Invalid)?;
 
-        if reply && !broker_has_objects && !rejected {
-            // The broker sends nothing for this: the sender says it itself.
-            if let Some(ts) = self.threads.get_mut(&thread) {
-                ts.inbox
-                    .push_back(Inbound::Local(Return::TransactionComplete));
-            }
-        }
         Ok(())
     }
 

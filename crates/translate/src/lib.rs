@@ -8,6 +8,8 @@ pub mod a64;
 
 mod fips;
 
+use std::collections::HashSet;
+
 use anzu_elf::insn;
 use anzu_image::{GUEST_OFFSET, Info, PAGE, Segment, TpMode, prot, slot};
 use object::elf;
@@ -26,6 +28,8 @@ pub enum Error {
     /// A `tpidr_el0` access survived rewriting (a bug, or code outside the
     /// scanned ranges).
     TpidrEl0Left(u64),
+    /// A disallowed system-register access survived rewriting.
+    SysregLeft(u64),
     Image(anzu_image::Error),
 }
 
@@ -39,6 +43,12 @@ impl std::fmt::Display for Error {
                 write!(
                     f,
                     "a tpidr_el0 access at image address {a:#x} survived rewriting"
+                )
+            }
+            Error::SysregLeft(a) => {
+                write!(
+                    f,
+                    "a disallowed system-register access at image address {a:#x} survived rewriting"
                 )
             }
             Error::Image(e) => write!(f, "cannot write the image: {e}"),
@@ -60,6 +70,8 @@ pub struct Stats {
     pub svc: u64,
     pub tpidr_reads: u64,
     pub tpidr_writes: u64,
+    pub sysreg_reads: u64,
+    pub sysreg_writes: u64,
     pub stub_bytes: u64,
     /// Whether a BoringSSL FIPS module's expected hash was replaced.
     pub fips_hash: bool,
@@ -72,6 +84,7 @@ pub struct Translation {
     pub elf: Vec<u8>,
     pub info: Info,
     pub stats: Stats,
+    pub scan: Scan,
 }
 
 fn page_down(v: u64) -> u64 {
@@ -121,16 +134,120 @@ impl Guest {
     }
 }
 
+/// A contiguous part of the emitted word stream. Only the first island also
+/// holds the program headers and needs the base + e_phoff correspondence.
+struct Island {
+    first: usize,
+    addr: u64,
+}
+
+fn stub_len(kind: Rewrite, mode: TpMode) -> u64 {
+    match kind {
+        Rewrite::Svc => 24,
+        Rewrite::TpidrRead(rt) if mode == TpMode::Stub && rt != a64::XZR => 28,
+        Rewrite::TpidrWrite(_) if mode == TpMode::Stub => 28,
+        Rewrite::SlotRead { rt, .. } if rt != a64::XZR => 12,
+        _ => 0,
+    }
+}
+
+fn place(
+    guest: &Guest,
+    sites: &[(u64, Rewrite)],
+    mode: TpMode,
+    earliest: u64,
+    tail: u64,
+    size: u64,
+) -> Result<Vec<Island>, Error> {
+    let mut free = Vec::new();
+    for pair in guest.segments.windows(2) {
+        let prev = &pair[0].0;
+        free.push((page_up(prev.vaddr + prev.memsz), page_down(pair[1].0.vaddr)));
+    }
+    free.push((tail, u64::MAX));
+    let mut islands = Vec::new();
+    let mut bytes = 0;
+    let mut pc = tail;
+    let mut start = 0;
+    // A site can reach a stub from -128 MiB up to +128 MiB - 4.
+    // The return at pc + len - 4 must also reach site + 4, so the upper
+    // bound tightens to +128 MiB - len + 8. Intersect these bounds to
+    // place a whole run at once, regardless of the size of the holes.
+    while start < sites.len() {
+        let mut lo = if islands.is_empty() { earliest } else { pc };
+        let mut hi = u64::MAX;
+        let mut len = 0;
+        let mut best = None;
+        for (i, &(site, word)) in sites.iter().enumerate().skip(start) {
+            let n = stub_len(word, mode);
+            if n == 0 {
+                continue;
+            }
+            lo = lo.max(site.saturating_sub((1 << 27) + len));
+            hi = hi.min(site.saturating_add(1 << 27).saturating_sub(n - 8 + len));
+            let needed = if islands.is_empty() {
+                size + PAGE
+            } else {
+                page_up(len + n)
+            };
+            let Some(addr) = free.iter().find_map(|&(a, b)| {
+                let addr = page_up(a.max(lo));
+                (addr <= hi && b.saturating_sub(addr) >= needed).then_some(addr)
+            }) else {
+                break;
+            };
+            len += n;
+            best = Some((i + 1, addr));
+        }
+        if len == 0 && sites[start..].iter().all(|&(_, w)| stub_len(w, mode) == 0) {
+            break;
+        }
+        let Some((next, mut addr)) = best else {
+            return Err(Error::OutOfRange(guest.image_addr(sites[start].0)));
+        };
+        if islands.is_empty()
+            && tail <= hi
+            && sites[next..].iter().all(|&(_, w)| stub_len(w, mode) == 0)
+        {
+            addr = tail;
+        }
+        pc = addr
+            + if islands.is_empty() {
+                size + PAGE
+            } else {
+                page_up(len)
+            };
+        islands.push(Island {
+            first: (bytes / 4) as usize,
+            addr,
+        });
+        bytes += len;
+        start = next;
+    }
+    if islands.is_empty() {
+        islands.push(Island {
+            first: 0,
+            addr: tail,
+        });
+    }
+    Ok(islands)
+}
+
 /// Builds the stub segment.
 struct Stubs {
-    base: u64,
+    islands: Vec<Island>,
     slots: u64,
     words: Vec<u32>,
 }
 
 impl Stubs {
     fn pc(&self) -> u64 {
-        self.base + 4 * self.words.len() as u64
+        let i = self
+            .islands
+            .partition_point(|b| b.first <= self.words.len())
+            - 1;
+        let b = &self.islands[i];
+        b.addr + 4 * (self.words.len() - b.first) as u64
     }
 
     fn push(&mut self, w: u32) {
@@ -190,6 +307,89 @@ impl Stubs {
         self.back(site)?;
         Ok(start)
     }
+
+    /// `mrs xN, <CTR_EL0 | MIDR_EL1 | ... | ID_AA64*>`: load the slot filled
+    /// by the runtime into `rt` and branch back. `rt` is not the zero register.
+    fn sysreg_read(&mut self, site: u64, rt: u32, offset: u64) -> Result<u64, Error> {
+        let start = self.pc();
+        self.load_slot(rt, offset);
+        self.back(site)?;
+        Ok(start)
+    }
+}
+
+/// Slot byte offset in `__ANZU_DATA` for a system register read whose value
+/// comes from the runtime's CPU model.
+const fn sysreg_slot(reg: insn::SysReg) -> Option<u64> {
+    Some(match reg {
+        insn::CTR_EL0 => slot::CTR_EL0,
+        insn::MIDR_EL1 => slot::MIDR_EL1,
+        insn::MPIDR_EL1 => slot::MPIDR_EL1,
+        insn::REVIDR_EL1 => slot::REVIDR_EL1,
+        insn::ID_AA64PFR0_EL1 => slot::ID_AA64PFR0_EL1,
+        insn::ID_AA64PFR1_EL1 => slot::ID_AA64PFR1_EL1,
+        insn::ID_AA64PFR2_EL1 => slot::ID_AA64PFR2_EL1,
+        insn::ID_AA64ZFR0_EL1 => slot::ID_AA64ZFR0_EL1,
+        insn::ID_AA64SMFR0_EL1 => slot::ID_AA64SMFR0_EL1,
+        insn::ID_AA64DFR0_EL1 => slot::ID_AA64DFR0_EL1,
+        insn::ID_AA64DFR1_EL1 => slot::ID_AA64DFR1_EL1,
+        insn::ID_AA64ISAR0_EL1 => slot::ID_AA64ISAR0_EL1,
+        insn::ID_AA64ISAR1_EL1 => slot::ID_AA64ISAR1_EL1,
+        insn::ID_AA64ISAR2_EL1 => slot::ID_AA64ISAR2_EL1,
+        insn::ID_AA64MMFR0_EL1 => slot::ID_AA64MMFR0_EL1,
+        insn::ID_AA64MMFR1_EL1 => slot::ID_AA64MMFR1_EL1,
+        insn::ID_AA64MMFR2_EL1 => slot::ID_AA64MMFR2_EL1,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Rewrite {
+    Svc,
+    TpidrRead(u32),
+    TpidrWrite(u32),
+    /// `mrs Xt, <CTR_EL0 | MIDR_EL1 | MPIDR_EL1 | REVIDR_EL1 | ID_AA64*>`.
+    SlotRead {
+        rt: u32,
+        offset: u64,
+    },
+    /// `mrs Xt, <TPIDR2_EL0 | SVCR | TCO | unimplemented ID_AA64*>`.
+    ZeroRead(u32),
+    /// `msr <TPIDR2_EL0 | SVCR | TCO>, Xt` or `smstart`/`smstop`/`msr tco, #imm`.
+    Nop,
+}
+
+fn classify(w: u32) -> Option<Rewrite> {
+    if insn::svc(w).is_some() {
+        return Some(Rewrite::Svc);
+    }
+    if let Some((reg, rt)) = insn::mrs(w) {
+        let rt = u32::from(rt);
+        if reg == insn::TPIDR_EL0 {
+            return Some(Rewrite::TpidrRead(rt));
+        }
+        if let Some(offset) = sysreg_slot(reg) {
+            return Some(Rewrite::SlotRead { rt, offset });
+        }
+        if matches!(reg, insn::TPIDR2_EL0 | insn::SVCR | insn::TCO) || reg.is_id_aa64() {
+            return Some(Rewrite::ZeroRead(rt));
+        }
+        return None;
+    }
+    if let Some((reg, rt)) = insn::msr(w) {
+        let rt = u32::from(rt);
+        if reg == insn::TPIDR_EL0 {
+            return Some(Rewrite::TpidrWrite(rt));
+        }
+        if matches!(reg, insn::TPIDR2_EL0 | insn::SVCR | insn::TCO) {
+            return Some(Rewrite::Nop);
+        }
+        return None;
+    }
+    if insn::msr_pstate_imm(w).is_some() {
+        return Some(Rewrite::Nop);
+    }
+    None
 }
 
 /// Size of an ELF64 program header.
@@ -234,6 +434,119 @@ fn vm_prot(flags: u32) -> u32 {
         p |= prot::EXECUTE;
     }
     p
+}
+
+/// Counts only words that would otherwise have been rewritten.
+#[derive(Default)]
+pub struct Scan {
+    pub metadata: u64,
+    pub mapped_data: u64,
+    pub literal: u64,
+    pub unknown: u64,
+    pub max_distance: u64,
+    pub first_distance: Option<u64>,
+}
+
+fn candidate(w: u32) -> bool {
+    classify(w).is_some()
+}
+
+/// Decode integer, sign-extending and SIMD literal loads. PRFM has no data.
+fn literal(pc: u64, w: u32) -> Option<(u64, u64)> {
+    if w & 0x3b00_0000 != 0x1800_0000 {
+        return None;
+    }
+    let size = match (w >> 30, w & (1 << 26) != 0) {
+        (0, _) | (2, false) => 4,
+        (1, _) => 8,
+        (2, true) => 16,
+        _ => return None,
+    };
+    let offset = ((w << 8) as i32 >> 11) as i64;
+    Some((pc.wrapping_add_signed(offset), size))
+}
+
+/// Split scan ranges before both the rewrite pass and its postcondition.
+fn instructions(
+    file: &ElfFile64<Endianness>,
+    guest: &mut Guest,
+    ranges: Vec<(u64, u64)>,
+    scan: &mut Scan,
+) -> Vec<(u64, u64)> {
+    use object::ObjectSymbol;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut maps = BTreeMap::new();
+    for sym in file.symbols() {
+        let (Some(index), Ok(name)) = (sym.section_index(), sym.name()) else {
+            continue;
+        };
+        let code = match name.split('.').next() {
+            Some("$x") => true,
+            Some("$d") => false,
+            _ => continue,
+        };
+        if let Ok(section) = file.section_by_index(index) {
+            maps.entry(section.address())
+                .or_insert_with(BTreeMap::new)
+                .insert(sym.address(), code);
+        }
+    }
+    let mut out = Vec::new();
+    for (start, size) in ranges {
+        let end = start + size;
+        let mut spans = Vec::new();
+        let mut cursor = start;
+        if let Some(map) = maps.get(&start) {
+            let mut state = None;
+            for (&at, &code) in map.range(start..end) {
+                spans.push((cursor, at, state));
+                state = Some(code);
+                cursor = at;
+            }
+            spans.push((cursor, end, state));
+        } else {
+            // Stripped executable sections default to code. A literal
+            // reference covers every word of the operand, even backwards.
+            let mut data = BTreeSet::new();
+            for pc in (start..end).step_by(4) {
+                if let Some((addr, len)) = guest.word(pc).and_then(|w| literal(pc, w))
+                    && addr >= start
+                    && addr < end
+                {
+                    data.extend((addr..addr.saturating_add(len).min(end)).step_by(4));
+                }
+            }
+            for addr in data {
+                spans.push((cursor, addr, Some(true)));
+                cursor = (addr + 4).min(end);
+                spans.push((addr, cursor, Some(false)));
+            }
+            spans.push((cursor, end, Some(true)));
+        }
+        for (lo, hi, state) in spans {
+            let lo = lo.next_multiple_of(4);
+            if lo >= hi {
+                continue;
+            }
+            if state == Some(true) {
+                out.push((lo, hi - lo));
+            } else {
+                let count = (lo..hi)
+                    .step_by(4)
+                    .filter(|&v| guest.word(v).is_some_and(candidate))
+                    .count() as u64;
+                if state.is_none() {
+                    scan.unknown += count;
+                } else if maps.contains_key(&start) {
+                    scan.mapped_data += count;
+                } else {
+                    scan.literal += count;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Translates the ELF file in `data`.
@@ -311,12 +624,57 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             code.push((section.address(), section.size()));
         }
     }
+    let mut scan = Scan::default();
     if code.is_empty() {
-        code = loads
-            .iter()
-            .filter(|l| l.flags & elf::PF_X.0 != 0)
-            .map(|l| (l.vaddr, l.filesz))
-            .collect();
+        // With no section table, an RX load can also contain the ELF
+        // header, program headers and non-code segments. Subtract their
+        // file ranges before decoding even the literal references.
+        let phoff = header.e_phoff(endian);
+        let mut reserved = vec![
+            (0, 64),
+            (
+                phoff,
+                phoff + u64::from(header.e_phnum(endian)) * PHENT as u64,
+            ),
+        ];
+        for ph in file.elf_program_headers() {
+            if matches!(
+                ph.p_type(endian),
+                elf::PT_DYNAMIC
+                    | elf::PT_INTERP
+                    | elf::PT_NOTE
+                    | elf::PT_TLS
+                    | elf::PT_GNU_PROPERTY
+                    | elf::PT_GNU_EH_FRAME
+            ) {
+                let off = ph.p_offset(endian);
+                reserved.push((off, off.saturating_add(ph.p_filesz(endian))));
+            }
+        }
+        reserved.sort_unstable();
+        for l in loads.iter().filter(|l| l.flags & elf::PF_X.0 != 0) {
+            let end = l.offset + l.filesz;
+            let mut at = l.offset;
+            for &(lo, hi) in &reserved {
+                if hi <= at || lo >= end || lo == hi {
+                    continue;
+                }
+                if lo > at {
+                    code.push((l.vaddr + (at - l.offset), lo - at));
+                }
+                let start = lo.max(at).next_multiple_of(4);
+                at = hi.min(end);
+                for pos in (start..at).step_by(4) {
+                    if let Some(bytes) = data.get(pos as usize..pos as usize + 4) {
+                        scan.metadata +=
+                            u64::from(candidate(u32::from_le_bytes(bytes.try_into().unwrap())));
+                    }
+                }
+            }
+            if at < end {
+                code.push((l.vaddr + (at - l.offset), end - at));
+            }
+        }
     }
 
     let fips_module = {
@@ -359,19 +717,8 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         guest.segments.push((l, bytes));
     }
 
-    // The stub segment goes after the last load segment and after the end
-    // of the file, at the address its file offset implies: memory and file
-    // offsets then agree for it as they do for the first segment, which
-    // code that finds its program headers at `base + e_phoff` relies on.
-    let delta = elf_base - page_down(loads_first_offset);
-    let stubs_off = page_up((data.len() as u64).max(elf_end - delta));
-    let stubs_vaddr = stubs_off + delta;
-    let stubs_base = guest.image_addr(stubs_vaddr);
-    let mut stubs = Stubs {
-        base: stubs_base,
-        slots: 0, // set once the stub segment's size is known
-        words: Vec::new(),
-    };
+    let code = instructions(&file, &mut guest, code, &mut scan);
+
     // Generate stubs in two passes: count first, so the slots' address is
     // known before any `adrp` is encoded.
     let mut sites = Vec::new();
@@ -379,11 +726,9 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         let mut v = start;
         while v + 4 <= start + size {
             if let Some(w) = guest.word(v)
-                && (insn::svc(w).is_some()
-                    || insn::mrs_tpidr_el0(w).is_some()
-                    || insn::msr_tpidr_el0(w).is_some())
+                && let Some(kind) = classify(w)
             {
-                sites.push((v, w));
+                sites.push((v, kind));
             }
             v += 4;
         }
@@ -394,74 +739,143 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     let old_phnum = header.e_phnum(endian) as usize;
     let old_phoff = header.e_phoff(endian) as usize;
     let has_pt_phdr = phdr_entry.is_some();
-    let phnum = old_phnum + 2 + usize::from(!has_pt_phdr);
+    sites.sort_unstable_by_key(|s| s.0);
+    let delta = elf_base - page_down(loads_first_offset);
+    let earliest = page_up(data.len() as u64) + delta;
+    let tail = earliest.max(elf_end);
     let ph_rel = (sites.len() as u64 * 28).next_multiple_of(8);
+    let base_count = old_phnum + 1 + usize::from(!has_pt_phdr);
+    let mut stub_size = page_up(ph_rel + ((base_count + 1) * PHENT) as u64);
+    let mut islands = loop {
+        let islands = place(&guest, &sites, tp_mode, earliest, tail, stub_size)?;
+        let needed = page_up(ph_rel + ((base_count + islands.len()) * PHENT) as u64);
+        if needed <= stub_size {
+            break islands;
+        }
+        stub_size = needed;
+    };
+    let phnum = base_count + islands.len();
     let ph_size = (phnum * PHENT) as u64;
-    let stub_size = page_up(ph_rel + ph_size);
-    stubs.slots = stubs_base + stub_size;
-
+    let stubs_vaddr = islands[0].addr;
+    let stubs_off = stubs_vaddr - delta;
+    let stubs_base = guest.image_addr(stubs_vaddr);
+    for island in &mut islands {
+        island.addr = guest.image_addr(island.addr);
+    }
+    for island in islands.iter().skip(1) {
+        if a64::adrp(16, island.addr + ph_rel, stubs_base + stub_size).is_none() {
+            return Err(Error::Unsupported(
+                "stub island cannot address runtime slots".into(),
+            ));
+        }
+    }
+    let mut stubs = Stubs {
+        islands,
+        slots: stubs_base + stub_size,
+        words: Vec::new(),
+    };
     let mut stats = Stats::default();
-    for &(v, w) in &sites {
+    let mut sme_tp_sites = HashSet::new();
+    for &(v, kind) in &sites {
         let site = guest.image_addr(v);
-        let target = if insn::svc(w).is_some() {
-            stats.svc += 1;
-            Some(stubs.svc(site)?)
-        } else if let Some(rt) = insn::mrs_tpidr_el0(w) {
-            stats.tpidr_reads += 1;
-            let rt = u32::from(rt);
-            match tp_mode {
-                TpMode::Sme => {
-                    guest.set_word(v, a64::mrs_tpidr2_el0(rt));
-                    None
+        let target = match kind {
+            Rewrite::Svc => {
+                stats.svc += 1;
+                Some(stubs.svc(site)?)
+            }
+            Rewrite::TpidrRead(rt) => {
+                stats.tpidr_reads += 1;
+                match tp_mode {
+                    TpMode::Sme => {
+                        guest.set_word(v, a64::mrs_tpidr2_el0(rt));
+                        sme_tp_sites.insert(v);
+                        None
+                    }
+                    TpMode::Stub if rt == a64::XZR => {
+                        guest.set_word(v, a64::NOP);
+                        None
+                    }
+                    TpMode::Stub => Some(stubs.tp_read(site, rt)?),
                 }
-                TpMode::Stub if rt == a64::XZR => {
+            }
+            Rewrite::TpidrWrite(rt) => {
+                stats.tpidr_writes += 1;
+                match tp_mode {
+                    TpMode::Sme => {
+                        guest.set_word(v, a64::msr_tpidr2_el0(rt));
+                        sme_tp_sites.insert(v);
+                        None
+                    }
+                    TpMode::Stub => Some(stubs.tp_write(site, rt)?),
+                }
+            }
+            Rewrite::SlotRead { rt, offset } => {
+                stats.sysreg_reads += 1;
+                if rt == a64::XZR {
                     guest.set_word(v, a64::NOP);
                     None
+                } else {
+                    Some(stubs.sysreg_read(site, rt, offset)?)
                 }
-                TpMode::Stub => Some(stubs.tp_read(site, rt)?),
             }
-        } else if let Some(rt) = insn::msr_tpidr_el0(w) {
-            stats.tpidr_writes += 1;
-            let rt = u32::from(rt);
-            match tp_mode {
-                TpMode::Sme => {
-                    guest.set_word(v, a64::msr_tpidr2_el0(rt));
-                    None
-                }
-                TpMode::Stub => Some(stubs.tp_write(site, rt)?),
+            Rewrite::ZeroRead(rt) => {
+                stats.sysreg_reads += 1;
+                let replacement = if rt == a64::XZR {
+                    a64::NOP
+                } else {
+                    a64::movz_zero(rt)
+                };
+                guest.set_word(v, replacement);
+                None
             }
-        } else {
-            unreachable!()
+            Rewrite::Nop => {
+                stats.sysreg_writes += 1;
+                guest.set_word(v, a64::NOP);
+                None
+            }
         };
         if let Some(target) = target {
+            scan.max_distance = scan.max_distance.max(site.abs_diff(target));
+            scan.first_distance.get_or_insert(site.abs_diff(stubs_base));
             guest.set_word(v, a64::b(site, target).ok_or(Error::OutOfRange(site))?);
         }
     }
     stats.stub_bytes = 4 * stubs.words.len() as u64;
-
-    // The check: no instruction the image will execute reads or writes
-    // tpidr_el0.
+    // The check: no instruction the image will execute accesses tpidr_el0 or
+    // any rewritten system register (except tpidr2_el0 at sites just rewritten
+    // from tpidr_el0 in `--tp sme` mode).
+    let is_disallowed_sysreg = |w: u32| {
+        matches!(
+            classify(w),
+            Some(Rewrite::SlotRead { .. } | Rewrite::ZeroRead(_) | Rewrite::Nop)
+        )
+    };
     for &(start, size) in &code {
         let mut v = start;
         while v + 4 <= start + size {
-            if guest.word(v).is_some_and(a64::is_tpidr_el0_access) {
-                return Err(Error::TpidrEl0Left(guest.image_addr(v)));
+            if let Some(w) = guest.word(v) {
+                if a64::is_tpidr_el0_access(w) {
+                    return Err(Error::TpidrEl0Left(guest.image_addr(v)));
+                }
+                if is_disallowed_sysreg(w) && !sme_tp_sites.contains(&v) {
+                    return Err(Error::SysregLeft(guest.image_addr(v)));
+                }
             }
             v += 4;
         }
     }
-    if let Some(i) = stubs
-        .words
-        .iter()
-        .position(|&w| a64::is_tpidr_el0_access(w))
-    {
-        return Err(Error::TpidrEl0Left(stubs_base + 4 * i as u64));
+    for (i, &w) in stubs.words.iter().enumerate() {
+        if a64::is_tpidr_el0_access(w) {
+            return Err(Error::TpidrEl0Left(stubs_base + 4 * i as u64));
+        }
+        if is_disallowed_sysreg(w) {
+            return Err(Error::SysregLeft(stubs_base + 4 * i as u64));
+        }
     }
-
     // The guest ELF is the original file with code rewritten, then the stub
     // segment and the slot segment, each on its own file page. Its header
     // points at the moved program header table, in the image too.
-    let slots_off = page_up(stubs_off + ph_rel + ph_size);
+    let slots_off = stubs_off + stub_size;
     let mut guest_loads = guest.segments;
     if let Some(m) = fips_module {
         let read = |v: u64, n: u64| -> Option<&[u8]> {
@@ -521,46 +935,96 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     if !has_pt_phdr {
         new_phdr_entry.write(&mut table);
     }
-    let last_load = (0..old_phnum)
-        .rfind(|&i| u32::from_le_bytes(raw_phdr(i)[..4].try_into().unwrap()) == elf::PT_LOAD.0)
-        .expect("a load segment");
-    for i in 0..old_phnum {
-        let raw = raw_phdr(i);
-        if u32::from_le_bytes(raw[..4].try_into().unwrap()) == elf::PT_PHDR.0 {
+    let mut added = vec![
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: (elf::PF_R | elf::PF_X).0,
+            p_offset: stubs_off,
+            p_vaddr: stubs_vaddr,
+            p_filesz: ph_rel + ph_size,
+            p_memsz: ph_rel + ph_size,
+            p_align: PAGE,
+        },
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: (elf::PF_R | elf::PF_W).0,
+            p_offset: slots_off,
+            p_vaddr: slots_vaddr,
+            p_filesz: slot::SIZE,
+            p_memsz: slot::SIZE,
+            p_align: PAGE,
+        },
+    ];
+    let mut off = slots_off + PAGE;
+    let mut image_end = elf_end.max(slots_vaddr + PAGE);
+    for (i, island) in stubs.islands.iter().enumerate().skip(1) {
+        let end = stubs
+            .islands
+            .get(i + 1)
+            .map_or(stubs.words.len(), |next| next.first);
+        let data: Vec<u8> = stubs.words[island.first..end]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let len = data.len() as u64;
+        let vaddr = island.addr - GUEST_OFFSET + elf_base;
+        added.push(Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: (elf::PF_R | elf::PF_X).0,
+            p_offset: off,
+            p_vaddr: vaddr,
+            p_filesz: len,
+            p_memsz: len,
+            p_align: PAGE,
+        });
+        segments.push(Segment {
+            name: format!("__ANZU_B{i}"),
+            vmaddr: island.addr,
+            vmsize: page_up(len),
+            prot: prot::READ | prot::EXECUTE,
+            data,
+        });
+        image_end = image_end.max(vaddr + page_up(len));
+        off += page_up(len);
+    }
+    let last = file
+        .elf_program_headers()
+        .iter()
+        .rposition(|ph| ph.p_type(endian) == elf::PT_LOAD)
+        .unwrap();
+    let mut added = added.into_iter().peekable();
+    for (i, ph) in file.elf_program_headers().iter().enumerate() {
+        if ph.p_type(endian) == elf::PT_LOAD {
+            while added.peek().is_some_and(|h| h.p_vaddr < ph.p_vaddr(endian)) {
+                added.next().unwrap().write(&mut table);
+            }
+        }
+        if ph.p_type(endian) == elf::PT_PHDR {
             new_phdr_entry.write(&mut table);
         } else {
-            table.extend_from_slice(raw);
+            table.extend_from_slice(raw_phdr(i));
         }
-        if i == last_load {
-            Phdr {
-                p_type: elf::PT_LOAD.0,
-                p_flags: elf::PF_R.0 | elf::PF_X.0,
-                p_offset: stubs_off,
-                p_vaddr: stubs_vaddr,
-                p_filesz: ph_rel + ph_size,
-                p_memsz: ph_rel + ph_size,
-                p_align: PAGE,
+        if i == last {
+            for ph in added.by_ref() {
+                ph.write(&mut table);
             }
-            .write(&mut table);
-            Phdr {
-                p_type: elf::PT_LOAD.0,
-                p_flags: elf::PF_R.0 | elf::PF_W.0,
-                p_offset: slots_off,
-                p_vaddr: slots_vaddr,
-                p_filesz: slot::SIZE,
-                p_memsz: slot::SIZE,
-                p_align: PAGE,
-            }
-            .write(&mut table);
         }
     }
     debug_assert_eq!(table.len() as u64, ph_size);
-    let mut stub_bytes: Vec<u8> = stubs.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let first_end = stubs.islands.get(1).map_or(stubs.words.len(), |b| b.first);
+    let mut stub_bytes: Vec<u8> = stubs.words[..first_end]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
     stub_bytes.resize(ph_rel as usize, 0);
     stub_bytes.extend_from_slice(&table);
     elf_out.resize(stubs_off as usize, 0);
     elf_out.extend_from_slice(&stub_bytes);
     elf_out.resize((slots_off + slot::SIZE) as usize, 0);
+    for seg in &segments[guest_loads.len()..] {
+        elf_out.resize(page_up(elf_out.len() as u64) as usize, 0);
+        elf_out.extend_from_slice(&seg.data);
+    }
     // e_phoff (offset 32) and e_phnum (offset 56) of the ELF header.
     elf_out[32..40].copy_from_slice(&(stubs_off + ph_rel).to_le_bytes());
     elf_out[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
@@ -580,11 +1044,12 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         data: vec![0; slot::SIZE as usize],
     });
 
+    segments.sort_by_key(|s| s.vmaddr);
     let info = Info {
         tp_mode,
         elf_type: elf_type.0,
         elf_base,
-        elf_end: slots_vaddr + PAGE,
+        elf_end: image_end,
         entry: header.e_entry(endian),
         phdr: stubs_vaddr + ph_rel,
         phnum: phnum as u16,
@@ -597,6 +1062,7 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         elf: elf_out,
         info,
         stats,
+        scan,
     })
 }
 
@@ -672,6 +1138,8 @@ mod tests {
                 svc: 1,
                 tpidr_reads: 2,
                 tpidr_writes: 1,
+                sysreg_reads: 0,
+                sysreg_writes: 0,
                 stub_bytes: 4 * (6 + 7 + 7),
                 fips_hash: false,
             }
@@ -769,6 +1237,293 @@ mod tests {
     }
 
     #[test]
+    fn literal_pool_survives_without_mapping_symbols() {
+        let code = [
+            0x5800_0040, // ldr x0, .+8
+            0xd65f_03c0, // ret
+            CODE[1],     // low half looks like svc
+            CODE[2],     // high half looks like mrs
+        ];
+        let t = translate(&exec_with_code(&code), TpMode::Stub).unwrap();
+        assert_eq!(t.scan.literal, 2);
+        assert_eq!(words_at(&t.elf, CODE_AT, code.len()), code);
+        let image = anzu_image::read(&t.image).unwrap();
+        let start = image.segments[0].fileoff + CODE_AT;
+        assert_eq!(words_at(&t.image, start, code.len()), code);
+    }
+
+    #[test]
+    fn mapping_symbols_bound_data_and_unknown_prefix() {
+        let mut f = exec_with_code(&[CODE[1], CODE[1], CODE[2], CODE[1]]);
+        f.resize(0x300, 0);
+        let mut put = |off: usize, value: u64| {
+            f[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        put(40, 0x200);
+        put(0x248, 6); // SHF_ALLOC | SHF_EXECINSTR
+        put(0x250, BASE + CODE_AT);
+        put(0x258, CODE_AT);
+        put(0x260, 16);
+        put(0x298, 0x120);
+        put(0x2a0, 72);
+        put(0x2b8, 24);
+        put(0x2d8, 0x180);
+        put(0x2e0, 9);
+        put(0x140, BASE + CODE_AT + 4);
+        put(0x158, BASE + CODE_AT + 12);
+        f[58] = 64;
+        f[60] = 4;
+        f[62] = 3;
+        f[0x244] = 1; // PROGBITS
+        f[0x284] = 2; // SYMTAB
+        f[0x2a8] = 3;
+        f[0x2ac] = 3;
+        f[0x2c4] = 3; // STRTAB
+        f[0x138] = 1;
+        f[0x13e] = 1;
+        f[0x150] = 6;
+        f[0x156] = 1;
+        f[0x180..0x189].copy_from_slice(b"\0$d.1\0$x\0");
+        let t = translate(&f, TpMode::Stub).unwrap();
+        assert_eq!((t.scan.mapped_data, t.scan.unknown), (2, 1));
+        assert_eq!(t.stats.svc, 1);
+        assert_eq!(t.stats.tpidr_reads, 0);
+        assert_eq!(words_at(&t.elf, CODE_AT, 3), [CODE[1], CODE[1], CODE[2]]);
+        branch_target(BASE + CODE_AT + 12, words_at(&t.elf, CODE_AT + 12, 1)[0]);
+    }
+
+    #[test]
+    fn stubs_fit_in_a_gap_before_a_distant_load() {
+        let mut f = exec_with_code(&CODE);
+        f[56] = 2;
+        let mut extra = Vec::new();
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: elf::PF_R.0 | elf::PF_W.0,
+            p_offset: PAGE,
+            p_vaddr: BASE + (1 << 28),
+            p_filesz: 8,
+            p_memsz: PAGE,
+            p_align: PAGE,
+        }
+        .write(&mut extra);
+        f[120..176].copy_from_slice(&extra);
+        f.resize(PAGE as usize + 8, 0);
+        let t = translate(&f, TpMode::Stub).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let site = GUEST_OFFSET + CODE_AT + 4;
+        let dest = branch_target(site, words_at(&t.elf, CODE_AT + 4, 1)[0]);
+        let stub = image.segments.iter().find(|s| s.vmaddr == dest).unwrap();
+        assert_eq!(stub.name, "__ANZU_STUBS");
+        let back = words_at(&t.image, stub.fileoff + 20, 1)[0];
+        assert_eq!(branch_target(dest + 20, back), site + 4);
+        assert_eq!(t.info.elf_end, BASE + (1 << 28) + PAGE);
+        let headers = image.program_headers(&t.image).unwrap();
+        let loads: Vec<_> = headers
+            .iter()
+            .filter(|h| h.p_type == elf::PT_LOAD.0)
+            .collect();
+        assert!(loads.windows(2).all(|p| p[0].p_vaddr < p[1].p_vaddr));
+        assert_eq!(loads[1].p_vaddr, dest - GUEST_OFFSET + BASE);
+    }
+
+    #[test]
+    fn dynamic_pointers_and_auxiliary_headers_survive() {
+        let mut f = exec_with_code(&[]);
+        f.resize(0x800, 0);
+        f[56] = 5;
+        f[0x60..0x68].copy_from_slice(&0x800u64.to_le_bytes());
+        f[0x68..0x70].copy_from_slice(&0x800u64.to_le_bytes());
+        let site = BASE + 0x200;
+        f[24..32].copy_from_slice(&site.to_le_bytes());
+        f[0x200..0x204].copy_from_slice(&CODE[1].to_le_bytes());
+        let mut aux = Vec::new();
+        for (kind, offset, size) in [
+            (elf::PT_DYNAMIC, 0x300, 0xc0),
+            (elf::PT_TLS, 0x600, 8),
+            (elf::PT_GNU_RELRO, 0x500, 0x100),
+            (elf::PT_GNU_PROPERTY, 0x700, 32),
+        ] {
+            Phdr {
+                p_type: kind.0,
+                p_flags: elf::PF_R.0,
+                p_offset: offset,
+                p_vaddr: BASE + offset,
+                p_filesz: size,
+                p_memsz: size,
+                p_align: 8,
+            }
+            .write(&mut aux);
+        }
+        f[120..120 + aux.len()].copy_from_slice(&aux);
+        // GNU_PROPERTY_AARCH64_FEATURE_1_AND with both BTI and PAC.
+        f[0x700..0x720].copy_from_slice(
+            b"\x04\0\0\0\x10\0\0\0\x05\0\0\0GNU\0\0\0\0\xc0\x04\0\0\0\x03\0\0\0\0\0\0\0",
+        );
+        let mut put = |off: usize, n: u64| f[off..off + 8].copy_from_slice(&n.to_le_bytes());
+        for (i, (tag, value)) in [
+            (elf::DT_TEXTREL, 0),
+            (elf::DT_RELA, BASE + 0x400),
+            (elf::DT_RELASZ, 48),
+            (elf::DT_RELAENT, 24),
+            (elf::DT_JMPREL, BASE + 0x430),
+            (elf::DT_PLTRELSZ, 24),
+            (elf::DT_PLTREL, elf::DT_RELA.0 as u64),
+            (elf::DT_SYMTAB, BASE + 0x480),
+            (elf::DT_SYMENT, 24),
+            (elf::DT_INIT_ARRAY, BASE + 0x500),
+            (elf::DT_INIT_ARRAYSZ, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(0x300 + 16 * i, tag.0 as u64);
+            put(0x308 + 16 * i, value);
+        }
+        put(0x400, BASE + 0x220); // text relocation into a pointer in RX
+        put(0x408, elf::R_AARCH64_RELATIVE.0 as u64);
+        put(0x410, site + 1);
+        put(0x418, BASE + 0x508);
+        put(0x420, elf::R_AARCH64_IRELATIVE.0 as u64);
+        put(0x428, site);
+        put(0x430, BASE + 0x510);
+        put(0x438, (1 << 32) | elf::R_AARCH64_JUMP_SLOT.0 as u64);
+        put(0x4a0, site); // symbol 1 st_value
+        put(0x500, site);
+        put(0x600, 0x1234);
+        let t = translate(&f, TpMode::Stub).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let headers = image.program_headers(&t.image).unwrap();
+        let mapped = image
+            .bytes_at(&t.image, t.info.phdr, headers.len() as u64 * 56)
+            .unwrap();
+        assert_eq!(&mapped[4 * PHENT..], aux);
+        assert_eq!(
+            &t.elf[(t.info.phdr - BASE) as usize..][..mapped.len()],
+            mapped
+        );
+        for ph in headers.iter().filter(|h| h.p_type == elf::PT_LOAD.0) {
+            assert_eq!(ph.p_offset % PAGE, ph.p_vaddr % PAGE);
+        }
+        assert!(
+            image
+                .segments
+                .iter()
+                .all(|s| (s.vmaddr | s.fileoff | s.vmsize) % PAGE == 0)
+        );
+        assert_eq!(&t.elf[0x204..0x800], &f[0x204..]);
+        assert_eq!(
+            image.bytes_at(&t.image, site + 4, 0x5fc).unwrap(),
+            &f[0x204..]
+        );
+        assert_eq!(
+            branch_target(site, words_at(&t.elf, 0x200, 1)[0]),
+            BASE + PAGE
+        );
+    }
+
+    #[test]
+    fn fips_skips_decoy_bounds_before_the_real_pair() {
+        let mut f = exec_with_code(&[]);
+        f.resize(0x16000, 0);
+        f[40..48].copy_from_slice(&0x15000u64.to_le_bytes());
+        f[58] = 64;
+        f[60] = 4;
+        f[62] = 3;
+        for off in [0x60, 0x68] {
+            f[off..off + 8].copy_from_slice(&0x15000u64.to_le_bytes());
+        }
+        for (at, name, flags, offset, size) in [
+            (0x15040, 1, 6u64, 0x1000u64, 0x11000u64),
+            (0x15080, 7, 2, 0x12000, 0x3000),
+            (0x150c0, 0, 0, 0x15100, 15),
+        ] {
+            f[at] = name;
+            f[at + 4] = if name == 0 { 3 } else { 1 };
+            f[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
+            f[at + 16..at + 24].copy_from_slice(&(BASE + offset).to_le_bytes());
+            f[at + 24..at + 32].copy_from_slice(&offset.to_le_bytes());
+            f[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+        }
+        f[0x15100..0x1510f].copy_from_slice(b"\0.text\0.rodata\0");
+        f[0x12000..0x12013].copy_from_slice(b"FIPS integrity test");
+        // The first text start and first data start are decoys.
+        for (i, offset) in [0x1000, 0x2000, 0x12000, 0x13000, 0x14000, 0x14800]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 0x1000 + i * 8;
+            let page = a64::adrp(0, BASE + at as u64, BASE + offset).unwrap();
+            let add = 0x9100_0000 | ((offset as u32 & 0xfff) << 10);
+            f[at..at + 4].copy_from_slice(&page.to_le_bytes());
+            f[at + 4..at + 8].copy_from_slice(&add.to_le_bytes());
+        }
+        f[0x2000..0x2004].copy_from_slice(&CODE[1].to_le_bytes());
+        let digest = |b: &[u8]| fips::hmac(&b[0x2000..0x12000], &b[0x13000..0x14000]);
+        let original = digest(&f);
+        f[0x14800..0x14820].copy_from_slice(&original);
+        let t = translate(&f, TpMode::Stub).unwrap();
+        assert!(t.stats.fips_hash);
+        assert_ne!(digest(&t.elf), original);
+        assert_eq!(t.elf[0x14800..0x14820], digest(&t.elf));
+        assert_eq!(&t.elf[0x12000..0x14800], &f[0x12000..0x14800]);
+        let image = anzu_image::read(&t.image).unwrap();
+        assert_eq!(
+            image.bytes_at(&t.image, BASE + 0x14800, 32).unwrap(),
+            digest(&t.elf)
+        );
+    }
+
+    #[test]
+    fn sectionless_scan_keeps_header_words_out_of_code() {
+        let mut f = exec_with_code(&CODE);
+        // p_paddr is metadata even when the first load is executable.
+        f[0x58..0x5c].copy_from_slice(&CODE[1].to_le_bytes());
+        let t = translate(&f, TpMode::Stub).unwrap();
+        assert_eq!(t.stats.svc, 1);
+        assert_eq!(t.scan.metadata, 1);
+        assert_eq!(&t.elf[0x58..0x60], &f[0x58..0x60]);
+    }
+
+    #[test]
+    fn widely_separated_code_needs_independent_stub_ranges() {
+        let mut f = exec_with_code(&CODE);
+        let far = BASE + (1 << 29);
+        f[56] = 2;
+        let mut extra = Vec::new();
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: elf::PF_R.0 | elf::PF_X.0,
+            p_offset: PAGE,
+            p_vaddr: far,
+            p_filesz: 4,
+            p_memsz: PAGE,
+            p_align: PAGE,
+        }
+        .write(&mut extra);
+        f[120..176].copy_from_slice(&extra);
+        f.resize(PAGE as usize, 0);
+        f.extend_from_slice(&CODE[1].to_le_bytes());
+        let t = translate(&f, TpMode::Stub).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let headers = image.program_headers(&t.image).unwrap();
+        for (site, off) in [(BASE + CODE_AT + 4, CODE_AT + 4), (far, PAGE)] {
+            let target = branch_target(site, words_at(&t.elf, off, 1)[0]);
+            let stub = image.bytes_at(&t.image, target, 24).unwrap();
+            let ph = headers
+                .iter()
+                .find(|p| p.p_type == elf::PT_LOAD.0 && p.p_vaddr == target)
+                .unwrap();
+            assert_eq!(stub, &t.elf[ph.p_offset as usize..][..24]);
+            assert_eq!(
+                branch_target(target + 20, words_at(stub, 20, 1)[0]),
+                site + 4
+            );
+        }
+        assert!(t.elf.len() < 10 * PAGE as usize);
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
@@ -788,5 +1543,120 @@ mod tests {
             translate(&elf, TpMode::Stub),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    /// Rewrites CTR_EL0, MIDR/MPIDR/REVIDR, ID_AA64*, TPIDR2_EL0, SVCR, TCO,
+    /// smstart/smstop and msr TCO,#imm in both `--tp stub` and `--tp sme`
+    /// modes, including `xzr` targets, while leaving allowed registers alone.
+    #[test]
+    fn rewrites_sysregs_in_both_tp_modes() {
+        const SYSREG_CODE: [u32; 22] = [
+            0xd53b_0020, //  0: mrs x0, ctr_el0
+            0xd53b_003f, //  1: mrs xzr, ctr_el0
+            0xd538_0001, //  2: mrs x1, midr_el1
+            0xd538_00a2, //  3: mrs x2, mpidr_el1
+            0xd538_00c3, //  4: mrs x3, revidr_el1
+            0xd538_0404, //  5: mrs x4, id_aa64pfr0_el1
+            0xd538_04a5, //  6: mrs x5, id_aa64smfr0_el1
+            0xd538_0606, //  7: mrs x6, id_aa64isar0_el1
+            0xd538_0747, //  8: mrs x7, id_aa64mmfr2_el1
+            0xd538_077f, //  9: mrs xzr, id_aa64mmfr3_el1 (unimplemented ID_AA64*)
+            0xd538_0768, // 10: mrs x8, id_aa64mmfr3_el1 (unimplemented ID_AA64*)
+            0xd53b_d0a9, // 11: mrs x9, tpidr2_el0
+            0xd53b_d0bf, // 12: mrs xzr, tpidr2_el0
+            0xd51b_d0aa, // 13: msr tpidr2_el0, x10
+            0xd53b_424b, // 14: mrs x11, svcr
+            0xd51b_424c, // 15: msr svcr, x12
+            0xd53b_42ed, // 16: mrs x13, tco
+            0xd51b_42ee, // 17: msr tco, x14
+            0xd503_437f, // 18: smstart sm
+            0xd503_467f, // 19: smstop
+            0xd503_409f, // 20: msr tco, #0
+            0xd53b_e040, // 21: mrs x0, cntvct_el0 (left untouched)
+        ];
+
+        for mode in [TpMode::Stub, TpMode::Sme] {
+            let t = translate(&exec_with_code(&SYSREG_CODE), mode).unwrap();
+            assert_eq!(t.stats.sysreg_reads, 15);
+            assert_eq!(t.stats.sysreg_writes, 6);
+            assert_eq!(t.stats.stub_bytes, 8 * 12);
+
+            let image = anzu_image::read(&t.image).unwrap();
+            let text = &image.segments[0];
+            let stubs = image
+                .segments
+                .iter()
+                .find(|s| s.name == "__ANZU_STUBS")
+                .unwrap();
+            let out = words_at(&t.image, text.fileoff + CODE_AT, SYSREG_CODE.len());
+            let stub_words = words_at(&t.image, stubs.fileoff, (t.stats.stub_bytes / 4) as usize);
+            let site = |i: u64| text.vmaddr + CODE_AT + 4 * i;
+
+            let expected_slots: [(usize, u32, u64); 8] = [
+                (0, 0, slot::CTR_EL0),
+                (2, 1, slot::MIDR_EL1),
+                (3, 2, slot::MPIDR_EL1),
+                (4, 3, slot::REVIDR_EL1),
+                (5, 4, slot::ID_AA64PFR0_EL1),
+                (6, 5, slot::ID_AA64SMFR0_EL1),
+                (7, 6, slot::ID_AA64ISAR0_EL1),
+                (8, 7, slot::ID_AA64MMFR2_EL1),
+            ];
+            for (stub_idx, &(code_idx, rt, slot_off)) in expected_slots.iter().enumerate() {
+                let stub_addr = stubs.vmaddr + (stub_idx as u64) * 12;
+                assert_eq!(
+                    branch_target(site(code_idx as u64), out[code_idx]),
+                    stub_addr
+                );
+                let w = &stub_words[stub_idx * 3..stub_idx * 3 + 3];
+                assert_eq!(
+                    w[0],
+                    a64::adrp(rt, stub_addr, t.info.slots + slot_off).unwrap()
+                );
+                assert_eq!(
+                    w[1],
+                    a64::ldr_imm(rt, rt, (t.info.slots + slot_off) & 0xfff)
+                );
+                assert_eq!(
+                    branch_target(stub_addr + 8, w[2]),
+                    site(code_idx as u64 + 1)
+                );
+            }
+
+            // xzr reads become NOP in place.
+            assert_eq!(out[1], a64::NOP);
+            assert_eq!(out[9], a64::NOP);
+            assert_eq!(out[12], a64::NOP);
+            // Unimplemented ID_AA64*, TPIDR2_EL0, SVCR, TCO reads become `mov Xt, #0`.
+            assert_eq!(out[10], a64::movz_zero(8));
+            assert_eq!(out[11], a64::movz_zero(9));
+            assert_eq!(out[14], a64::movz_zero(11));
+            assert_eq!(out[16], a64::movz_zero(13));
+            // Writes and immediate PSTATE ops become NOP.
+            for idx in [13, 15, 17, 18, 19, 20] {
+                assert_eq!(out[idx], a64::NOP, "index {idx} in mode {mode:?}");
+            }
+            // Allowed system register read stays untouched.
+            assert_eq!(out[21], SYSREG_CODE[21]);
+        }
+    }
+
+    /// In `--tp sme` mode, guest `tpidr_el0` becomes `tpidr2_el0` while the
+    /// guest's own `tpidr2_el0` accesses are still zeroed/nopped out.
+    #[test]
+    fn sme_mode_separates_tpidr_el0_from_guest_tpidr2_el0() {
+        const MIXED: [u32; 4] = [
+            0xd53b_d041, // mrs x1, tpidr_el0   -> mrs x1, tpidr2_el0
+            0xd51b_d042, // msr tpidr_el0, x2   -> msr tpidr2_el0, x2
+            0xd53b_d0a3, // mrs x3, tpidr2_el0  -> mov x3, #0
+            0xd51b_d0a4, // msr tpidr2_el0, x4  -> nop
+        ];
+        let t = translate(&exec_with_code(&MIXED), TpMode::Sme).unwrap();
+        let image = anzu_image::read(&t.image).unwrap();
+        let out = words_at(&t.image, image.segments[0].fileoff + CODE_AT, 4);
+        assert_eq!(out[0], a64::mrs_tpidr2_el0(1));
+        assert_eq!(out[1], a64::msr_tpidr2_el0(2));
+        assert_eq!(out[2], a64::movz_zero(3));
+        assert_eq!(out[3], a64::NOP);
     }
 }

@@ -25,11 +25,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request supersedes its run still waiting for macOS
-# runners; runs on main finish.
+# A newer push to a pull request or to main cancels the older run of the
+# same event; the daily and manual runs have their own groups.
 concurrency:
-  group: art-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: art-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   sources:

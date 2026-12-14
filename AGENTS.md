@@ -5,7 +5,7 @@ precedence.
 
 Anzu runs unmodified Android on stock iOS: a Rust runtime provides the Linux
 system-call interface, Android's native code is translated ahead of time into
-signed Mach-O, and ART runs natively. Read before changing anything:
+signed Mach-O, ART included. Read before changing anything:
 
 - [README.md](README.md) for the goal and status;
 - [docs/architecture.md](docs/architecture.md) for layers and contracts;
@@ -49,9 +49,9 @@ needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
 host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
 the Linux jobs. Pull requests and `main` run macOS 26; macOS 15 runs once a
-day on a schedule. A newer push to a pull request cancels its older runs,
-and a pull request that changes only documentation or templates skips the
-macOS jobs.
+day on a schedule. A newer push to a pull request or to `main` cancels its
+older runs, and a pull request that changes only documentation or templates
+skips the macOS jobs.
 
 `rust-toolchain.toml` pins the Rust version; moving to a
 new stable release is a one-line pull request that also raises
@@ -133,12 +133,14 @@ scope.
   branch has had no push for 48 hours; then anyone may claim it again. To give
   up, comment `unclaim`.
 - **Branch and pull request.** Work on `agent/<name>/<issue>` (for example
-  `agent/codex/31`), in lower case. One issue, one pull request; its body says
+  `agent/codex/31`), in lower case, branched from the latest `main`, never
+  from another unmerged pull request. One issue, one pull request; its body says
   `Closes #<issue>` and names the agent as in its claim, since agents may
   post from the owner's account. Open it as a draft as soon as the first commit is
   pushed, as in [Showing progress](#showing-progress), and mark it ready
-  when CI is green. A failure from an outside service (a 503 from
-  googlesource, a runner outage) is re-run, not worked around.
+  when the work is done and its [self-review](#self-review-before-ready) is
+  in the body. A failure from an outside service (a 503 from googlesource,
+  a runner outage) is re-run, not worked around.
 - **Scope.** Change what the issue names. Before editing, look at the open
   pull requests for the same files. A change outside the issue's files, or a
   file another open pull request also changes, is listed in the pull request
@@ -157,12 +159,33 @@ scope.
   number) is compared with the existing one, and any difference is named in
   the pull request. No agent claims Darwin behaviour that no macOS job
   showed.
+
+### Self-review before ready
+
+Before marking a pull request ready, its author reviews it as a reviewer
+would, and puts the result in the pull request body under `Self-review`.
+
+- Each acceptance item in the issue is checked off against the diff.
+- The issue's `Test plan` is met. The author may add tests or adjust the
+  plan, and names each departure from it with the reason.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and every
+  test that runs on Linux pass locally.
+- A new guest test is wired into all four places: `tests/guest/build.sh`, the
+  artifact list in `.github/workflows/guest.yml`, `tests/guest/run.sh` and
+  `tests/guest/check.sh`. A test that qemu-user cannot run is left out of
+  `run.sh`'s default list and listed in the `linux` job's `GUEST_TESTS`.
+- Linux is the reference for behaviour. Each emulated behaviour names the man
+  page or kernel source location it follows.
+- The `Self-review` section says what was checked and what only the macOS job
+  in CI can show.
 - **Merging.** The owner merges, or an agent the owner has allowed to. When
   a pull request merges, its line in Roadmap issue #4's agent-ready list is
   ticked, in both languages.
 
 New agent-ready issues use the "Agent task" issue template, in English with the
-Chinese translation below.
+Chinese translation below. Every new issue, whoever opens it, fills in its
+`Test plan`: which tests, the cases they cover at least, the CI lists they
+join and the Linux behaviour they follow.
 
 ## Unattended loop
 
@@ -170,7 +193,7 @@ An agent that works through issues on its own, one after another, runs this
 loop in a lane the owner gives it.
 
 - **Lanes.** Each agent-ready issue carries one lane label (`lane:cpu`,
-  `lane:runtime`, `lane:services`, `lane:astra`). An agent takes issues with
+  `lane:runtime`, `lane:services`, `lane:gpu`, `lane:astra`). An agent takes issues with
   its own lane's label. If its lane has nothing it can take, it may take an
   unclaimed issue from another lane, except `lane:astra`.
 - **Hardest tasks.** `lane:astra` holds the hardest conformance and
@@ -181,7 +204,14 @@ loop in a lane the owner gives it.
   comments, branch names and the pull request's `Agent:` line.
 - **Review first.** Before starting new work, it answers review comments and
   fixes failing CI on its own open pull requests.
-- **Two at most.** It has at most two open pull requests at a time.
+- **Don't wait on CI.** Once it has pushed and reported the pull request's
+  number, it does not poll or wait for CI: it moves to its next issue, or
+  ends its run. When CI fails or a review asks for changes, the reviewer
+  comments on the pull request, and the agent handles it in its next run, as
+  in Review first.
+- **No stacking.** It may have several open pull requests, each branched from
+  `main`. An issue whose dependencies have not merged is skipped, with a
+  comment on it, not built on top of an open pull request.
 - **Next issue.** It takes the lowest-numbered issue in its lane that is
   unclaimed and whose dependencies have merged.
 - **Blocked.** When it is blocked, or the issue is unclear, it comments on

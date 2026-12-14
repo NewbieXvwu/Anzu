@@ -29,4 +29,15 @@ printf '#!/bin/sh\nANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" "$@
 # servicemanager needs the runtime's binder device and getprop its
 # /dev/__properties__, which qemu-user lacks.
 COMMANDS=services "$here/commands.sh" "$dir" "$runner" || status=1
+# Verify --cpu-profile conservative exposes only Armv8.0 plus always-advertised CRC32 and LSE.
+cons_features=$("$here/timeout.pl" 30 "$anzu" run --root "$root" --translated "$out" \
+    --cpu-profile conservative /system/bin/cat /proc/cpuinfo \
+    | grep '^Features' | sort -u)
+if [ "$cons_features" != "$(printf 'Features\t: fp asimd crc32 atomics')" ]; then
+    printf 'conservative cpuinfo mismatch: got %s\n' "$cons_features" >&2
+    status=1
+else
+    echo "cpu-profile conservative: ok"
+fi
+
 exit $status

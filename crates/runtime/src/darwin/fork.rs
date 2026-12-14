@@ -215,6 +215,12 @@ extern "C" fn child_starts(b: *mut libc::c_void) -> ! {
         .to_vec();
     if !b.shares_memory {
         (b.copies, b.fresh) = copy_private(&b.inherited);
+        // Registrations do not follow a fork: the parent's missing pages
+        // are ordinary memory to the child.
+        let host = super::uffd::Host(&b.parent);
+        for (s, l) in b.parent.uffd.registry.absent(0, u64::MAX) {
+            host.restore(s, l);
+        }
     }
     let child = Process::forked(&b.parent, b.pid);
     let clear = if b.flags & CLONE_CHILD_CLEARTID != 0 {
@@ -451,6 +457,10 @@ fn finish(b: Box<Borrow>, child: Arc<Process>, status: Option<i32>) -> ! {
         for (start, r) in b.inherited.iter() {
             libc::mprotect(start as *mut _, (r.end - start) as usize, r.prot as i32);
         }
+        // The copies put back are new memory, which the views do not
+        // show, and the parent's missing pages fault again.
+        b.parent.uffd.forget_all();
+        b.parent.uffd.rehide(0, u64::MAX);
         let sp = b.buf.0[SP];
         std::ptr::copy_nonoverlapping(b.frames.as_ptr(), sp as *mut u8, b.frames.len());
     }

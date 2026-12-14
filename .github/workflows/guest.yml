@@ -33,6 +33,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: NDK="$ANDROID_NDK_LATEST_HOME" tests/guest/build.sh target/guest
+      - name: Build the Java test program
+        run: |
+          d8=$(ls -d "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -n 1)
+          mkdir -p target/guest/classes
+          javac --release 11 -d target/guest/classes art/darwin/tests/java/Hello.java
+          "$d8" --min-api 36 --output target/guest target/guest/classes/Hello.class
+          mv target/guest/classes.dex target/guest/hello.dex
       - uses: actions/upload-artifact@v4
         with:
           name: guest
@@ -49,9 +56,14 @@ jobs:
             target/guest/creds
             target/guest/events
             target/guest/memory
+            target/guest/faults
+            target/guest/efault
+            target/guest/uffd
+            target/guest/sysregs
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk
+            target/guest/hello.dex
 
   # A small guest root out of an AOSP build (docs/system-image.md) for the
   # tests that run the image's own programs.
@@ -120,9 +132,9 @@ jobs:
       - name: Run natively
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/memory
+          chmod +x target/guest/memory target/guest/faults target/guest/efault target/guest/uffd
           uname -r
-          GUEST_TESTS=memory:0 tests/guest/run.sh target/guest env
+          GUEST_TESTS='memory:0 faults:0 efault:0 uffd:0' tests/guest/run.sh target/guest env
 
   macos:
     needs: [build, image, qemu]
@@ -160,3 +172,155 @@ jobs:
         run: |
           chmod +x target/guest/sigwait target/guest/dynamic target/guest/exec target/guest/binderndk
           tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
+
+  # A guest root with the image's own ART, for running it translated (#118).
+  art-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: work/art-root
+          key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+      - name: Fetch the system image
+        if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 25
+        run: |
+          tools/fetch-system-image.py --source aosp --apex com.android.runtime \
+            --apex com.android.art --apex com.android.i18n --apex com.android.conscrypt \
+            --apex com.android.os.statsd \
+            --only system/bin --only system/lib64 \
+            --only system/apex/com.android.runtime.apex --only system/apex/com.android.art.apex \
+            --only system/apex/com.android.i18n.apex --only system/apex/com.android.conscrypt.apex \
+            --only system/apex/com.android.os.statsd.apex \
+            --only system/etc/selinux/plat_service_contexts \
+            --only system/etc/selinux/plat_property_contexts --only system/build.prop \
+            --out work/images/dev
+          tests/guest/mini-root.sh work/images/dev/rootfs work/art-root
+          python3 -I tests/guest/art-root.py work/images/dev/rootfs work/art-root
+          du -sh work/art-root
+
+  art-bionic:
+    # ART built for bionic with the NDK from the same sources and patches as
+    # the Darwin build (art/bionic), to replace the image's own libart.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: work/downloads
+          key: art-downloads-${{ hashFiles('art/sources.json') }}
+          enableCrossOsArchive: true
+      - name: Fetch sources and apply patches
+        run: python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache work/downloads
+      - name: Install Ninja and ccache
+        run: sudo apt-get install -y ninja-build ccache
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-art-bionic-${{ github.sha }}
+          restore-keys: ccache-art-bionic-
+      - name: Configure
+        run: |
+          echo "NDK: $(grep Pkg.Revision "$ANDROID_NDK_LATEST_HOME/source.properties")"
+          cmake -S art/bionic -B build/art-bionic -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_shared \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build
+        env:
+          CCACHE_MAXSIZE: 2G
+        run: |
+          cmake --build build/art-bionic -- -k 0
+          ccache --show-stats
+          cmake --install build/art-bionic --prefix target/art-bionic --strip
+          ls -l target/art-bionic/lib64
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-art-bionic-${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-bionic
+          path: target/art-bionic/lib64
+
+  art:
+    # Remove once translated dalvikvm64 runs Hello under #179.
+    continue-on-error: true
+    # Translated on macOS, once the Linux arm64 reference has passed.
+    needs: [build, art-image, art-bionic, art-linux]
+    runs-on: ${{ inputs.macos || 'macos-26' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: target/guest
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/art-root
+          key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-bionic
+          path: target/art-bionic
+      - run: cargo build -p anzu-cli
+      - name: Run the image's dalvikvm64 on ART for bionic
+        timeout-minutes: 10
+        run: |
+          tests/guest/check-art.sh --libs target/art-bionic target/debug/anzu \
+            target/guest/hello.dex work/art-root
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: art-log
+          path: |
+            target/guest/art.out
+            target/guest/art.err
+
+  art-linux:
+    # The same root and libraries on a Linux arm64 kernel: the reference for
+    # the translated run in the art job.
+    needs: [build, art-image, art-bionic]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: target/guest
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-bionic
+          path: target/art-bionic
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/art-root
+          key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - run: command -v strace || sudo apt-get install -y strace
+      - name: Run the image's dalvikvm64 on ART for bionic, natively
+        timeout-minutes: 10
+        run: |
+          tests/guest/check-art.sh --libs target/art-bionic --native \
+            target/guest/hello.dex work/art-root
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: art-linux-log
+          path: |
+            target/guest/art.out
+            target/guest/art.err
+            target/guest/art.strace

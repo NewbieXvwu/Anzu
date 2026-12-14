@@ -157,9 +157,32 @@ int main(void) {
     };
     check("reply sent", talk(sm, &answer, sizeof answer, &g) == 0 &&
                             has(&g, BR_TRANSACTION_COMPLETE));
-    check("reply arrives", talk(client, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_COMPLETE) &&
-                               has(&g, BR_REPLY) &&
+    check("reply arrives", talk(client, NULL, 0, &g) == 0 && g.n == 3 &&
+                               g.cmds[0] == BR_NOOP && g.cmds[1] == BR_TRANSACTION_COMPLETE &&
+                               g.cmds[2] == BR_REPLY &&
                                strcmp((const char *)g.tr.data.ptr.buffer, "pong") == 0);
+
+    // Both sends complete immediately. The second delivery waits for the
+    // first buffer to be freed, even across separate nonblocking reads.
+    call.tr = (struct binder_transaction_data){.flags = TF_ONE_WAY};
+    for (uint32_t code = 2; code <= 3; ++code) {
+        call.tr.code = code;
+        if (talk(client, &call, sizeof call, &g) || g.n != 2 ||
+            g.cmds[0] != BR_NOOP || g.cmds[1] != BR_TRANSACTION_COMPLETE)
+            return 1;
+    }
+    if (talk(sm, NULL, 0, &g) || !has(&g, BR_TRANSACTION_SEC_CTX) || g.tr.code != 2)
+        return 1;
+    struct {
+        uint32_t cmd;
+        binder_uintptr_t buffer;
+    } __attribute__((packed)) release = {BC_FREE_BUFFER, g.tr.data.ptr.buffer};
+    if (talk(sm, NULL, 0, &g) != -1 || errno != EAGAIN) return 1;
+    if (talk(sm, &release, sizeof release, &g) || !has(&g, BR_TRANSACTION_SEC_CTX) ||
+        g.tr.code != 3)
+        return 1;
+    release.buffer = g.tr.data.ptr.buffer;
+    if (talk(sm, &release, sizeof release, NULL)) return 1;
 
     check("unknown ioctl", ioctl(sm, _IO('b', 99)) < 0 && errno == EINVAL);
     check("close", close(client) == 0 && close(sm) == 0);
