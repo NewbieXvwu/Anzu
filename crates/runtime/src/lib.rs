@@ -16,6 +16,7 @@ pub mod eventfd;
 pub mod fdtable;
 pub mod futex;
 pub mod mm;
+pub mod procfs;
 pub mod signal;
 pub mod stack;
 pub mod uname;
