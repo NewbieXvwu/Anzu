@@ -62,14 +62,32 @@ pub enum AreaError {
     TooLong,
 }
 
-/// A property area, owned and zeroed until written.
+/// A property area.
 ///
 /// Every byte lives in an atomic word, so readers on other threads may
 /// look at the area while it changes, as bionic's readers do. Writes take
 /// `&self` too, but an area has one writer at a time: [`crate::Properties`]
-/// holds a lock around them.
+/// holds a lock around them. The words are the area's own, or memory the
+/// caller shares with readers elsewhere, such as a shared file mapping
+/// ([`Area::move_to`]).
 pub struct Area {
-    words: Box<[AtomicU32]>,
+    words: Words,
+}
+
+enum Words {
+    Owned(Box<[AtomicU32]>),
+    Shared(&'static [AtomicU32]),
+}
+
+impl std::ops::Deref for Words {
+    type Target = [AtomicU32];
+
+    fn deref(&self) -> &[AtomicU32] {
+        match self {
+            Words::Owned(w) => w,
+            Words::Shared(w) => w,
+        }
+    }
 }
 
 impl Default for Area {
@@ -82,13 +100,27 @@ impl Area {
     /// An empty area: header, root node and dirty backup area.
     pub fn new() -> Self {
         let words = (0..AREA_SIZE / 4).map(|_| AtomicU32::new(0)).collect();
-        let area = Area { words };
+        let area = Area {
+            words: Words::Owned(words),
+        };
         area.header(H_MAGIC).store(MAGIC, Ordering::Relaxed);
         area.header(H_VERSION).store(VERSION, Ordering::Relaxed);
         let used = N_NAME + align4(VALUE_MAX);
         area.header(H_BYTES_USED)
             .store(used as u32, Ordering::Relaxed);
         area
+    }
+
+    /// Copies the area into `words`, which must be [`AREA_SIZE`] bytes,
+    /// and keeps it there from now on; the old words are dropped. Readers
+    /// that see `words` then see every later change.
+    pub fn move_to(&mut self, words: &'static [AtomicU32]) {
+        assert_eq!(words.len(), AREA_SIZE / 4, "an area's size");
+        for (to, from) in words.iter().zip(self.words.iter()) {
+            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.words = Words::Shared(words);
     }
 
     /// A copy of the area as bionic maps it.

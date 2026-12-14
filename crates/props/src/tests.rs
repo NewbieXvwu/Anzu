@@ -166,3 +166,41 @@ fn from_a_root() {
     let empty = tempfile::tempdir().unwrap();
     assert!(Properties::from_root(empty.path()).is_err());
 }
+
+#[test]
+fn shared_areas_see_later_changes() {
+    let mut props = store();
+    props.set("sys.before", "1").unwrap();
+    let mut placed: Vec<(String, &'static [AtomicU32])> = Vec::new();
+    props
+        .share(|name, bytes| {
+            assert_eq!(bytes.len(), area::AREA_SIZE);
+            let words: Box<[AtomicU32]> = (0..area::AREA_SIZE / 4)
+                .map(|_| AtomicU32::new(0))
+                .collect();
+            let words: &'static [AtomicU32] = Box::leak(words);
+            placed.push((name.to_owned(), words));
+            Ok(words)
+        })
+        .unwrap();
+    // Every area and properties_serial went somewhere.
+    assert_eq!(placed.len(), props.contexts.len() + 1);
+    assert_eq!(placed[0].0, SERIAL_FILE);
+    props.set("sys.after", "2").unwrap();
+    props.set("sys.before", "3").unwrap();
+    assert_eq!(props.get("sys.before").as_deref(), Some("3"));
+
+    // The store reads and writes the shared words now.
+    let context = props.context("sys.after").unwrap().to_owned();
+    let (_, words) = placed.iter().find(|(n, _)| *n == context).unwrap();
+    let bytes: Vec<u8> = words
+        .iter()
+        .flat_map(|w| w.load(Ordering::Acquire).to_ne_bytes())
+        .collect();
+    let index = props.area_index("sys.after").unwrap();
+    assert_eq!(bytes, props.areas[index].snapshot());
+    let has = |v: &[u8]| bytes.windows(v.len()).any(|w| w == v);
+    assert!(has(b"sys.after\0") && has(b"2\0"));
+    // properties_serial counted all three sets.
+    assert_eq!(placed[0].1[1].load(Ordering::Relaxed), 3);
+}

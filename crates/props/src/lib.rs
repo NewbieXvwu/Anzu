@@ -232,6 +232,33 @@ impl Properties {
         files
     }
 
+    /// Moves every area, `properties_serial` included, into memory that
+    /// `place` gives for it, as [`Area::move_to`] does: a file name and
+    /// the area's bytes in, words that hold those bytes and that readers
+    /// share out. `property_info` never changes and stays where it is.
+    pub fn share(
+        &mut self,
+        mut place: impl FnMut(&str, &[u8]) -> io::Result<&'static [AtomicU32]>,
+    ) -> io::Result<()> {
+        let _lock = self.writer.lock().unwrap();
+        let named = std::iter::once((SERIAL_FILE, &mut self.serial)).chain(
+            self.contexts
+                .iter()
+                .map(String::as_str)
+                .zip(&mut self.areas),
+        );
+        for (name, area) in named {
+            let words = place(name, &area.snapshot())?;
+            area.move_to(words);
+        }
+        Ok(())
+    }
+
+    /// `property_info`'s contents.
+    pub fn info(&self) -> &[u8] {
+        &self.info
+    }
+
     /// The serial word of `name`'s `prop_info`, which a reader waits on
     /// for that property to change.
     pub fn serial_of(&self, name: &str) -> Option<&AtomicU32> {
