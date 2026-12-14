@@ -6,7 +6,8 @@ Addresses in an image are offsets in the heap reference window. dex2oat
 places the image at its own window base plus --base, the runtime reads
 header addresses relative to its window, and relocation compares and
 moves the low 32 bits and rebases native pointers on the runtime's
-window.
+window. On Darwin, which only runs signed code, image methods use the
+runtime's stubs in place of the oat file's trampolines.
 ---
  art/dex2oat/linker/image_writer.cc  |  3 +-
  art/runtime/class_linker.cc         | 47 +++++++++++++++++++++++++++++
