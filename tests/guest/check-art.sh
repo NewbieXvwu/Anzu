@@ -37,7 +37,8 @@ jars=$jars:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.consc
 libs=/apex/com.android.art/lib64:/apex/com.android.i18n/lib64:/apex/com.android.conscrypt/lib64
 libs=$libs:/apex/com.android.os.statsd/lib64:/system/lib64
 script="export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_ART_ROOT=/apex/com.android.art"
-script="$script ANDROID_I18N_ROOT=/apex/com.android.i18n LD_LIBRARY_PATH=$libs"
+script="$script ANDROID_I18N_ROOT=/apex/com.android.i18n ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"
+script="$script LD_LIBRARY_PATH=$libs"
 script="$script; exec /apex/com.android.art/bin/dalvikvm64 -Xbootclasspath:$jars"
 script="$script -Ximage:/data/none/boot.art -Xnoimage-dex2oat -Xint -Xusejit:false"
 script="$script -Xms16m -Xmx128m -cp /data/local/tmp/hello.dex Hello"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Adds what the image's own ART needs to a guest root made by mini-root.sh:
-the ART, i18n, Conscrypt and statsd APEXes, the system libraries ART loads
+the ART, i18n, time zone data, Conscrypt and statsd APEXes, the system libraries ART loads
 with dlopen, and every system library these link against. Nothing under OUT is committed.
 
     tests/guest/art-root.py ROOTFS OUT
@@ -14,7 +14,13 @@ import sys
 
 # System libraries ART loads with dlopen.
 DLOPENED = ["libartpalette-system.so"]
-APEXES = ["com.android.art", "com.android.i18n", "com.android.conscrypt", "com.android.os.statsd"]
+APEXES = [
+    "com.android.art",
+    "com.android.i18n",
+    "com.android.tzdata",
+    "com.android.conscrypt",
+    "com.android.os.statsd",
+]
 
 
 def needed(path):
