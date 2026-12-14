@@ -125,8 +125,12 @@ pub(super) fn hide(start: u64, len: u64) -> i64 {
 
 /// For each page of `start..start + len`, whether it has memory behind it
 /// (resident or paged out). A page without is one Linux would call
-/// missing: never touched, or emptied by `MADV_DONTNEED`.
+/// missing: never touched, or emptied by `MADV_DONTNEED`. Darwin also sets
+/// `MINCORE_ANONYMOUS` on untouched anonymous pages, so only the two
+/// residency bits count.
 pub(super) fn backed(start: u64, len: u64) -> Result<Vec<bool>, i64> {
+    const MINCORE_INCORE: u8 = 0x1;
+    const MINCORE_PAGED_OUT: u8 = 0x20;
     let pages = (len / PAGE) as usize;
     let mut vec = vec![0u8; pages];
     // SAFETY: vec has one byte per page of the range.
@@ -134,7 +138,10 @@ pub(super) fn backed(start: u64, len: u64) -> Result<Vec<bool>, i64> {
     if r != 0 {
         return Err(-ENOMEM);
     }
-    Ok(vec.into_iter().map(|b| b != 0).collect())
+    Ok(vec
+        .into_iter()
+        .map(|b| b & (MINCORE_INCORE | MINCORE_PAGED_OUT) != 0)
+        .collect())
 }
 
 #[cfg(test)]
