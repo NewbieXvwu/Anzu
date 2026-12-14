@@ -20,11 +20,14 @@ From the top:
    virtio-gpu interface and renders through MoltenVK or KosmicKrisp on
    Metal, presenting to a `CAMetalLayer` ([graphics](graphics.md)). Audio,
    input and sensors are glue.
-4. **ART.** ART built as a native Apple program, starting from
-   [art-darwin](https://github.com/tiann/art-darwin)'s patches (high-address
-   heap, Darwin platform layer, interpreter only), moved to Android 17's ART
-   and extended to call guest native libraries and to host several VMs in one
-   host process, which replaces zygote's `fork`.
+4. **ART.** Android 17's ART, built from the image's own sources with
+   patches that move the managed heap above the low 4 GiB, which XNU keeps
+   unmapped. Android's processes run it as a guest library:
+   `libart.so`, built for bionic with the NDK (`art/bionic`), replaces the
+   image's copy and is translated like the rest, one VM per guest process.
+   A native Apple build of the same sources (`art/`, from
+   [art-darwin](https://github.com/tiann/art-darwin)) provides the host
+   `dex2oat` that writes the boot image and a reference for Java behaviour.
 5. **Linux ABI runtime.** The "kernel" Android sees, inside one host process:
    processes and threads, file descriptors, a VFS (the image's root plus
    `/proc`, `/sys` and `/dev`), `mmap`, signals, futex, epoll, Unix sockets,

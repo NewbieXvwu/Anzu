@@ -5,8 +5,7 @@ Android on a stock iPhone or iPad: no jailbreak, no JIT, no virtual machine.
 Anzu runs an unmodified Android system image (AOSP or LineageOS) as part of
 one iOS app. There is no Linux kernel underneath. A runtime written in Rust
 provides the Linux system-call interface Android expects, Android's native
-code is translated ahead of time into signed Mach-O images, and ART runs as a
-native Apple program. It is an open-source take on the design of Twoyi's iOS
+code is translated ahead of time into signed Mach-O images, ART included. It is an open-source take on the design of Twoyi's iOS
 edition, made for fun.
 
 ## Status
@@ -31,7 +30,7 @@ size and guest addresses can be host addresses.
  iOS shell app        window, input, settings
  Android system       framework, system_server, apps (unmodified image)
  vendor layer         HALs: graphics via ANGLE/Metal, audio, input
- ART                  native on Apple arm64, interpreter only
+ ART                  Android 17's, rebuilt with its heap above 4 GiB
  Linux ABI runtime    processes, files, mmap, signals, futex, epoll, binder
  loader               Android ELF → signed Mach-O, interpreter fallback
 ```
