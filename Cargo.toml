@@ -15,6 +15,7 @@ anzu-abi = { path = "crates/abi" }
 anzu-binder = { path = "crates/binder" }
 anzu-elf = { path = "crates/elf" }
 anzu-image = { path = "crates/image" }
+anzu-props = { path = "crates/props" }
 anzu-runtime = { path = "crates/runtime" }
 anzu-translate = { path = "crates/translate" }
 libc = "0.2"

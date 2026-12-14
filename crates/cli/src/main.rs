@@ -19,6 +19,9 @@
 //!   `--uid N` starts the guest with user id N and group id N (or
 //!   `--gid`) in place of the host's; `--uid 0` is root, with every
 //!   capability.
+//! - `anzu props ROOT [-o DIR] [NAME...]` builds the system property
+//!   files `init` would put in `/dev/__properties__` for an unpacked image
+//!   root, writes them into DIR, and prints the value of each NAME.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,8 @@ const USAGE: &str = "usage: anzu elf [--page BYTES] [--syscalls] PATH...
        anzu translate [--tp stub|sme] ELF -o IMAGE [--elf GUEST]
        anzu translate [--tp stub|sme] --tree ROOT -o OUT [PATH...]
        anzu run [--root DIR [--translated OUT]] [--uid N] [--gid N] [--strace]
-                IMAGE [ARGS...]";
+                IMAGE [ARGS...]
+       anzu props ROOT [-o DIR] [NAME...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,6 +53,13 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some("props") => match props(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("anzu props: {msg}");
+                ExitCode::from(1)
+            }
+        },
         Some("run") => {
             let msg = run(&args[1..]);
             eprintln!("anzu run: {msg}");
@@ -59,6 +70,44 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn props(args: &[String]) -> Result<(), String> {
+    let mut root = None;
+    let mut output = None;
+    let mut names = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => output = Some(PathBuf::from(it.next().ok_or("-o wants a directory")?)),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}")),
+            _ if root.is_none() => root = Some(PathBuf::from(a)),
+            _ => names.push(a.as_str()),
+        }
+    }
+    let root = root.ok_or(format!("no image root\n{USAGE}"))?;
+    let (props, warnings) =
+        anzu_props::Properties::from_root(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    for w in &warnings {
+        eprintln!("anzu props: skipped {w}");
+    }
+    for name in names {
+        match props.get(name) {
+            Some(value) => println!("{name}={value}"),
+            None => println!("{name} is not set"),
+        }
+    }
+    if let Some(dir) = output {
+        props
+            .write_dir(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        eprintln!(
+            "anzu props: wrote {} files to {}",
+            props.files().len(),
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn translate(args: &[String]) -> Result<(), String> {

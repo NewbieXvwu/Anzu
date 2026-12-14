@@ -16,6 +16,7 @@ path = "src/main.rs"
 anzu-abi.workspace = true
 anzu-elf.workspace = true
 anzu-image.workspace = true
+anzu-props.workspace = true
 anzu-translate.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
