@@ -13,7 +13,7 @@ runtime's stubs in place of the oat file's trampolines.
  art/runtime/class_linker.cc         | 47 +++++++++++++++++++++++++++++
  art/runtime/gc/heap.cc              |  5 +++
  art/runtime/gc/heap.h               |  4 ++-
- art/runtime/gc/space/image_space.cc | 25 +++++++++------
+ art/runtime/gc/space/image_space.cc | 31 ++++++++++++-------
  art/runtime/lock_word.h             | 12 ++++++++
  art/runtime/mirror/class-inl.h      | 21 ++++++++++---
  art/runtime/mirror/class.h          |  5 +++
@@ -21,7 +21,7 @@ runtime's stubs in place of the oat file's trampolines.
  art/runtime/oat/image.cc            |  3 +-
  art/runtime/oat/image.h             | 17 ++++++++---
  art/runtime/oat/oat_file.cc         |  8 +++--
- 12 files changed, 132 insertions(+), 28 deletions(-)
+ 12 files changed, 136 insertions(+), 30 deletions(-)
 
 diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
 index cfd76803ac6e59a202ce73123c5126e33138bef7..56d92f633d0b9508837a22ee6c8deba61b4bccce 100644
@@ -171,7 +171,7 @@ index ca1246bcd830a8bdf8abd8b606380570869c9a12..192fb680b2eeef99821fe5f32e11024f
  
    space::DlMallocSpace* GetDlMallocSpace() const {
 diff --git a/art/runtime/gc/space/image_space.cc b/art/runtime/gc/space/image_space.cc
-index 27e81b60c53bfd70247cb57c2e1cef52de488668..d0802d6c7eaa036d63840c98890171a5ee934393 100644
+index 27e81b60c53bfd70247cb57c2e1cef52de488668..2c99d3e452daa4dacf53283a3768f361bb7b4bad 100644
 --- a/art/runtime/gc/space/image_space.cc
 +++ b/art/runtime/gc/space/image_space.cc
 @@ -387,23 +387,25 @@ class ImageSpace::Relocator {
@@ -238,6 +238,19 @@ index 27e81b60c53bfd70247cb57c2e1cef52de488668..d0802d6c7eaa036d63840c98890171a5
    if (!fixup_image) {
      // Nothing to fix up.
      return;
+@@ -2517,8 +2524,10 @@ class ImageSpace::BootImageLoader {
+     }
+ 
+     // Reserve address space. If relocating, choose a random address for ALSR.
+-    uint8_t* addr = reinterpret_cast<uint8_t*>(
+-        relocate_ ? ART_BASE_ADDRESS + ChooseRelocationOffsetDelta() : base_address);
++    // Image addresses are offsets into the heap reference window.
++    uint32_t addr_offset =
++        relocate_ ? ART_BASE_ADDRESS + ChooseRelocationOffsetDelta() : base_address;
++    uint8_t* addr = reinterpret_cast<uint8_t*>(HeapReferenceBase() + addr_offset);
+     MemMap image_reservation =
+         ReserveBootImageMemory(addr, image_reservation_size + extra_reservation_size, error_msg);
+     if (!image_reservation.IsValid()) {
 diff --git a/art/runtime/lock_word.h b/art/runtime/lock_word.h
 index 351b183cb7ddcc096089bb130479bd375df30736..0e061f616c3b0945ebc3d3ab4ad84c96a7197299 100644
 --- a/art/runtime/lock_word.h
