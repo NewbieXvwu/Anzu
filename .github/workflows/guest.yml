@@ -158,5 +158,5 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/dynamic target/guest/exec target/guest/binderndk
+          chmod +x target/guest/sigwait target/guest/dynamic target/guest/exec target/guest/binderndk
           tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root

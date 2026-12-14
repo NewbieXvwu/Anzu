@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static pthread_t target;
@@ -139,6 +140,45 @@ static void test_timedwait(void) {
     check("rt_sigtimedwait", ok && interrupted);
 }
 
+// Anzu resumes the fork parent on exec. Use the translated root's
+// toybox there. The Linux reference chroot has no toybox.
+static void test_child(int use_id, int restart) {
+    int ok = 1, interrupted = 0;
+    for (int i = 0; i < 8; i++) {
+        pid_t pid = fork();
+        if (pid < 0) abort();
+        if (!pid) {
+            execl("/system/bin/toybox", "toybox", "sleep", "0.04", (char *)NULL);
+            if (errno != ENOENT) _exit(99);
+            usleep(40000);
+            _exit(0);
+        }
+        int status = 0;
+        siginfo_t info = {0};
+        pthread_t sender = start(i);
+        long r = use_id
+            ? syscall(SYS_waitid, P_PID, pid, &info, WEXITED, NULL)
+            : syscall(SYS_wait4, pid, &status, 0, NULL);
+        int err = errno;
+        finished = 1;
+        pthread_join(sender, NULL);
+        ok &= hits == 1;
+        if (r == -1) {
+            ok &= err == EINTR && !restart;
+            interrupted++;
+            ok &= waitpid(pid, &status, 0) == pid;
+        } else if (use_id) {
+            ok &= r == 0 && info.si_pid == pid && info.si_code == CLD_EXITED &&
+                  info.si_status == 0;
+            continue;
+        } else {
+            ok &= r == pid;
+        }
+        ok &= WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    check(use_id ? "waitid" : "wait4", ok && (restart || interrupted));
+}
+
 int main(void) {
     target = pthread_self();
     for (int restart = 0; restart <= 1; restart++) {
@@ -146,6 +186,8 @@ int main(void) {
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGUSR1, &sa, NULL) || sigaction(SIGUSR2, &sa, NULL)) abort();
         puts(restart ? "SA_RESTART" : "no SA_RESTART");
+        test_child(0, restart);
+        test_child(1, restart);
         test_suspend();
         test_timedwait();
         test_sleep(SYS_nanosleep, 0, "nanosleep");
