@@ -784,6 +784,45 @@ mod tests {
     }
 
     #[test]
+    fn mapping_symbols_bound_data_and_unknown_prefix() {
+        let mut f = exec_with_code(&[CODE[1], CODE[1], CODE[2], CODE[1]]);
+        f.resize(0x300, 0);
+        let mut put = |off: usize, value: u64| {
+            f[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        put(40, 0x200);
+        put(0x248, 6); // SHF_ALLOC | SHF_EXECINSTR
+        put(0x250, BASE + CODE_AT);
+        put(0x258, CODE_AT);
+        put(0x260, 16);
+        put(0x298, 0x120);
+        put(0x2a0, 72);
+        put(0x2b8, 24);
+        put(0x2d8, 0x180);
+        put(0x2e0, 9);
+        put(0x140, BASE + CODE_AT + 4);
+        put(0x158, BASE + CODE_AT + 12);
+        f[58] = 64;
+        f[60] = 4;
+        f[62] = 3;
+        f[0x244] = 1; // PROGBITS
+        f[0x284] = 2; // SYMTAB
+        f[0x2a8] = 3;
+        f[0x2ac] = 3;
+        f[0x2c4] = 3; // STRTAB
+        f[0x138] = 1;
+        f[0x13e] = 1;
+        f[0x150] = 6;
+        f[0x156] = 1;
+        f[0x180..0x189].copy_from_slice(b"\0$d.1\0$x\0");
+        let t = translate(&f, TpMode::Stub).unwrap();
+        assert_eq!(t.stats.svc, 1);
+        assert_eq!(t.stats.tpidr_reads, 0);
+        assert_eq!(words_at(&t.elf, CODE_AT, 3), [CODE[1], CODE[1], CODE[2]]);
+        branch_target(BASE + CODE_AT + 12, words_at(&t.elf, CODE_AT + 12, 1)[0]);
+    }
+
+    #[test]
     fn sme_mode() {
         let t = translate(&exec_with_code(&CODE), TpMode::Sme).unwrap();
         let image = anzu_image::read(&t.image).unwrap();
