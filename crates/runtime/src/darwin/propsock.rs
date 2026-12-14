@@ -669,7 +669,7 @@ mod tests {
 
         // Connected sendto / recvfrom / sendmsg / recvmsg fault and partial checks.
         assert_eq!(sendto_sock(&sock, [0, guard, 4, 0, 0, 0]), -EFAULT);
-        assert_eq!(sendto_sock(&sock, [0, good, 4, 0, guard, 16]), -EISCONN);
+        assert_eq!(sendto_sock(&sock, [0, good, 4, 0, good, 16]), -EISCONN);
         *sock.state.lock().unwrap() = State::Sending(Vec::new());
         assert_eq!(sendto_sock(&sock, [0, guard, 4, 0, 0, 0]), -EFAULT);
         assert_eq!(sendto_sock(&sock, [0, good, 4, 0, guard, 16]), -EFAULT);
