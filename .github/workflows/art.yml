@@ -28,8 +28,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: work/downloads
+          key: art-downloads-${{ hashFiles('art/sources.json') }}
+          enableCrossOsArchive: true
       - name: Fetch sources and apply patches
-        run: python3 tools/fetch-art-sources.py fetch --out work/art-src
+        run: python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache work/downloads
       - name: Check the series round-trips
         run: |
           python3 tools/fetch-art-sources.py export
@@ -85,8 +90,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/cache@v4
+        with:
+          path: work/downloads
+          key: art-downloads-${{ hashFiles('art/sources.json') }}
+          enableCrossOsArchive: true
       - name: Fetch sources and apply patches
-        run: python3 tools/fetch-art-sources.py fetch --out work/art-src
+        run: python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache work/downloads
       - name: Install Ninja and ccache
         run: |
           command -v ninja || brew install ninja

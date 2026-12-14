@@ -59,6 +59,20 @@ def get(url: str, tries: int = 6) -> bytes:
     raise AssertionError
 
 
+def cached_get(url: str, cache) -> bytes:
+    # Revisions are pinned, so a download never changes; CI keeps them between
+    # runs to spare gitiles, which throttles repeated archive downloads.
+    if cache is None:
+        return get(url)
+    path = Path(cache) / hashlib.sha256(url.encode()).hexdigest()
+    if path.exists():
+        return path.read_bytes()
+    data = get(url)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return data
+
+
 def load() -> dict:
     return json.loads(SOURCES.read_text())
 
@@ -96,19 +110,20 @@ def extract(data: bytes, dest: Path, root: Path) -> int:
     return len(members)
 
 
-def fetch_project(path: str, project: dict, out: Path) -> None:
+def fetch_project(path: str, project: dict, out: Path, cache) -> None:
     base = f"{GOOGLESOURCE}/{project['name']}"
     rev = project["revision"]
     for sub in project.get("paths", [""]):
         dest = out / path / sub
         try:
-            data = get(f"{base}/+archive/{rev}{'/' + sub if sub else ''}.tar.gz")
+            data = cached_get(f"{base}/+archive/{rev}{'/' + sub if sub else ''}.tar.gz", cache)
         except urllib.error.HTTPError as e:
             if e.code not in (400, 404) or not sub:
                 raise
             # A single file has no archive; gitiles serves it as base64.
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(base64.b64decode(get(f"{base}/+/{rev}/{sub}?format=TEXT")))
+            dest.write_bytes(base64.b64decode(cached_get(f"{base}/+/{rev}/{sub}?format=TEXT",
+                                                         cache)))
             print(f"  {path}/{sub}")
             continue
         dest.mkdir(parents=True, exist_ok=True)
@@ -152,7 +167,7 @@ def fetch(args) -> None:
     for path, project in sources["projects"].items():
         if "revision" not in project:
             sys.exit(f"{path} has no revision: run pin first")
-        fetch_project(path, project, out)
+        fetch_project(path, project, out, args.download_cache)
     git(out, "init", "-q")
     # Keep every byte as fetched, whatever a project's .gitattributes asks.
     (out / ".git/info/attributes").write_text("* -text\n")
@@ -192,6 +207,7 @@ def main() -> None:
         p.add_argument("--out", default=str(REPO / "work" / "art-src"))
         if name == "fetch":
             p.add_argument("--force", action="store_true", help="fetch even if up to date")
+            p.add_argument("--download-cache", help="keep downloads here and reuse them")
         p.set_defaults(func=func)
     args = parser.parse_args()
     os.umask(0o022)
