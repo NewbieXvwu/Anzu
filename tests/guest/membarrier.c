@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// membarrier(2) fork semantics: a child starts unregistered (matching Linux's
-// mm_init clearing mm->membarrier_state), so PRIVATE_EXPEDITED returns EPERM
-// until the child registers again. Kept out of qemu-user's default list
-// because qemu-user's syscall passthrough behaves differently across fork.
+// membarrier(2) registration and fork semantics: Linux's dup_mm copies
+// mm->membarrier_state across fork(2) (unlike execve(2), which calls
+// membarrier_exec_mmap to zero it).
 
 #include <errno.h>
 #include <linux/membarrier.h>
@@ -34,13 +33,14 @@ int main(void) {
 
     pid_t pid = fork();
     if (pid == 0) {
-        int child_ok = sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == -EPERM &&
-                       sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0 &&
-                       sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0;
+        int child_ok = sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0 &&
+                       sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == -EPERM &&
+                       sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0 &&
+                       sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;
         _exit(child_ok ? 0 : 1);
     }
     int status = 0;
-    check("membarrier registration resets across fork",
+    check("membarrier registration inherited across fork",
           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0);
 

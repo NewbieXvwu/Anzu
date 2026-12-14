@@ -2,9 +2,10 @@
 //! Host-neutral `membarrier(2)` command constants, argument validation, and
 //! per-process registration state.
 //!
-//! Linux tracks `membarrier` registrations on the process's `mm_struct`, which
-//! is shared across `CLONE_VM` threads and reset to zero on both `fork(2)` and
-//! `execve(2)`. This module models that state machine independently of the host
+//! Linux tracks `membarrier` registrations on `mm->membarrier_state`, which
+//! is shared across `CLONE_VM` threads, copied across `fork(2)` (`dup_mm` in
+//! `kernel/fork.c`), and reset to zero on `execve(2)` (`membarrier_exec_mmap`
+//! in `kernel/sched/membarrier.c`). This module models that state machine independently of the host
 //! barrier mechanism so the protocol can be tested on any host while
 //! [`crate::darwin`] supplies the Darwin barrier primitive.
 //!
@@ -50,7 +51,7 @@ const REG_PRIVATE_EXPEDITED_SYNC_CORE: u32 = 1 << 1;
 /// Per-process `membarrier(2)` registration state.
 ///
 /// Mirrors Linux's `mm->membarrier_state`: shared among threads in the same
-/// process, cleared in a `fork(2)` child (fresh instance), and cleared on
+/// process, inherited across `fork(2)` via [`Self::inherit`], and cleared on
 /// `execve(2)` via [`Self::reset`].
 #[derive(Debug, Default)]
 pub struct MembarrierState {
@@ -58,11 +59,17 @@ pub struct MembarrierState {
 }
 
 impl MembarrierState {
-    /// Creates an unregistered state (as for a new process or `fork(2)` child).
+    /// Creates an unregistered state for a fresh process.
     pub const fn new() -> Self {
         Self {
             registered: AtomicU32::new(0),
         }
+    }
+
+    /// Copies registration bits from `parent` on `fork(2)` (`dup_mm`).
+    pub fn inherit(&self, parent: &Self) {
+        self.registered
+            .store(parent.registered.load(Ordering::Acquire), Ordering::Release);
     }
 
     /// Clears all registrations, as Linux does when `execve(2)` replaces the `mm`.
@@ -255,7 +262,16 @@ mod tests {
         );
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
 
-        // Execve resets all registrations.
+        // Fork inherits registrations; execve resets them.
+        let child = MembarrierState::new();
+        child.inherit(&state);
+        assert!(child.is_sync_core_registered());
+        assert!(!child.is_private_expedited_registered());
+        assert_eq!(
+            child.call(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0, || Ok(())),
+            Ok(0)
+        );
+
         state.reset();
         assert!(!state.is_private_expedited_registered());
         assert!(!state.is_sync_core_registered());

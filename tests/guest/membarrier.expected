@@ -1,4 +1,4 @@
 PRIVATE_EXPEDITED before REGISTER is EPERM: ok
 REGISTER_PRIVATE_EXPEDITED succeeds: ok
 PRIVATE_EXPEDITED after REGISTER succeeds: ok
-membarrier registration resets across fork: ok
+membarrier registration inherited across fork: ok
