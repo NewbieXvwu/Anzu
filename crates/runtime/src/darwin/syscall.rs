@@ -237,11 +237,17 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i6
     if !old.is_multiple_of(page) || flags & !(MAYMOVE | FIXED | DONTUNMAP) != 0 || new_len == 0 {
         return -EINVAL;
     }
-    if flags & FIXED != 0 && flags & MAYMOVE == 0 || flags & DONTUNMAP != 0 {
+    if flags & (FIXED | DONTUNMAP) != 0 && flags & MAYMOVE == 0 {
         return -EINVAL;
     }
     let old_len = old_len.next_multiple_of(page);
     let new_len = new_len.next_multiple_of(page);
+    if flags & DONTUNMAP != 0 {
+        if old_len != new_len {
+            return -EINVAL;
+        }
+        return mremap_dontunmap(old, old_len, (flags & FIXED != 0).then_some(new_addr));
+    }
     let mut maps = vm::maps();
     if flags & FIXED == 0 && new_len <= old_len {
         if new_len < old_len {
@@ -259,11 +265,74 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i6
         old_len,
         new_len,
         (flags & FIXED != 0).then_some(new_addr),
+        false,
     );
     if r >= 0 {
         maps.remap(old, old_len, r as u64, new_len);
     }
     r
+}
+
+/// `mremap` with `MREMAP_DONTUNMAP`: the pages move, and the old range
+/// stays mapped with its protection. Private anonymous memory is left
+/// empty there; shared memory stays visible through both ranges, as the
+/// old range faults it back in on Linux. Private file mappings, which
+/// Linux would refault from the file, are not supported.
+fn mremap_dontunmap(old: u64, len: u64, to: Option<u64>) -> i64 {
+    let mut maps = vm::maps();
+    let (parts, hole) = maps.within(old, old + len);
+    if hole {
+        return -EFAULT;
+    }
+    if parts
+        .iter()
+        .any(|(_, r)| !r.shared && matches!(r.backing, crate::mm::Backing::File { .. }))
+    {
+        return -EINVAL;
+    }
+    let r = vm::move_pages(old, len, len, to, true);
+    if r < 0 {
+        return r;
+    }
+    maps.remap(old, len, r as u64, len);
+    for (start, region) in parts {
+        let part = region.end - start;
+        if !region.shared {
+            let z = vm::zero(start, part, region.prot);
+            if z < 0 {
+                return z;
+            }
+        }
+        maps.map(start, part, region);
+    }
+    r
+}
+
+/// `madvise`. `MADV_DONTNEED` empties private anonymous memory, which
+/// then reads as zero, as on Linux; shared and file mappings, and every
+/// other advice, are left as they are.
+fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
+    const DONTNEED: u64 = 4;
+    let Some(end) = addr.checked_add(vm::pages(len)) else {
+        return -EINVAL;
+    };
+    if !addr.is_multiple_of(vm::PAGE) {
+        return -EINVAL;
+    }
+    if advice != DONTNEED || end == addr {
+        return 0;
+    }
+    let maps = vm::maps();
+    let (parts, hole) = maps.within(addr, end);
+    for (start, region) in parts {
+        if !region.shared && matches!(region.backing, crate::mm::Backing::Anon(_)) {
+            let z = vm::zero(start, region.end - start, region.prot);
+            if z < 0 {
+                return z;
+            }
+        }
+    }
+    if hole { -ENOMEM } else { 0 }
 }
 
 fn prctl(a: [u64; 6]) -> i64 {
@@ -668,7 +737,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 r
             }
             nr::MSYNC => msync(a[0], a[1], a[2]),
-            nr::MADVISE => 0,
+            nr::MADVISE => madvise(a[0], a[1], a[2]),
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
             nr::FUTEX => super::futex::syscall(a),

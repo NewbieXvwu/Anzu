@@ -192,6 +192,31 @@ impl Maps {
             .map(|(&s, r)| (s, r))
     }
 
+    /// The parts of `start..end` that are mapped, in address order, each
+    /// with its region (whose `end` is clipped to `end`), and whether a
+    /// part of the range is unmapped.
+    pub fn within(&self, start: u64, end: u64) -> (Vec<(u64, Region)>, bool) {
+        let mut parts = Vec::new();
+        let mut at = start;
+        let mut hole = false;
+        let first = self.find(start).map(|(s, _)| s).unwrap_or(start);
+        for (&s, r) in self.regions.range(first..end) {
+            if r.end <= start {
+                continue;
+            }
+            let from = s.max(start);
+            hole |= from > at;
+            let mut piece = r.clone();
+            piece.end = r.end.min(end);
+            if let Backing::File { offset, .. } = &mut piece.backing {
+                *offset += from - s;
+            }
+            at = piece.end;
+            parts.push((from, piece));
+        }
+        (parts, hole || at < end)
+    }
+
     /// Every region, in address order, with its start.
     pub fn iter(&self) -> impl Iterator<Item = (u64, &Region)> {
         self.regions.iter().map(|(&s, r)| (s, r))
@@ -328,6 +353,37 @@ mod tests {
     }
 
     const RW: u32 = PROT_READ | PROT_WRITE;
+
+    #[test]
+    fn within_clips_and_reports_holes() {
+        let mut m = Maps::new();
+        m.map(10 * P, 4 * P, anon(RW));
+        m.map(14 * P, 2 * P, file(PROT_READ, 0));
+        m.map(18 * P, 2 * P, anon(RW));
+        let (parts, hole) = m.within(11 * P, 15 * P);
+        let got: Vec<_> = parts
+            .iter()
+            .map(|(s, r)| (s / P, r.end / P, r.prot))
+            .collect();
+        assert_eq!(got, [(11, 14, RW), (14, 15, PROT_READ)]);
+        assert!(!hole);
+        assert_eq!(
+            parts[1].1.backing,
+            file(PROT_READ, 0).backing,
+            "offset of a part that starts at its region"
+        );
+        let (parts, hole) = m.within(15 * P, 19 * P);
+        let got: Vec<_> = parts.iter().map(|(s, r)| (s / P, r.end / P)).collect();
+        assert_eq!(got, [(15, 16), (18, 19)]);
+        assert!(hole);
+        let (parts, hole) = m.within(16 * P, 17 * P);
+        assert!(parts.is_empty() && hole);
+        let (parts, _) = m.within(15 * P, 16 * P);
+        let Backing::File { offset, .. } = &parts[0].1.backing else {
+            panic!("file part");
+        };
+        assert_eq!(*offset, P);
+    }
 
     #[test]
     fn map_replaces_and_joins() {

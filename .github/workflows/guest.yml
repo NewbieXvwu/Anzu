@@ -54,6 +54,7 @@ jobs:
             target/guest/pthreads
             target/guest/creds
             target/guest/events
+            target/guest/memory
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk
@@ -110,6 +111,25 @@ jobs:
           tests/guest/qemu.sh target/guest
           GUEST_ROOT=work/mini-root GUEST_TESTS=dynamic:5 tests/guest/qemu.sh target/guest
           GUEST_ROOT=work/mini-root GUEST_COMMANDS=1 tests/guest/qemu.sh target/guest
+
+  # The tests whose calls qemu-user does not emulate, on a real arm64
+  # Linux kernel.
+  linux:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: target/guest
+      - name: Run natively
+        timeout-minutes: 5
+        run: |
+          chmod +x target/guest/memory
+          uname -r
+          GUEST_TESTS=memory:0 tests/guest/run.sh target/guest env
 
   macos:
     needs: [build, image, qemu]
