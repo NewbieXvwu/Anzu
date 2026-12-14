@@ -28,8 +28,44 @@ pub mod slot {
     /// Byte offset, from `TPIDRRO_EL0`, of the TSD slot that holds the
     /// guest thread pointer; `tpidr_el0` stubs use it.
     pub const TP_TSD_OFFSET: u64 = 8;
+    /// Emulated `CTR_EL0` value.
+    pub const CTR_EL0: u64 = 16;
+    /// Emulated `MIDR_EL1` value.
+    pub const MIDR_EL1: u64 = 24;
+    /// Emulated `MPIDR_EL1` value.
+    pub const MPIDR_EL1: u64 = 32;
+    /// Emulated `REVIDR_EL1` value.
+    pub const REVIDR_EL1: u64 = 40;
+    /// Emulated `ID_AA64PFR0_EL1` value.
+    pub const ID_AA64PFR0_EL1: u64 = 48;
+    /// Emulated `ID_AA64PFR1_EL1` value.
+    pub const ID_AA64PFR1_EL1: u64 = 56;
+    /// Emulated `ID_AA64PFR2_EL1` value.
+    pub const ID_AA64PFR2_EL1: u64 = 64;
+    /// Emulated `ID_AA64ZFR0_EL1` value.
+    pub const ID_AA64ZFR0_EL1: u64 = 72;
+    /// Emulated `ID_AA64SMFR0_EL1` value.
+    pub const ID_AA64SMFR0_EL1: u64 = 80;
+    /// Emulated `ID_AA64DFR0_EL1` value.
+    pub const ID_AA64DFR0_EL1: u64 = 88;
+    /// Emulated `ID_AA64DFR1_EL1` value.
+    pub const ID_AA64DFR1_EL1: u64 = 96;
+    /// Emulated `ID_AA64ISAR0_EL1` value.
+    pub const ID_AA64ISAR0_EL1: u64 = 104;
+    /// Emulated `ID_AA64ISAR1_EL1` value.
+    pub const ID_AA64ISAR1_EL1: u64 = 112;
+    /// Emulated `ID_AA64ISAR2_EL1` value.
+    pub const ID_AA64ISAR2_EL1: u64 = 120;
+    /// Emulated `ID_AA64MMFR0_EL1` value.
+    pub const ID_AA64MMFR0_EL1: u64 = 128;
+    /// Emulated `ID_AA64MMFR1_EL1` value.
+    pub const ID_AA64MMFR1_EL1: u64 = 136;
+    /// Emulated `ID_AA64MMFR2_EL1` value.
+    pub const ID_AA64MMFR2_EL1: u64 = 144;
+    /// Number of 64-bit slots.
+    pub const COUNT: usize = 19;
     /// Bytes the slots take.
-    pub const SIZE: u64 = 16;
+    pub const SIZE: u64 = (COUNT as u64) * 8;
 }
 
 /// How `tpidr_el0` accesses were rewritten ([thread pointer] design).
@@ -84,7 +120,7 @@ pub struct Info {
 }
 
 const INFO_MAGIC: &[u8; 8] = b"ANZUIMG\0";
-const INFO_VERSION: u32 = 1;
+const INFO_VERSION: u32 = 2;
 const INFO_SIZE: usize = 72;
 
 impl Info {
