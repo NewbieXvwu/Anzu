@@ -140,8 +140,10 @@ pub(super) fn open(path: &str, flags: i32) -> i64 {
     if fd < 0 {
         return errno();
     }
-    // SAFETY: plain process queries.
-    let (pid, euid) = unsafe { (libc::getpid(), libc::geteuid()) };
+    // The guest's own pid and effective uid: every guest process shares
+    // the host's.
+    let pid = task::process().pid();
+    let euid = super::ids::with(|c| c.euid);
     let proc = devices()[device].open(pid, euid, DEFAULT_SECURITY_CONTEXT);
     // SAFETY: fd is the descriptor just opened.
     let mut file = File::new(unsafe { OwnedFd::from_raw_fd(fd) }, Some(path.to_owned()));
