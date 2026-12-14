@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -49,13 +50,14 @@ def get(url: str, tries: int = 6) -> bytes:
             with urllib.request.urlopen(url, timeout=600) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
-            if e.code in (400, 404) or attempt == tries - 1:
+            if not (e.code == 429 or e.code >= 500) or attempt == tries - 1:
                 raise
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             if attempt == tries - 1:
                 raise
-        # Gitiles throttles archive downloads with 503s that last a while.
-        time.sleep(15 * 2 ** attempt)
+        # Gitiles throttles archive downloads with 503s that last a while; the
+        # jitter keeps parallel jobs from retrying in step.
+        time.sleep(15 * 2 ** attempt * random.uniform(0.5, 1.5))
     raise AssertionError
 
 
