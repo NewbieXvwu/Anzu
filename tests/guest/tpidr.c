@@ -80,6 +80,30 @@ static int wait_cleared(volatile atomic_int *ctid) {
     return atomic_load(ctid) == 0;
 }
 
+// A timed-out wait leaves a live thread on the shared stack with ctid still
+// armed for CLONE_CHILD_CLEARTID. End the whole test at once so no later
+// clone can run on that thread's stack.
+static void fail(const char *what, const char *why) {
+    printf("%s: FAIL (%s)\n", what, why);
+    fflush(stdout);
+    _exit(1);
+}
+
+static void wait_started(const char *what, volatile atomic_int *value, const char *why) {
+    for (int i = 0; i < 5000 && atomic_load(value) == 0; i++) {
+        pause_ms(1);
+    }
+    if (atomic_load(value) == 0) {
+        fail(what, why);
+    }
+}
+
+static void wait_thread_exit(const char *what, volatile atomic_int *ctid) {
+    if (!wait_cleared(ctid)) {
+        fail(what, "thread did not exit");
+    }
+}
+
 static uint64_t tls_sig[16];
 static uint64_t tls_fault[16];
 static uint64_t tls_futex[16];
@@ -185,32 +209,35 @@ int main(void) {
     sigaction(SIGUSR1, &sa, NULL);
 
     // 1. Signal interrupting guest code preserves custom tpidr_el0.
+    const char *signal_what = "signal in guest code preserves custom tpidr_el0";
     atomic_store(&expected_sig_tp, (uint64_t)tls_sig);
     atomic_int ctid = -1;
     unsigned long flags_tls = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
                               CLONE_SYSVSEM | CLONE_SETTLS | CLONE_CHILD_CLEARTID;
     long t1 = raw_clone(flags_tls, stack + size, NULL, tls_sig, (int *)&ctid, spin_signal_fn, NULL);
-    for (int i = 0; i < 5000 && !atomic_load(&sig_ready); i++) pause_ms(1);
+    if (t1 <= 0) fail(signal_what, "clone failed");
+    wait_started(signal_what, &sig_ready, "worker did not start");
     pause_ms(5);
     int tid1 = atomic_load(&sig_tid);
-    if (t1 > 0 && tid1 > 0) {
-        tgkill(getpid(), tid1, SIGUSR1);
-    }
-    int done1 = wait_cleared(&ctid);
-    check("signal in guest code preserves custom tpidr_el0",
-          done1 && atomic_load(&sig_handler_ok) && !atomic_load(&sig_mismatch) &&
-              atomic_load(&sig_after_ok));
+    if (tid1 <= 0) fail(signal_what, "worker has no thread id");
+    if (tgkill(getpid(), tid1, SIGUSR1) != 0) fail(signal_what, "tgkill failed");
+    wait_thread_exit(signal_what, &ctid);
+    check(signal_what, atomic_load(&sig_handler_ok) && !atomic_load(&sig_mismatch) &&
+                           atomic_load(&sig_after_ok));
 
     // 2. clone(CLONE_THREAD) without CLONE_SETTLS inherits caller tpidr_el0.
+    const char *inherit_what = "clone without CLONE_SETTLS inherits tpidr_el0";
     expected_inherit_tp = read_tp();
     ctid = -1;
     unsigned long flags_inherit = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
                                   CLONE_SYSVSEM | CLONE_CHILD_CLEARTID;
-    raw_clone(flags_inherit, stack + size, NULL, NULL, (int *)&ctid, inherit_fn, NULL);
-    int done2 = wait_cleared(&ctid);
-    check("clone without CLONE_SETTLS inherits tpidr_el0", done2 && atomic_load(&inherit_ok));
+    long t2 = raw_clone(flags_inherit, stack + size, NULL, NULL, (int *)&ctid, inherit_fn, NULL);
+    if (t2 <= 0) fail(inherit_what, "clone failed");
+    wait_thread_exit(inherit_what, &ctid);
+    check(inherit_what, atomic_load(&inherit_ok));
 
     // 3. Synchronous SIGSEGV handled by guest preserves custom tpidr_el0.
+    const char *fault_what = "fault in guest code preserves custom tpidr_el0";
     fault_page = mmap(NULL, P, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (fault_page == MAP_FAILED) return 1;
     memset(&sa, 0, sizeof sa);
@@ -218,48 +245,59 @@ int main(void) {
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, NULL);
     ctid = -1;
-    raw_clone(flags_tls, stack + size, NULL, tls_fault, (int *)&ctid, fault_fn, NULL);
-    int done3 = wait_cleared(&ctid);
-    check("fault in guest code preserves custom tpidr_el0",
-          done3 && atomic_load(&segv_handler_ok) && atomic_load(&segv_after_ok));
+    long t3 = raw_clone(flags_tls, stack + size, NULL, tls_fault, (int *)&ctid, fault_fn, NULL);
+    if (t3 <= 0) fail(fault_what, "clone failed");
+    wait_thread_exit(fault_what, &ctid);
+    check(fault_what, atomic_load(&segv_handler_ok) && atomic_load(&segv_after_ok));
     signal(SIGSEGV, SIG_DFL);
 
     // 4. futex wait interrupted by tgkill preserves custom tpidr_el0.
+    const char *futex_what = "futex wait interrupted by signal preserves tpidr_el0";
     atomic_store(&expected_sig_tp, (uint64_t)tls_futex);
     atomic_store(&sig_handler_ok, 0);
     atomic_store(&sig_done, 0);
     ctid = -1;
-    raw_clone(flags_tls, stack + size, NULL, tls_futex, (int *)&ctid, futex_fn, NULL);
-    for (int i = 0; i < 5000 && atomic_load(&futex_tid) == 0; i++) pause_ms(1);
+    long t4 = raw_clone(flags_tls, stack + size, NULL, tls_futex, (int *)&ctid, futex_fn, NULL);
+    if (t4 <= 0) fail(futex_what, "clone failed");
+    wait_started(futex_what, &futex_tid, "worker did not start");
     pause_ms(10);
     int tid4 = atomic_load(&futex_tid);
     for (int i = 0; i < 100 && atomic_load(&ctid) != 0; i++) {
-        if (tid4 > 0) tgkill(getpid(), tid4, SIGUSR1);
+        tgkill(getpid(), tid4, SIGUSR1);
         pause_ms(5);
     }
-    int done4 = wait_cleared(&ctid);
-    check("futex wait interrupted by signal preserves tpidr_el0",
-          done4 && atomic_load(&sig_handler_ok) && atomic_load(&futex_after_ok));
+    wait_thread_exit(futex_what, &ctid);
+    check(futex_what, atomic_load(&sig_handler_ok) && atomic_load(&futex_after_ok));
 
     // 5. fork beside guest loop preserves tpidr_el0 across pause and resume.
+    const char *fork_what = "fork pause and resume preserve tpidr_el0";
     uint64_t main_tp = read_tp();
     ctid = -1;
-    raw_clone(flags_tls, stack + size, NULL, tls_fork, (int *)&ctid, fork_spin_fn, NULL);
+    long t5 = raw_clone(flags_tls, stack + size, NULL, tls_fork, (int *)&ctid, fork_spin_fn, NULL);
+    if (t5 <= 0) fail(fork_what, "clone failed");
     for (int i = 0; i < 5000 && atomic_load(&fork_spin_count) < 1000; i++) pause_ms(1);
+    int before = atomic_load(&fork_spin_count);
+    if (before < 1000) fail(fork_what, "worker did not make progress before fork");
     pid_t pid = fork();
     if (pid == 0) {
         pause_ms(20);
         _exit(read_tp() == main_tp ? 0 : 1);
     }
-    int st = 0;
-    pid_t w = waitpid(pid, &st, 0);
+    int st = -1;
+    pid_t w = pid > 0 ? waitpid(pid, &st, 0) : -1;
+    int after = atomic_load(&fork_spin_count);
+    for (int i = 0; i < 5000 && after <= before; i++) {
+        pause_ms(1);
+        after = atomic_load(&fork_spin_count);
+    }
     atomic_store(&fork_spin_stop, 1);
-    int done5 = wait_cleared(&ctid);
-    check("fork pause and resume preserve tpidr_el0",
-          done5 && w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+    wait_thread_exit(fork_what, &ctid);
+    check(fork_what,
+          pid > 0 && w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && after > before &&
               read_tp() == main_tp && !atomic_load(&fork_spin_mismatch));
 
     // 6. Unhandled synchronous SIGSEGV in fork child ends child cleanly.
+    const char *segv_what = "unhandled SIGSEGV in child ends cleanly";
     mprotect(fault_page, P, PROT_NONE);
     pid = fork();
     if (pid == 0) {
@@ -267,10 +305,9 @@ int main(void) {
         *(volatile int *)fault_page = 1;
         _exit(1);
     }
-    st = 0;
-    w = waitpid(pid, &st, 0);
-    check("unhandled SIGSEGV in child ends cleanly",
-          w == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+    st = -1;
+    w = pid > 0 ? waitpid(pid, &st, 0) : -1;
+    check(segv_what, pid > 0 && w == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
 
     return failures;
 }
