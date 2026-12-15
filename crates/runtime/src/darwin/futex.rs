@@ -65,6 +65,7 @@ pub(super) fn interruptible<R>(f: impl FnOnce(&Waiter) -> R) -> R {
 /// The binder device's waker: has the relay wake `epoll` waiters on binder
 /// files. Takes no lock.
 pub(super) fn poke_binder() {
+    task::assert_any_host("futex poke_binder");
     if !BINDER_WOKEN.swap(true, Ordering::SeqCst) {
         let none = -1i32;
         // SAFETY: a write of 4 bytes to a non-blocking pipe. If the pipe is
@@ -113,8 +114,10 @@ pub(super) fn init() -> Result<(), String> {
 }
 
 fn relay(fd: RawFd) {
+    task::assert_non_guest_host("futex relay start");
     let mut tid = 0i32;
     loop {
+        task::assert_non_guest_host("futex relay loop");
         // SAFETY: tid has room for the 4 bytes read.
         let n = unsafe { libc::read(fd, (&raw mut tid).cast(), 4) };
         if n == 4 {

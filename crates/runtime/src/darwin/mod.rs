@@ -35,6 +35,7 @@ use crate::profile::{Profile, ProfilePolicy, ProfileTable};
 use crate::vfs::Root;
 
 pub use syscall::set_strace;
+pub use task::set_check_invariants;
 
 const STACK_SIZE: usize = 8 << 20;
 
@@ -363,6 +364,9 @@ pub fn run(
     env: &[String],
     opts: &Options,
 ) -> Result<std::convert::Infallible, String> {
+    if std::env::var_os("ANZU_CHECK_INVARIANTS").is_some_and(|v| v == "1") {
+        set_check_invariants(true);
+    }
     let translated = opts.translated;
     let root_dir = opts.root.unwrap_or(Path::new("/"));
     let root = Root::new(root_dir, translated.map(|t| t.join("elf")));
@@ -580,6 +584,7 @@ fn start_inner(
         // SAFETY: a plain TSD store.
         unsafe { libc::pthread_setspecific(translated::tp_key(), std::ptr::null()) };
     }
+    task::assert_in_host("program entry");
     // SAFETY: entry is the translated entry point, mapped above.
     unsafe { entry::anzu_enter(entry, st.sp, 0, sme.into()) }
 }

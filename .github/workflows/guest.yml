@@ -67,6 +67,7 @@ jobs:
             target/guest/efault
             target/guest/uffd
             target/guest/sysregs
+            target/guest/tpidr
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk
@@ -171,12 +172,24 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
+      - name: Run translated programs with invariant checks
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          ANZU_CHECK_INVARIANTS: "1"
+        run: tests/guest/check.sh target/debug/anzu target/guest
       - name: Run programs from the system image through linker64
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           chmod +x target/guest/sigwait target/guest/dynamic target/guest/exec target/guest/binderndk
           tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
+      - name: Run system image programs with invariant checks
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          ANZU_CHECK_INVARIANTS: "1"
+        run: tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
 
   # The guest programs with the SME thread pointer, on a self-hosted Mac
   # that has FEAT_SME; GitHub's runners do not.

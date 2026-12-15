@@ -17,7 +17,7 @@
 
 use std::arch::global_asm;
 
-use super::task::ANZU_TASK_KEY;
+use super::task::{ANZU_CHECK_INVARIANTS, ANZU_TASK_KEY, assert_in_host, invariant_fail};
 
 /// The registers of a guest at a system call, as the entry saves them.
 #[repr(C)]
@@ -90,9 +90,6 @@ global_asm!(
 \name:
     sub sp, sp, #800
     ANZU_SAVE_RESTORE stp
-    ANZU_TASK x9, x10
-    mov w10, #1
-    str w10, [x9]
     str x29, [sp, #232]
     mrs x9, nzcv
     stp x30, x9, [sp, #240]
@@ -100,22 +97,50 @@ global_asm!(
     mrs x10, fpcr
     stp x9, x10, [sp, #256]
     .if \sme
-    mrs x9, S3_3_C13_C0_5
-    msr S3_3_C13_C0_5, xzr
+    mrs x11, S3_3_C13_C0_5
     .else
-    mov x9, xzr
+    mov x11, xzr
     .endif
-    str x9, [sp, #272]
+    str x11, [sp, #272]
+    ANZU_TASK x9, x10
+    adrp x10, {check_flag}@PAGE
+    ldr w10, [x10, {check_flag}@PAGEOFF]
+    cbz w10, 1f
+    ldr w10, [x9]
+    cbnz w10, 9f
+1:
+    mov w10, #1
+    str w10, [x9]
+    .if \sme
+    .globl _anzu_syscall_entry_clear_tpidr2
+_anzu_syscall_entry_clear_tpidr2:
+    msr S3_3_C13_C0_5, xzr
+    .endif
     ANZU_VECTORS stp
     mov x0, sp
     bl {dispatch}
     ANZU_VECTORS ldp
-    ldr x9, [sp, #272]
-    .if \sme
-    msr S3_3_C13_C0_5, x9
-    .endif
+    ldr x11, [sp, #272]
     ANZU_TASK x9, x10
+    .if \sme
+    msr S3_3_C13_C0_5, x11
+    .globl _anzu_syscall_exit_clear_in_host
+_anzu_syscall_exit_clear_in_host:
     str wzr, [x9]
+    .else
+    str wzr, [x9]
+    .endif
+    adrp x10, {check_flag}@PAGE
+    ldr w10, [x10, {check_flag}@PAGEOFF]
+    cbz w10, 2f
+    ldr w10, [x9]
+    cbnz w10, 9f
+    .if \sme
+    mrs x10, S3_3_C13_C0_5
+    cmp x10, x11
+    b.ne 9f
+    .endif
+2:
     ldp x9, x10, [sp, #256]
     msr fpsr, x9
     msr fpcr, x10
@@ -125,6 +150,10 @@ global_asm!(
     ANZU_SAVE_RESTORE ldp
     add sp, sp, #800
     ret
+    // Mach-O has no relocation for a conditional branch to an external
+    // symbol, so the invariant checks above branch here instead.
+9:
+    b {asm_fail}
     .endm
 
     .text
@@ -137,10 +166,31 @@ global_asm!(
     .p2align 2
 _anzu_enter:
     ANZU_TASK x4, x5
-    str wzr, [x4]
+    adrp x6, {check_flag}@PAGE
+    ldr w6, [x6, {check_flag}@PAGEOFF]
+    cbz w6, 3f
+    ldr w5, [x4]
+    cbz w5, 9f
+    cbz x3, 3f
+    mrs x5, S3_3_C13_C0_5
+    cbnz x5, 9f
+3:
     cbz x3, 1f
     msr S3_3_C13_C0_5, x2
 1:
+    .globl _anzu_enter_clear_in_host
+_anzu_enter_clear_in_host:
+    str wzr, [x4]
+    adrp x6, {check_flag}@PAGE
+    ldr w6, [x6, {check_flag}@PAGEOFF]
+    cbz w6, 4f
+    ldr w5, [x4]
+    cbnz w5, 9f
+    cbz x3, 4f
+    mrs x5, S3_3_C13_C0_5
+    cmp x5, x2
+    b.ne 9f
+4:
     mov sp, x1
     mov x16, x0
     mov x0, xzr
@@ -174,6 +224,9 @@ _anzu_enter:
     mov x30, xzr
     msr nzcv, xzr
     br x16
+    // Invariant check failure (see ANZU_ENTRY).
+9:
+    b {asm_fail}
 
     // The runtime's SIGTRAP handler recognises this instruction and
     // resumes the context the runtime left for it (see signal.rs).
@@ -202,6 +255,8 @@ _anzu_restore_rt_sme:
 "#,
     dispatch = sym anzu_syscall_dispatch,
     task_key = sym ANZU_TASK_KEY,
+    check_flag = sym ANZU_CHECK_INVARIANTS,
+    asm_fail = sym anzu_asm_invariant_fail,
 );
 
 unsafe extern "C" {
@@ -211,9 +266,26 @@ unsafe extern "C" {
     pub fn anzu_switch_trap() -> !;
     pub fn anzu_restore_rt();
     pub fn anzu_restore_rt_sme();
+    fn anzu_syscall_entry_clear_tpidr2();
+    fn anzu_syscall_exit_clear_in_host();
+    fn anzu_enter_clear_in_host();
+}
+
+/// Whether `pc` is the single instruction between changing `in_host` and
+/// clearing or restoring `TPIDR2_EL0` in the SME entry/exit sequences.
+pub(super) fn is_tp_boundary_pc(pc: u64) -> bool {
+    pc == anzu_syscall_entry_clear_tpidr2 as *const () as u64
+        || pc == anzu_syscall_exit_clear_in_host as *const () as u64
+        || pc == anzu_enter_clear_in_host as *const () as u64
+}
+
+extern "C" fn anzu_asm_invariant_fail() -> ! {
+    invariant_fail("entry assembly", "in_host or TPIDR2_EL0 check failed");
 }
 
 /// Called by the system-call entry with the guest's registers.
 extern "C" fn anzu_syscall_dispatch(frame: &mut Frame) {
+    assert_in_host("syscall entry");
     super::signal::syscall(frame);
+    assert_in_host("syscall exit");
 }

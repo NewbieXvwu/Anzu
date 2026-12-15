@@ -426,6 +426,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     // Only guest threads have a task, and only they get signals. A fault in
     // another thread runs again under the default action.
     let Some(task) = task::current() else {
+        task::assert_non_guest_host("on_signal (no task)");
         if matches!(
             d,
             libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
@@ -436,8 +437,10 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         return;
     };
     if d == libc::SIGTRAP && mc.__ss.__pc == entry::anzu_switch_trap as *const () as u64 {
+        task::assert_in_host("anzu_switch_trap enter");
         // SAFETY: host code filled the switch target before trapping.
         let sw = unsafe { task.signals.switch.get() };
+        let sw_tp = sw.tp;
         if let Some((at, bytes)) = sw.frame.take() {
             // SAFETY: the frame goes below the guest stack pointer, in
             // guest stack memory nothing uses any more.
@@ -446,12 +449,62 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         to_mcontext(&sw.ctx, mc);
         if SME.load(Ordering::Relaxed) {
             // SAFETY: the SME path only runs where TPIDR2_EL0 is usable.
-            unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) sw.tp) };
+            unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) sw_tp) };
         }
         task.in_host.store(0, Ordering::SeqCst);
+        task::assert_in_guest("anzu_switch_trap exit", sw_tp);
         return;
     }
     let in_guest = task.in_host.load(Ordering::SeqCst) == 0;
+    let sme = SME.load(Ordering::Relaxed);
+    let boundary = !in_guest && sme && entry::is_tp_boundary_pc(mc.__ss.__pc);
+    let saved_tp = if in_guest {
+        let tp = if sme { task::swap_tpidr2(0) } else { 0 };
+        task.in_host.store(1, Ordering::SeqCst);
+        tp
+    } else if boundary {
+        task::swap_tpidr2(0)
+    } else {
+        0
+    };
+    task::assert_in_host("on_signal enter");
+    match handle_signal(d, info, uc, task, mc, in_guest) {
+        SignalOutcome::ReturnToGuest => {
+            task::assert_in_host("on_signal before return to guest");
+            if sme {
+                task::write_tpidr2(saved_tp);
+            }
+            task.in_host.store(0, Ordering::SeqCst);
+            task::assert_in_guest("on_signal return to guest", saved_tp);
+        }
+        SignalOutcome::StayInHost => {
+            if boundary {
+                task::write_tpidr2(saved_tp);
+            } else {
+                task::assert_in_host("on_signal stay in host");
+            }
+        }
+    }
+}
+
+enum SignalOutcome {
+    ReturnToGuest,
+    StayInHost,
+}
+
+fn handle_signal(
+    d: libc::c_int,
+    info: &libc::siginfo_t,
+    uc: *mut libc::c_void,
+    task: &task::Task,
+    mc: &mut libc::__darwin_mcontext64,
+    in_guest: bool,
+) -> SignalOutcome {
+    let stay_or_guest = if in_guest {
+        SignalOutcome::ReturnToGuest
+    } else {
+        SignalOutcome::StayInHost
+    };
     if d == WAKE && task.zap.load(Ordering::SeqCst) {
         // Another thread's execve ends this one. Guest code is left at
         // once, for the thread's host stack with every signal blocked;
@@ -463,10 +516,11 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             mc.__ss.__pc = zapped as *const () as u64;
             mc.__ss.__sp = task.exit_stack;
             mc.__ss.__lr = 0;
+            return SignalOutcome::StayInHost;
         } else {
             super::futex::signalled(task);
+            return SignalOutcome::StayInHost;
         }
-        return;
     }
     if d == WAKE && task::stop_requested(task) {
         // Another thread forks. Guest code waits here, on the alternate
@@ -479,20 +533,22 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             restore_mask(&old);
         } else {
             super::futex::signalled(task);
-            return;
+            return SignalOutcome::StayInHost;
         }
     }
     if d == WAKE {
         // Another thread queued a signal for this one: deliver it now in
         // guest code; in host code, the EINTR this caused is enough.
         if in_guest {
-            deliver_pending(mc, uc.cast());
+            return deliver_pending(mc, uc.cast());
         } else if deliverable_pending() {
             super::futex::signalled(task);
         }
-        return;
+        return SignalOutcome::StayInHost;
     }
-    let Some(s) = to_linux(d as u32) else { return };
+    let Some(s) = to_linux(d as u32) else {
+        return stay_or_guest;
+    };
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
     let fault = if synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS) {
         super::fault::guest_fault(info.si_addr as u64, mc.__es.__esr)
@@ -501,7 +557,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     };
     let (s, linfo) = match fault {
         Fault::Signal(i) => (u32::from_le_bytes(i[0..4].try_into().unwrap()), i),
-        Fault::Retry => return,
+        Fault::Retry => return stay_or_guest,
         Fault::Host => (s, linux_info(s, info)),
     };
     if synchronous {
@@ -509,7 +565,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         if !deliverable && in_guest && !task.process.is_first() {
             // A later process ends alone.
             default_action_in_handler(s, uc.cast());
-            return;
+            return SignalOutcome::StayInHost;
         }
         if !deliverable {
             // A fault in the runtime, or one the guest does not handle: let
@@ -525,7 +581,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
                     libc::raise(l as i32);
                 }
             }
-            return;
+            return stay_or_guest;
         }
         let ctx = from_mcontext(mc);
         let mask = thread().mask;
@@ -534,36 +590,39 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         // host's alternate stack.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
         to_mcontext(&handler, mc);
-        return;
+        return SignalOutcome::ReturnToGuest;
     }
     if thread().mask & bit(s) == 0 && ignored(s) {
         // Linux discards an ignored signal the thread does not block.
-        return;
+        return stay_or_guest;
     }
     // SAFETY: every host signal is blocked while this handler runs, and
     // host code reads the slot only with them blocked.
     unsafe { task.signals.info.get()[s as usize - 1] = linfo };
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
     if in_guest {
-        deliver_pending(mc, uc.cast());
-    } else if thread().mask & bit(s) == 0 || sigs().wanted.load(Ordering::SeqCst) & bit(s) != 0 {
-        super::futex::signalled(task);
+        deliver_pending(mc, uc.cast())
+    } else {
+        if thread().mask & bit(s) == 0 || sigs().wanted.load(Ordering::SeqCst) & bit(s) != 0 {
+            super::futex::signalled(task);
+        }
+        SignalOutcome::StayInHost
     }
 }
 
 /// In the host handler, with guest code interrupted at `mc` (of `uc`):
 /// delivers the next pending signal the mask lets through, if any.
-fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t) {
+fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t) -> SignalOutcome {
     let Some((s, linfo)) = take_pending() else {
-        return;
+        return SignalOutcome::ReturnToGuest;
     };
     let a = *actions().get(s);
     if !a.catches() {
         if a.handler == SIG_IGN || DEFAULT_IGNORED & bit(s) != 0 {
-            return;
+            return SignalOutcome::ReturnToGuest;
         }
         default_action_in_handler(s, uc);
-        return;
+        return SignalOutcome::StayInHost;
     }
     let ctx = from_mcontext(mc);
     let mask = thread().mask;
@@ -572,6 +631,7 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t
     // host's alternate stack.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
     to_mcontext(&handler, mc);
+    SignalOutcome::ReturnToGuest
 }
 
 /// The host signal that tells a thread another one queued a signal for
@@ -1096,6 +1156,7 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
 }
 
 extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
+    task::assert_non_guest_host("thread_start enter");
     // SAFETY: spawn_thread passed a boxed Start.
     let s = unsafe { Box::from_raw(p.cast::<Start>()) };
     if let Err(e) =
@@ -1108,6 +1169,7 @@ extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
     thread().mask = s.mask;
     unblock_for_thread();
     set_tp_slot(s.tp);
+    task::assert_in_host("thread_start before switch_to");
     let Start { ctx, tp, .. } = *s;
     switch_to(ctx, tp, None)
 }
@@ -1206,6 +1268,7 @@ pub(super) fn spawn_program(
 }
 
 extern "C" fn program_start(p: *mut libc::c_void) -> *mut libc::c_void {
+    task::assert_non_guest_host("program_start enter");
     // SAFETY: spawn_program passed a boxed ProgramStart.
     let s = unsafe { Box::from_raw(p.cast::<ProgramStart>()) };
     if let Err(e) = task::start(s.pid, 0, s.process.clone()).and_then(|()| host_altstack()) {
@@ -1217,6 +1280,7 @@ extern "C" fn program_start(p: *mut libc::c_void) -> *mut libc::c_void {
     unblock_for_thread();
     let argv: Vec<&[u8]> = s.argv.iter().map(|a| a.as_bytes()).collect();
     let envp: Vec<&[u8]> = s.envp.iter().map(|e| e.as_bytes()).collect();
+    task::assert_in_host("program_start before start");
     let Err(e) = super::start(&s.program, &argv, &envp);
     eprintln!("anzu: execve {}: {e}", s.program);
     drop(argv);
@@ -1259,10 +1323,7 @@ fn on_host_stack(f: extern "C" fn(i32) -> !, arg: i32) -> ! {
 /// Where the host handler sends a thread whose process a signal's default
 /// action ends, with the Linux signal in `s`.
 extern "C" fn killed(s: i32) -> ! {
-    if SME.load(Ordering::Relaxed) {
-        // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
-        unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
-    }
+    task::assert_in_host("killed");
     group_end(s)
 }
 
@@ -1289,10 +1350,7 @@ pub(super) fn sme() -> bool {
 /// Where a thread in guest code goes when another thread's `execve` ends
 /// it: on its host stack, with every host signal blocked.
 extern "C" fn zapped() -> ! {
-    if SME.load(Ordering::Relaxed) {
-        // SAFETY: host code runs with TPIDR2_EL0 zero, as after the entry.
-        unsafe { std::arch::asm!("msr S3_3_C13_C0_5, xzr") };
-    }
+    task::assert_in_host("zapped");
     end_thread(0)
 }
 
@@ -1300,11 +1358,13 @@ extern "C" fn zapped() -> ! {
 /// may reuse its stack as soon as `clear_tid` reads zero. A fork child
 /// on its parent's thread gives the thread back.
 extern "C" fn end_thread(status: i32) -> ! {
+    task::assert_in_host("end_thread enter");
     if super::fork::borrowed() {
         super::fork::child_ends(status);
     }
     task::exit(status);
     task::release();
+    task::assert_non_guest_host("end_thread after release");
     // SAFETY: queries and removes this thread's alternate stack, which the
     // runtime mapped and nothing uses once signals are blocked.
     unsafe {
@@ -1350,6 +1410,7 @@ pub(super) fn park() -> bool {
 }
 
 extern "C" fn park_on_host_stack(task: u64) -> u64 {
+    task::assert_in_host("park_on_host_stack");
     // SAFETY: park passes the calling thread's task.
     u64::from(task::wait_while_stopped(unsafe {
         &*(task as *const task::Task)
@@ -1398,6 +1459,7 @@ pub(super) fn exec(then: Box<dyn FnOnce(libc::sigset_t) -> !>) -> ! {
 type ExecThen = (Box<dyn FnOnce(libc::sigset_t) -> !>, libc::sigset_t);
 
 extern "C" fn exec_on_host_stack(arg: *mut ExecThen) -> ! {
+    task::assert_in_host("exec_on_host_stack");
     // SAFETY: `exec` leaked this box for us.
     let (then, old) = *unsafe { Box::from_raw(arg) };
     then(old)

@@ -192,9 +192,11 @@ pub(super) fn fork(frame: &Frame, flags: u64, a: [u64; 6]) -> i64 {
         child_tid: a[4],
         exit_stack: me.exit_stack,
     }));
+    task::assert_in_host("fork before save");
     // SAFETY: child_starts takes the borrow and never returns; the parent
     // comes back here through anzu_fork_resume with its stack as it was.
     let r = unsafe { anzu_fork_save(&raw mut (*b).buf, child_starts, b.cast()) };
+    task::assert_in_host("fork parent resume");
     signal::restore_mask(&mask);
     if flags & CLONE_PARENT_SETTID != 0 {
         // SAFETY: a guest pointer the caller passed for this flag.
@@ -206,6 +208,7 @@ pub(super) fn fork(frame: &Frame, flags: u64, a: [u64; 6]) -> i64 {
 /// The child's side of [`fork`], below the parent's saved frames, with
 /// every host signal blocked.
 extern "C" fn child_starts(b: *mut libc::c_void) -> ! {
+    task::assert_in_host("fork child_starts");
     // SAFETY: fork leaked the borrow for us.
     let mut b = unsafe { Box::from_raw(b.cast::<Borrow>()) };
     let sp = b.buf.0[SP];
@@ -246,6 +249,7 @@ extern "C" fn child_starts(b: *mut libc::c_void) -> ! {
     let (ctx, tp, mask) = (b.ctx, b.tp, b.mask);
     *child.borrow.lock().unwrap() = Some(b);
     drop(child);
+    task::assert_in_host("fork child before resume");
     signal::restore_mask(&mask);
     signal::resume(ctx, tp)
 }
@@ -380,6 +384,7 @@ fn take() -> (Arc<Process>, Box<Borrow>) {
 /// Ends the calling fork child with Linux wait status `status` and resumes
 /// its parent. Runs on the host stack with every host signal blocked.
 pub(super) fn child_ends(status: i32) -> ! {
+    task::assert_in_host("fork child_ends");
     let tid = task::this().tid();
     let (child, b) = take();
     child.remove_thread(tid);
@@ -392,6 +397,7 @@ pub(super) fn child_ends(status: i32) -> ! {
 /// thread of its own, and the parent resumes. Runs on the host stack with
 /// every host signal blocked.
 pub(super) fn child_execs(program: String, argv: Vec<CString>, envp: Vec<CString>) -> ! {
+    task::assert_in_host("fork child_execs");
     let t = task::this();
     let (tid, mask) = (t.tid(), signal::mask_of(t));
     let (child, b) = take();
@@ -471,6 +477,7 @@ fn finish(b: Box<Borrow>, child: Arc<Process>, status: Option<i32>) -> ! {
     // SAFETY: the parent's task, suspended in fork; the child's task is
     // out of every thread table and unused from here.
     unsafe { task::reinstate(b.parent_task as *mut Task) };
+    task::assert_in_host("fork finish reinstate");
     signal::set_tp_slot(b.tp_slot);
     signal::reinstall_all();
     let buf = b.buf;
