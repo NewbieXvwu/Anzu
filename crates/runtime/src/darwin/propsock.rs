@@ -385,25 +385,7 @@ pub(super) fn vectored(f: &File, iov: u64, iovcnt: u64, offset: Option<i64>, rea
     if f.object.is_some() {
         return -EINVAL;
     }
-    let mut total: i64 = 0;
-    let mut cur_off = offset;
-    for (base, len) in vecs {
-        if len == 0 {
-            continue;
-        }
-        let n = files::transfer(f, base, len as u64, cur_off, read);
-        if n < 0 {
-            return if total > 0 { total } else { n };
-        }
-        total += n;
-        if let Some(off) = &mut cur_off {
-            *off += n;
-        }
-        if (n as usize) < len {
-            break;
-        }
-    }
-    total
+    files::transferv(f, &vecs, offset, read)
 }
 
 /// `socket(domain, type, protocol)`. Only `AF_UNIX` stream sockets exist;

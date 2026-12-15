@@ -267,6 +267,56 @@ pub fn transfer(file: &File, addr: u64, len: u64, offset: Option<i64>, read: boo
     super::syscall::ret(n as i64)
 }
 
+/// Vectored host transfer (`readv`, `writev`, `preadv`, `pwritev`): one
+/// host call over the accessible prefix of the guest vector, so blocking,
+/// short reads and pipe atomicity are those of one operation. A vector whose
+/// first nonempty iovec is inaccessible fails with `EFAULT`; one that faults
+/// later acts on the prefix before the fault.
+pub fn transferv(file: &File, vecs: &[(u64, usize)], offset: Option<i64>, read: bool) -> i64 {
+    let mut iovecs = Vec::with_capacity(vecs.len());
+    for &(base, len) in vecs {
+        if len == 0 {
+            continue;
+        }
+        match guest::io_len(base, len as u64, read) {
+            Ok(n) => {
+                iovecs.push(libc::iovec {
+                    iov_base: base as *mut libc::c_void,
+                    iov_len: n,
+                });
+                if n < len {
+                    break;
+                }
+            }
+            Err(e) => {
+                if iovecs.is_empty() {
+                    return -e;
+                }
+                break;
+            }
+        }
+    }
+    if iovecs.is_empty() {
+        return 0;
+    }
+    let fd = file.fd();
+    // SAFETY: the host kernel performs the copy during the call, including
+    // a fresh access check if a guest thread changed a mapping since io_len.
+    let n = unsafe {
+        match (read, offset) {
+            (true, None) => libc::readv(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int),
+            (false, None) => libc::writev(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int),
+            (true, Some(off)) => {
+                libc::preadv(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int, off)
+            }
+            (false, Some(off)) => {
+                libc::pwritev(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int, off)
+            }
+        }
+    };
+    super::syscall::ret(n as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
