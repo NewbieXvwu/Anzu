@@ -703,7 +703,9 @@ unsafe fn host_cas_u128(ptr: *mut u128, expected: u128, new: u128, _order: MemOr
     let status: u32;
     // SAFETY: caller guarantees `ptr` is valid, writable and 16-byte aligned.
     // `ldaxp`/`stlxp` is Armv8.0-A baseline and provides acquire+release
-    // semantics.
+    // semantics. A pair-exclusive load alone may tear. On mismatch,
+    // validate the observed halves with a same-value store-exclusive
+    // before returning them, retrying if the reservation was lost.
     unsafe {
         core::arch::asm!(
             "2:",
@@ -715,7 +717,8 @@ unsafe fn host_cas_u128(ptr: *mut u128, expected: u128, new: u128, _order: MemOr
             "cbnz {status:w}, 2b",
             "b 4f",
             "3:",
-            "clrex",
+            "stlxp {status:w}, {cur_lo}, {cur_hi}, [{ptr}]",
+            "cbnz {status:w}, 2b",
             "4:",
             ptr = in(reg) ptr,
             exp_lo = in(reg) exp_lo,
@@ -741,12 +744,15 @@ unsafe fn host_load_u128(ptr: *mut u128, _order: MemOrder) -> u128 {
     let lo: u64;
     let hi: u64;
     // SAFETY: caller guarantees `ptr` is valid and 16-byte aligned.
-    // `ldaxp` + `clrex` never writes to memory (safe on read-only pages) and
-    // is single-copy atomic on Armv8.4+ LSE2 hosts (all Apple Silicon).
+    // FEAT_LSE2 (Apple Silicon) guarantees a single-copy atomic aligned
+    // LDP of two X registers. Unlike validating LDAXP with STXP, this
+    // also works on read-only pages. Fence both sides so an earlier STLR
+    // cannot pass this load when it stands in for an RCsc acquire.
     unsafe {
         core::arch::asm!(
-            "ldaxp {lo}, {hi}, [{ptr}]",
-            "clrex",
+            "dmb ish",
+            "ldp {lo}, {hi}, [{ptr}]",
+            "dmb ish",
             ptr = in(reg) ptr,
             lo = out(reg) lo,
             hi = out(reg) hi,

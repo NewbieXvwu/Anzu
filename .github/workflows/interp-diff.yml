@@ -11,6 +11,7 @@ on:
       - crates/interp/**
       - .github/workflows/interp-diff.yml
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - crates/interp/**
       - .github/workflows/interp-diff.yml
@@ -27,16 +28,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # macOS 15 on GitHub's runners, and the macOS 26 runner docs/ci.md names.
+  # Draft pull requests skip it.
   diff:
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-26' && vars.ANZU_MAC_RUNNER != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","anzu-mac"]') || matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-target
       - name: Run differential test against host CPU
         run: cargo test -p anzu-interp --test aarch64_diff -- --nocapture

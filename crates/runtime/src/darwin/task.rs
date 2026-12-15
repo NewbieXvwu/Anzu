@@ -240,7 +240,7 @@ pub(super) fn find_process(pid: i32) -> Option<Arc<Process>> {
 }
 
 /// Every live guest process.
-fn all_processes() -> Vec<Arc<Process>> {
+pub(super) fn all_processes() -> Vec<Arc<Process>> {
     let mut all: Vec<Arc<Process>> = PROCESSES
         .lock()
         .unwrap()
