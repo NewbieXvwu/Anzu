@@ -770,6 +770,8 @@ impl Pollable for NetlinkSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
 
     use anzu_abi::uapi::NETLINK_AUDIT;
@@ -1066,5 +1068,249 @@ mod tests {
         assert_eq!(&buf[..r.len], b"hello-nl");
         assert_eq!(r.sender.nl_pid, 0);
         assert_eq!(ep.wait(&mut evs, Some(Duration::ZERO), None).unwrap(), 0);
+    }
+
+    const RCVBUF: u32 = 256;
+    const RECORD_LEN: usize = 120;
+    const TERMINAL_LEN: usize = 20;
+    const DRAIN_DEADLINE: Duration = Duration::from_secs(3);
+
+    /// One ordered record of a multipart reply.
+    fn record(index: u8) -> Vec<u8> {
+        let mut bytes = vec![b'r'; RECORD_LEN];
+        bytes[0] = b'R';
+        bytes[1] = index;
+        bytes
+    }
+
+    /// The terminal datagram a dump consumer waits for (its `NLMSG_DONE`).
+    fn terminal() -> Vec<u8> {
+        let mut bytes = vec![0u8; TERMINAL_LEN];
+        bytes[..4].copy_from_slice(b"DONE");
+        bytes
+    }
+
+    /// A datagram queued before the request, to prefill the receive buffer.
+    fn prefill(index: u8) -> Vec<u8> {
+        let mut bytes = vec![b'p'; RECORD_LEN];
+        bytes[0] = b'P';
+        bytes[1] = index;
+        bytes
+    }
+
+    /// Three ordered records and a terminal datagram. Each datagram fits the
+    /// 256-byte receive buffer on its own, but all four (380 bytes) exceed it,
+    /// so the tail cannot be queued until the reader drains earlier datagrams.
+    fn multipart_replies() -> Vec<Vec<u8>> {
+        vec![record(0), record(1), record(2), terminal()]
+    }
+
+    /// A port-zero handler that answers every request with a multipart reply.
+    struct MultipartProto;
+
+    impl NetlinkProtocol for MultipartProto {
+        fn handle_unicast(&self, _sender_pid: u32, _payload: &[u8]) -> Result<Vec<Vec<u8>>, i64> {
+            Ok(multipart_replies())
+        }
+    }
+
+    fn multipart_fixture(no_enobufs: bool) -> (Arc<NetlinkHub>, NetlinkSocket) {
+        let hub = NetlinkHub::new();
+        hub.register_protocol(0 /* NETLINK_ROUTE */, Arc::new(MultipartProto));
+        let sock = hub.socket(SOCK_DGRAM, 0).unwrap();
+        sock.bind(nl_addr(0, 0), 0x306).unwrap();
+        sock.setsockopt_u32(SOL_SOCKET, SO_RCVBUF, RCVBUF).unwrap();
+        sock.setsockopt_u32(SOL_NETLINK, NETLINK_NO_ENOBUFS, u32::from(no_enobufs))
+            .unwrap();
+        assert_eq!(
+            sock.getsockopt_u32(SOL_NETLINK, NETLINK_NO_ENOBUFS),
+            Ok(u32::from(no_enobufs))
+        );
+        (hub, sock)
+    }
+
+    fn read_datagram(
+        sock: &NetlinkSocket,
+        waiter: &Arc<Waiter>,
+        buf: &mut [u8],
+        flags: u32,
+    ) -> Result<Vec<u8>, i64> {
+        let msg = sock.recvmsg(buf, flags, Some(waiter))?;
+        assert_eq!(
+            msg.flags & MSG_TRUNC,
+            0,
+            "test buffer is smaller than a datagram"
+        );
+        Ok(buf[..msg.len].to_vec())
+    }
+
+    fn receive_next(
+        sock: &NetlinkSocket,
+        waiter: &Arc<Waiter>,
+        buf: &mut [u8],
+        peek: bool,
+    ) -> Result<Vec<u8>, i64> {
+        if !peek {
+            return read_datagram(sock, waiter, buf, 0);
+        }
+        let peeked = read_datagram(sock, waiter, buf, MSG_PEEK)?;
+        let consumed = read_datagram(sock, waiter, buf, 0)?;
+        assert_eq!(
+            peeked, consumed,
+            "MSG_PEEK must neither consume nor change the datagram"
+        );
+        Ok(consumed)
+    }
+
+    #[derive(Debug)]
+    enum DrainOutcome {
+        Terminal,
+        Error(i64),
+        Deadline,
+    }
+
+    /// Reads datagrams with a blocking reader and a watchdog deadline. Stops at
+    /// the terminal datagram, at the first receive error, or when the deadline
+    /// interrupts the blocked read.
+    fn drain_with_deadline(
+        sock: &NetlinkSocket,
+        peek: bool,
+        deadline: Duration,
+    ) -> (Vec<Vec<u8>>, DrainOutcome) {
+        let waiter = Arc::new(Waiter::new());
+        let interrupter = waiter.interrupter();
+        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+        let watchdog = thread::spawn(move || {
+            if cancel_rx.recv_timeout(deadline).is_err() {
+                interrupter.interrupt();
+                true
+            } else {
+                false
+            }
+        });
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 512];
+        let mut outcome = loop {
+            match receive_next(sock, &waiter, &mut buf, peek) {
+                Ok(bytes) => {
+                    let done = bytes == terminal();
+                    received.push(bytes);
+                    if done {
+                        break DrainOutcome::Terminal;
+                    }
+                }
+                Err(err) => break DrainOutcome::Error(err),
+            }
+        };
+        let _ = cancel_tx.send(());
+        let timed_out = watchdog.join().unwrap();
+        if timed_out && matches!(outcome, DrainOutcome::Error(EINTR)) {
+            outcome = DrainOutcome::Deadline;
+        }
+        (received, outcome)
+    }
+
+    fn run_multipart_case(no_enobufs: bool, prefill_queue: bool, peek: bool) {
+        let (hub, sock) = multipart_fixture(no_enobufs);
+        let mut expected = Vec::new();
+        if prefill_queue {
+            sock.setsockopt_u32(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, 1)
+                .unwrap();
+            for index in 0..2u8 {
+                let message = prefill(index);
+                assert_eq!(hub.broadcast(0, 1, &message, 0, KERNEL_UCRED), 1);
+                expected.push(message);
+            }
+        }
+
+        let request = b"dump";
+        let sent = sock.sendmsg(Some(nl_addr(0, 0)), request, 0x306, KERNEL_UCRED);
+        let sent = match sent {
+            Ok(len) => len,
+            Err(err) => {
+                // A request may also fail visibly instead of completing.
+                assert_eq!(
+                    err, ENOBUFS,
+                    "sendmsg failed with {err} instead of accepting the request \
+                     (no_enobufs={no_enobufs}, prefill={prefill_queue}, peek={peek})"
+                );
+                return;
+            }
+        };
+        assert_eq!(sent, request.len());
+        expected.extend(multipart_replies());
+
+        let (received, outcome) = drain_with_deadline(&sock, peek, DRAIN_DEADLINE);
+        let allow_visible_failure = !no_enobufs;
+        match outcome {
+            DrainOutcome::Terminal => {
+                assert_eq!(
+                    received, expected,
+                    "multipart replies must arrive in order, exactly once \
+                     (no_enobufs={no_enobufs}, prefill={prefill_queue}, peek={peek})"
+                );
+                let mut buf = [0u8; 512];
+                assert_eq!(
+                    sock.recvmsg(&mut buf, MSG_DONTWAIT, None).err(),
+                    Some(EAGAIN),
+                    "a reply datagram was delivered more than once"
+                );
+            }
+            DrainOutcome::Error(err) => {
+                assert!(
+                    allow_visible_failure && err == ENOBUFS,
+                    "drain failed with {err} after {} of {} datagrams \
+                     (no_enobufs={no_enobufs}, prefill={prefill_queue}, peek={peek})",
+                    received.len(),
+                    expected.len()
+                );
+            }
+            DrainOutcome::Deadline => {
+                panic!(
+                    "timed out after {DRAIN_DEADLINE:?} with {} of {} datagrams; \
+                     the terminal datagram was never reported \
+                     (no_enobufs={no_enobufs}, prefill={prefill_queue}, peek={peek})",
+                    received.len(),
+                    expected.len()
+                );
+            }
+        }
+    }
+
+    /// A port-zero handler returning ordered records plus a terminal datagram
+    /// can fill the receive buffer. With `NETLINK_NO_ENOBUFS` there is no
+    /// overflow error to report, so the reader must receive every datagram in
+    /// order as it drains the queue. With overflow notifications enabled,
+    /// ordered completion or a visible `ENOBUFS` failure is acceptable.
+    #[test]
+    fn unicast_multipart_replies_drain_in_order_under_receive_pressure() {
+        run_multipart_case(true, false, false);
+    }
+
+    /// Overflow notifications enabled: either all replies arrive in order or
+    /// the reader sees an explicit `ENOBUFS`.
+    #[test]
+    fn unicast_multipart_replies_complete_or_fail_visibly_with_notifications() {
+        run_multipart_case(false, false, false);
+    }
+
+    /// A queue prefilled with earlier datagrams delivers them before the
+    /// request's replies, without losing the reply tail.
+    #[test]
+    fn unicast_multipart_replies_drain_in_order_after_prefilled_queue() {
+        run_multipart_case(true, true, false);
+    }
+
+    /// `MSG_PEEK` must not consume or duplicate datagrams while draining.
+    #[test]
+    fn unicast_multipart_replies_drain_in_order_with_msg_peek() {
+        run_multipart_case(true, false, true);
+    }
+
+    /// Overflow notifications, a prefilled queue and `MSG_PEEK` together.
+    #[test]
+    fn unicast_multipart_replies_drain_with_notifications_prefill_and_peek() {
+        run_multipart_case(false, true, true);
     }
 }
