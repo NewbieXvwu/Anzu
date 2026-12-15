@@ -23,35 +23,36 @@ fn copy_pages(
 }
 
 #[derive(Debug, PartialEq)]
-enum PathError {
+enum StringError {
     Fault,
     TooLong,
 }
 
-fn path_bytes(
+/// The bytes before the NUL of a string at `base` that has one within its
+/// first `max` bytes.
+fn string_bytes(
     base: u64,
+    max: usize,
     page: usize,
     mut read: impl FnMut(u64, &mut [u8]) -> bool,
-) -> Result<Vec<u8>, PathError> {
-    const PATH_MAX: usize = 4096;
-    let mut buf = vec![0; PATH_MAX];
-    let mut end = None;
-    let copied = copy_pages(base, PATH_MAX, page, |addr, range| {
-        let start = range.start;
-        let part = &mut buf[range];
+) -> Result<Vec<u8>, StringError> {
+    let mut chunk = vec![0; page.min(max)];
+    let mut out = Vec::new();
+    let mut ended = false;
+    let copied = copy_pages(base, max, page, |addr, range| {
+        let part = &mut chunk[..range.len()];
         if !read(addr, part) {
             return false;
         }
-        end = part.iter().position(|&b| b == 0).map(|n| start + n);
-        end.is_none()
+        let n = part.iter().position(|&b| b == 0);
+        out.extend_from_slice(&part[..n.unwrap_or(part.len())]);
+        ended = n.is_some();
+        !ended
     });
-    match end {
-        Some(n) => {
-            buf.truncate(n);
-            Ok(buf)
-        }
-        None if copied == PATH_MAX => Err(PathError::TooLong),
-        None => Err(PathError::Fault),
+    match ended {
+        true => Ok(out),
+        false if copied == max => Err(StringError::TooLong),
+        false => Err(StringError::Fault),
     }
 }
 
@@ -60,7 +61,7 @@ pub use darwin::*;
 
 #[cfg(target_vendor = "apple")]
 mod darwin {
-    use super::{PathError, copy_pages, path_bytes};
+    use super::{StringError, copy_pages, string_bytes};
     use anzu_abi::errno::{EFAULT, ENAMETOOLONG};
     use mach2::traps::mach_task_self;
     use mach2::vm::{mach_vm_read_overwrite, mach_vm_region, mach_vm_write};
@@ -86,12 +87,21 @@ mod darwin {
         kr == 0 && got == dst.len() as u64
     }
 
+    /// A path, as Linux's `getname()` copies one: `EFAULT` for a fault
+    /// before its NUL, `ENAMETOOLONG` for none within `PATH_MAX` bytes.
     pub fn path(addr: u64) -> Result<String, i64> {
-        let bytes = path_bytes(addr, PAGE, read_page).map_err(|e| match e {
-            PathError::Fault => EFAULT,
-            PathError::TooLong => ENAMETOOLONG,
-        })?;
+        const PATH_MAX: usize = 4096;
+        let bytes = c_string(addr, PATH_MAX, ENAMETOOLONG)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The bytes of a NUL-terminated string with its NUL within `max`
+    /// bytes: `EFAULT` for a fault before the NUL, `too_long` for none.
+    pub fn c_string(addr: u64, max: usize, too_long: i64) -> Result<Vec<u8>, i64> {
+        string_bytes(addr, max, PAGE, read_page).map_err(|e| match e {
+            StringError::Fault => EFAULT,
+            StringError::TooLong => too_long,
+        })
     }
 
     pub fn read(addr: u64, dst: &mut [u8]) -> usize {
@@ -204,6 +214,19 @@ mod tests {
     }
 
     #[test]
+    fn string_spans_pages_up_to_its_limit() {
+        let mut mem = [0u8; 64];
+        mem[..20].copy_from_slice(b"0123456789abcdefghij");
+        let read = |a: u64, dst: &mut [u8]| {
+            dst.copy_from_slice(&mem[a as usize..a as usize + dst.len()]);
+            true
+        };
+        let want = b"3456789abcdefghij".to_vec();
+        assert_eq!(string_bytes(3, 18, 8, read), Ok(want));
+        assert_eq!(string_bytes(3, 17, 8, read), Err(StringError::TooLong));
+    }
+
+    #[test]
     fn stop_at_nul_or_fault_or_limit() {
         let mut calls = 0;
         let mut read = |_: u64, dst: &mut [u8]| {
@@ -211,21 +234,21 @@ mod tests {
             dst.copy_from_slice(b"ab\0");
             true
         };
-        assert_eq!(path_bytes(13, 16, &mut read), Ok(b"ab".to_vec()));
+        assert_eq!(string_bytes(13, 4096, 16, &mut read), Ok(b"ab".to_vec()));
         assert_eq!(calls, 1);
         assert_eq!(
-            path_bytes(15, 16, |a, dst| {
+            string_bytes(15, 4096, 16, |a, dst| {
                 dst.fill(1);
                 a < 16
             }),
-            Err(PathError::Fault)
+            Err(StringError::Fault)
         );
         assert_eq!(
-            path_bytes(0, 16, |_, dst| {
+            string_bytes(0, 4096, 16, |_, dst| {
                 dst.fill(1);
                 true
             }),
-            Err(PathError::TooLong)
+            Err(StringError::TooLong)
         );
     }
 }

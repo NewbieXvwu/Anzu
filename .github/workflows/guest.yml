@@ -65,6 +65,7 @@ jobs:
             target/guest/memory
             target/guest/faults
             target/guest/efault
+            target/guest/faultargs
             target/guest/uffd
             target/guest/sysregs
             target/guest/dynamic

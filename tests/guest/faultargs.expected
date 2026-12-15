@@ -1,0 +1,81 @@
+execve path: ok
+execve argv array: ok
+execve argv string: ok
+execve argv split string: ok
+execve argv split array: ok
+execve envp array: ok
+execve envp string: ok
+execve envp split array: ok
+execveat argv array: ok
+execveat envp string: ok
+execve good arguments: ok
+execve leaves the process unchanged: ok
+setgroups one group: ok
+getgroups zero size ignores bad list: ok
+getgroups bad list: ok
+getgroups bad list with extra room: ok
+setgroups bad list: ok
+setgroups two groups: ok
+getgroups bad split list: ok
+setgroups bad split list: ok
+setgroups restores one group: ok
+setgroups empty list ignores bad list: ok
+setgroups restores: ok
+getresuid bad first: ok
+getresuid bad second: ok
+getresuid bad third: ok
+getresuid bad null: ok
+getresuid good after faults: ok
+getresgid bad first: ok
+getresgid bad second: ok
+getresgid bad third: ok
+getresgid bad null: ok
+getresgid good after faults: ok
+FUTEX_WAIT_PRIVATE bad uaddr: ok
+FUTEX_WAIT_PRIVATE bad timeout: ok
+FUTEX_WAIT_PRIVATE bad uaddr and timeout: ok
+FUTEX_WAIT_PRIVATE split timeout: ok
+FUTEX_WAIT_PRIVATE misaligned bad uaddr: ok
+FUTEX_WAIT bad uaddr: ok
+FUTEX_WAIT_BITSET_PRIVATE bad uaddr: ok
+FUTEX_WAIT_BITSET_PRIVATE bad timeout: ok
+FUTEX_WAIT_BITSET_PRIVATE bad uaddr and timeout: ok
+FUTEX_WAIT_BITSET_PRIVATE zero bitset and bad uaddr: ok
+FUTEX_WAIT_BITSET_PRIVATE zero bitset and bad timeout: ok
+FUTEX_WAKE_PRIVATE bad uaddr: ok
+FUTEX_WAKE bad uaddr: ok
+FUTEX_WAKE_BITSET_PRIVATE bad uaddr: ok
+FUTEX_WAKE_BITSET bad uaddr: ok
+FUTEX_WAKE_OP_PRIVATE bad uaddr2: ok
+FUTEX_WAKE_OP_PRIVATE bad uaddr: ok
+FUTEX_WAKE_OP shared bad uaddr: ok
+FUTEX_WAKE_OP shared bad uaddr2: ok
+FUTEX_CMP_REQUEUE_PRIVATE bad uaddr: ok
+FUTEX_CMP_REQUEUE_PRIVATE bad uaddr2: ok
+FUTEX_CMP_REQUEUE shared bad uaddr2: ok
+FUTEX_REQUEUE shared negative nr_requeue and bad uaddr: ok
+FUTEX_CMP_REQUEUE_PRIVATE negative nr_wake and bad uaddr2: ok
+FUTEX_CMP_REQUEUE_PRIVATE negative nr_requeue and null uaddr: ok
+FUTEX_REQUEUE_PRIVATE bad uaddr: ok
+FUTEX_REQUEUE_PRIVATE bad uaddr2: ok
+FUTEX_REQUEUE bad uaddr: ok
+FUTEX_REQUEUE bad uaddr2: ok
+FUTEX_WAIT_PRIVATE read-only mismatch: ok
+FUTEX_WAIT_PRIVATE read-only timeout: ok
+FUTEX_WAKE_PRIVATE read-only: ok
+FUTEX_CMP_REQUEUE_PRIVATE read-only: ok
+FUTEX_WAIT shared read-only anon: ok
+FUTEX_WAIT_BITSET shared read-only anon: ok
+FUTEX_WAKE shared read-only anon: ok
+FUTEX_WAKE_BITSET shared read-only anon: ok
+FUTEX_WAKE_OP_PRIVATE read-only anon uaddr2: ok
+FUTEX_WAKE_OP shared read-only anon uaddr: ok
+FUTEX_REQUEUE shared read-only anon: ok
+FUTEX_WAIT shared read-only file: ok
+FUTEX_WAIT_BITSET shared read-only file: ok
+FUTEX_WAKE shared read-only file: ok
+FUTEX_WAKE_BITSET shared read-only file: ok
+FUTEX_WAKE_OP shared read-only file bad uaddr2: ok
+FUTEX_CMP_REQUEUE shared read-only file bad uaddr2: ok
+FUTEX_CMP_REQUEUE shared read-only file: ok
+FUTEX_CMP_REQUEUE shared read-only file mismatch: ok

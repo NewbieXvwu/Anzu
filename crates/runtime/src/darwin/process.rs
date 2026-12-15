@@ -4,7 +4,7 @@
 //! reports children the way Linux would, and a guest thread is a host
 //! thread.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::MutexGuard;
 
@@ -12,6 +12,7 @@ use anzu_abi::errno::*;
 use anzu_abi::uapi::{P_ALL, P_PID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED};
 
 use super::entry::Frame;
+use super::files::guest;
 use super::{files, fs, signal, task, translated};
 
 // linux/sched.h
@@ -81,28 +82,39 @@ fn thread(frame: &Frame, flags: u64, a: [u64; 6]) -> i64 {
     }
 }
 
-fn guest_str(p: u64) -> Result<CString, i64> {
-    if p == 0 {
-        return Err(EFAULT);
-    }
-    // SAFETY: the guest passed a NUL-terminated string.
-    Ok(unsafe { CStr::from_ptr(p as *const libc::c_char) }.to_owned())
-}
-
-fn guest_strings(mut p: u64) -> Result<Vec<CString>, i64> {
+/// The pointers in a NULL-terminated guest array, as Linux's `count()` in
+/// `fs/exec.c` reads `argv` and `envp`: `EFAULT` for a pointer it cannot
+/// read. A null array is empty.
+fn guest_pointers(mut p: u64) -> Result<Vec<u64>, i64> {
     let mut v = Vec::new();
     if p == 0 {
         return Ok(v);
     }
     loop {
-        // SAFETY: the guest passed a NULL-terminated array of pointers.
-        let s = unsafe { *(p as *const u64) };
-        if s == 0 {
-            return Ok(v);
+        let mut w = [0; 8];
+        if guest::read(p, &mut w) != w.len() {
+            return Err(EFAULT);
         }
-        v.push(guest_str(s)?);
-        p += 8;
+        match u64::from_le_bytes(w) {
+            0 => return Ok(v),
+            s => v.push(s),
+        }
+        p = p.checked_add(8).ok_or(EFAULT)?;
     }
+}
+
+/// The strings the pointers name, as Linux's `copy_strings()` copies them:
+/// `EFAULT` for a fault before a string's NUL, `E2BIG` for a string longer
+/// than `MAX_ARG_STRLEN`, 32 pages.
+fn guest_strings(pointers: &[u64]) -> Result<Vec<CString>, i64> {
+    const MAX_ARG_STRLEN: usize = 32 * super::vm::PAGE as usize;
+    pointers
+        .iter()
+        .map(|&s| {
+            let bytes = guest::c_string(s, MAX_ARG_STRLEN, E2BIG)?;
+            CString::new(bytes).map_err(|_| EFAULT)
+        })
+        .collect()
 }
 
 /// execve(2): lookup and execute permission precede format detection,
@@ -178,8 +190,8 @@ pub(super) fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u64) 
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return -EINVAL;
     }
-    let p = match guest_str(path) {
-        Ok(p) => p.to_string_lossy().into_owned(),
+    let p = match guest::path(path) {
+        Ok(p) => p,
         Err(e) => return -e,
     };
     if p.is_empty() && flags & AT_EMPTY_PATH == 0 {
@@ -203,16 +215,27 @@ pub(super) fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u64) 
 
 /// `execve(path, argv, envp)`: on success, never returns.
 pub(super) fn execve(path: u64, argv: u64, envp: u64) -> i64 {
-    match guest_str(path) {
-        Ok(p) => exec_path(p.to_string_lossy().into_owned(), argv, envp),
+    match guest::path(path) {
+        Ok(p) => exec_path(p, argv, envp),
         Err(e) => -e,
     }
 }
 
+/// The argument and environment strings of `execve`, read in Linux's
+/// order (`do_execveat_common()` in `fs/exec.c`): both arrays, then the
+/// environment's strings, then the arguments'. Any failure leaves the
+/// process as it was.
+fn exec_strings(argv: u64, envp: u64) -> Result<(Vec<CString>, Vec<CString>), i64> {
+    let argv = guest_pointers(argv)?;
+    let envp = guest_pointers(envp)?;
+    let envp = guest_strings(&envp)?;
+    Ok((guest_strings(&argv)?, envp))
+}
+
 fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
-    let (argv, envp) = match (guest_strings(argv), guest_strings(envp)) {
-        (Ok(a), Ok(e)) => (a, e),
-        _ => return -EFAULT,
+    let (argv, envp) = match exec_strings(argv, envp) {
+        Ok(v) => v,
+        Err(e) => return -e,
     };
     let (program, argv) = match program(&path, argv) {
         Ok(p) => p,

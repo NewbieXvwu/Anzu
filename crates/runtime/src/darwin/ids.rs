@@ -5,6 +5,7 @@
 use anzu_abi::errno::{EFAULT, EINVAL, EPERM, ESRCH};
 use anzu_abi::nr;
 
+use super::files::guest;
 use crate::cred::{CAP_LAST_CAP, Creds, NGROUPS_MAX, SECBIT_KEEP_CAPS};
 
 /// Starts the process with `creds`, or with the host's real ids.
@@ -132,9 +133,14 @@ fn getgroups(size: u64, list: u64) -> i64 {
         if size < c.groups.len() {
             return -EINVAL;
         }
-        // SAFETY: the guest passed room for `size` ids.
-        unsafe {
-            std::ptr::copy_nonoverlapping(c.groups.as_ptr(), list as *mut u32, c.groups.len());
+        // The guest may unmap or protect its list at any time; copy through
+        // the helper, which stops at the first inaccessible page.
+        let mut bytes = Vec::with_capacity(c.groups.len() * size_of::<u32>());
+        for g in &c.groups {
+            bytes.extend_from_slice(&g.to_ne_bytes());
+        }
+        if guest::write(list, &bytes) != bytes.len() {
+            return -EFAULT;
         }
         c.groups.len() as i64
     })
@@ -150,20 +156,29 @@ fn setgroups(size: u64, list: u64) -> i64 {
     let groups = if size == 0 {
         Vec::new()
     } else {
-        // SAFETY: the guest passed `size` ids.
-        unsafe { std::slice::from_raw_parts(list as *const u32, size) }.to_vec()
+        // Linux copies the whole list before checking CAP_SETGID, and so do
+        // we; a fault anywhere in it is EFAULT.
+        let mut bytes = vec![0u8; size * size_of::<u32>()];
+        if guest::read(list, &mut bytes) != bytes.len() {
+            return -EFAULT;
+        }
+        bytes
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
+            .collect()
     };
     result(with(|c| c.setgroups(&groups)))
 }
 
-/// Writes three ids through guest pointers, as `getresuid` does.
+/// Writes three ids through guest pointers, as `getresuid` does. Linux writes
+/// them in order and stops at the first fault, leaving earlier ones written.
 fn three(ids: [u32; 3], at: [u64; 3]) -> i64 {
     for (id, p) in ids.into_iter().zip(at) {
-        if p == 0 {
+        if guest::write(p, &id.to_ne_bytes()) != size_of::<u32>() {
             return -EFAULT;
         }
-        // SAFETY: a guest pointer to a uid_t or gid_t.
-        unsafe { *(p as *mut u32) = id };
     }
     0
 }
