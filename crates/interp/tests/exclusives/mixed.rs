@@ -291,3 +291,14 @@ fn mixed_ordering() {
         });
     }
 }
+
+#[test]
+fn pair_load_needs_only_read_permission() {
+    static DATA: u128 = (7u128 << 64) | 3;
+    let mut cpu = Interpreter::new(0, 0);
+    cpu.x_mut()[10] = std::ptr::addr_of!(DATA) as u64;
+    // SAFETY: LDAXP reads an aligned pair in read-only static storage.
+    let mut mem = unsafe { HostMemory::new() };
+    run(&mut cpu, &mut mem, 0xc87f_8d42);
+    assert_eq!(&cpu.x()[2..4], &[3, 7]);
+}
