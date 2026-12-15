@@ -3,9 +3,9 @@
 //! Host-neutral Linux `timerfd_create(2)`, `timerfd_settime(2)` and
 //! `timerfd_gettime(2)` implementation.
 //!
-//! Built on [`crate::waitq`] and `std` only (no host OS timer APIs), so it
-//! compiles and tests identically on Linux and macOS and plugs straight into
-//! [`crate::epoll::Epoll`] via [`Pollable`].
+//! Scheduling uses [`crate::waitq`] and `std`. The native clock adapter
+//! samples the guest's monotonic epoch when converting absolute deadlines.
+//! The resulting object plugs into [`crate::epoll::Epoll`] via [`Pollable`].
 //!
 //! Supported clocks:
 //! - [`CLOCK_REALTIME`] and [`CLOCK_REALTIME_ALARM`] (treated as realtime;
@@ -137,25 +137,35 @@ impl Clock {
     }
 }
 
-fn monotonic_origin() -> Instant {
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    *ORIGIN.get_or_init(Instant::now)
+// Absolute values are in the guest clock_gettime(2) epoch, not time since
+// the first creation of a timer. Only this adapter needs a native clock.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod native_clock;
+
+fn clock_reading(clock: Clock) -> Result<Duration, i64> {
+    if clock.is_realtime() {
+        return Ok(SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO));
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        native_clock::read(clock)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        // Standalone backends without a native guest-clock adapter.
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        Ok(ORIGIN.get_or_init(Instant::now).elapsed())
+    }
 }
 
 /// Returns the current reading of `clock` as a Linux `timespec`, consistent
 /// with absolute deadlines accepted by [`TimerFd::settime`] with
 /// `TFD_TIMER_ABSTIME`.
 pub fn clock_now(clock: Clock) -> timespec {
-    if clock.is_realtime() {
-        let dur = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO);
-        duration_to_timespec(dur)
-    } else {
-        let origin = monotonic_origin();
-        let dur = Instant::now().saturating_duration_since(origin);
-        duration_to_timespec(dur)
-    }
+    duration_to_timespec(clock_reading(clock).unwrap_or_default())
 }
 
 fn validate_timespec(ts: timespec) -> Result<Duration, i64> {
@@ -196,11 +206,18 @@ impl TimerState {
         if now < expiry {
             return false;
         }
+        self.expire(now, now.duration_since(expiry));
+        true
+    }
+
+    // A past absolute deadline can predate any representable host Instant.
+    // Count missed periods from its age and keep the original phase.
+    fn expire(&mut self, now: Instant, overdue: Duration) {
         if self.interval.is_zero() {
             self.expirations = self.expirations.saturating_add(1);
             self.next_expiry = None;
         } else {
-            let elapsed = now.saturating_duration_since(expiry).as_nanos();
+            let elapsed = overdue.as_nanos();
             let period = self.interval.as_nanos();
             let ticks = (elapsed / period).saturating_add(1);
             self.expirations = self
@@ -213,7 +230,6 @@ impl TimerState {
             );
             self.next_expiry = now.checked_add(rem_dur);
         }
-        true
     }
 
     fn current_itimerspec(&mut self, now: Instant) -> Itimerspec {
@@ -357,8 +373,6 @@ impl TimerFd {
         if flags & !VALID_CREATE_FLAGS != 0 {
             return Err(EINVAL);
         }
-        // Anchor monotonic origin early so `clock_now` and `settime` agree.
-        let _ = monotonic_origin();
         Ok(Self {
             inner: Arc::new(TimerFdInner {
                 id: next_timer_id(),
@@ -413,12 +427,17 @@ impl TimerFd {
         let interval = validate_timespec(new_value.it_interval)?;
         let abstime = flags & TFD_TIMER_ABSTIME != 0;
 
+        // timerfd_settime(2): a zero it_value disarms even in absolute mode.
+        // Sample the clock before Instant to avoid moving future deadlines early.
+        let sample = (abstime && !value.is_zero())
+            .then(|| clock_reading(self.inner.clock))
+            .transpose()?;
         let now_mono = Instant::now();
-        let now_sys = if abstime && self.inner.clock.is_realtime() {
-            Some(SystemTime::now())
-        } else {
-            None
-        };
+        let delay = sample.map_or(value, |now| value.saturating_sub(now));
+        let next = now_mono.checked_add(delay);
+        if abstime && next.is_none() {
+            return Err(EINVAL);
+        }
 
         let (old, schedule_next, notify_now) = {
             let mut st = self.inner.state.lock().unwrap();
@@ -438,48 +457,12 @@ impl TimerFd {
                 (old, None, false)
             } else {
                 st.interval = interval;
-                let mut fired_immediately = false;
-                if abstime {
-                    if let Some(sys_now) = now_sys {
-                        let target_sys = UNIX_EPOCH.checked_add(value).ok_or(EINVAL)?;
-                        match target_sys.duration_since(sys_now) {
-                            Ok(rem) if !rem.is_zero() => {
-                                st.next_expiry = now_mono.checked_add(rem);
-                            }
-                            Ok(_) => {
-                                st.next_expiry = Some(now_mono);
-                                fired_immediately = st.advance(now_mono);
-                            }
-                            Err(err) => {
-                                let past = err.duration();
-                                if interval.is_zero() {
-                                    st.expirations = 1;
-                                    st.next_expiry = None;
-                                    fired_immediately = true;
-                                } else {
-                                    let elapsed = past.as_nanos();
-                                    let period = interval.as_nanos();
-                                    let ticks = (elapsed / period).saturating_add(1);
-                                    st.expirations = u64::try_from(ticks).unwrap_or(u64::MAX);
-                                    let rem = period - (elapsed % period);
-                                    let rem_dur = Duration::new(
-                                        u64::try_from(rem / 1_000_000_000).unwrap_or(u64::MAX),
-                                        (rem % 1_000_000_000) as u32,
-                                    );
-                                    st.next_expiry = now_mono.checked_add(rem_dur);
-                                    fired_immediately = true;
-                                }
-                            }
-                        }
-                    } else {
-                        let target_mono = monotonic_origin().checked_add(value).ok_or(EINVAL)?;
-                        st.next_expiry = Some(target_mono);
-                        fired_immediately = st.advance(now_mono);
-                    }
-                } else {
-                    st.next_expiry = now_mono.checked_add(value);
+                st.next_expiry = next;
+                let overdue = sample.and_then(|now| now.checked_sub(value));
+                if let Some(age) = overdue {
+                    st.expire(now_mono, age);
                 }
-
+                let fired_immediately = overdue.is_some();
                 let sched = st.next_expiry.map(|exp| (exp, st.generation));
                 (old, sched, fired_immediately)
             }
@@ -770,6 +753,17 @@ mod tests {
 
         thread::sleep(Duration::from_millis(30));
         assert_eq!(tfd.read(&mut buf, None), Err(EAGAIN));
+    }
+
+    #[test]
+    fn overdue_periodic_timer_keeps_its_phase() {
+        let t = TimerFd::new(CLOCK_MONOTONIC, 0).unwrap();
+        let now = Instant::now();
+        let mut st = t.inner.state.lock().unwrap();
+        st.interval = Duration::from_millis(10);
+        st.expire(now, Duration::from_millis(55));
+        assert_eq!(st.expirations, 6);
+        assert_eq!(st.next_expiry, Some(now + Duration::from_millis(5)));
     }
 
     #[test]
