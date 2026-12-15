@@ -46,6 +46,14 @@ mod tests {
     }
 
     #[test]
+    fn arm64_sched_param_layout() {
+        assert_eq!(size_of::<sched_param>(), 4);
+        assert_eq!(align_of::<sched_param>(), 4);
+        assert_eq!(offset_of!(sched_param, sched_priority), 0);
+        assert_eq!(SCHED_OTHER, SCHED_NORMAL);
+    }
+
+    #[test]
     fn arm64_file_and_time_layouts() {
         assert_eq!(size_of::<stat>(), 128);
         assert_eq!(offset_of!(stat, st_mode), 16);
