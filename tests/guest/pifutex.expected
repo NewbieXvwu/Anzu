@@ -1,0 +1,8 @@
+PI counter: ok
+PI timedlock: ok
+PI broadcast: ok
+PI robust recovery: ok
+PI self lock: ok
+PI requeue: ok
+PI shared: ok
+0 failures
