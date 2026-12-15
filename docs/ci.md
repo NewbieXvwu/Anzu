@@ -48,3 +48,17 @@ service does not read shell profiles, so its `.env` file sets `PATH` (with
 `~/.cargo/bin` and `/opt/homebrew/bin` before the system directories) and
 `ANDROID_HOME`; restart the service after changing it. Several runners may
 share one Mac; each has its own work directory.
+
+## Caches on self-hosted runners
+
+A self-hosted runner keeps large inputs in `ANZU_CACHE_DIR` (default
+`~/anzu-cache`) instead of downloading them from the Actions cache each run:
+
+- `<cache key>/`: an unpacked guest root (mini-root, art-root, boot-root),
+  fetched from the Actions cache on first use and cloned from here after;
+- `target-<runner name>/`: Cargo's build output, linked as `target/`;
+- `art-downloads/`: the pinned ART source archives.
+
+Each use touches the entry, so a cleanup may delete entries untouched for a
+week; the next run fetches or rebuilds what is missing.
+

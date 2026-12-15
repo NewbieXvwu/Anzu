@@ -89,23 +89,30 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache/restore@v4
+      - uses: ./.github/actions/work-cache
+        timeout-minutes: 15
         with:
           path: work/boot-root
           key: boot-root-aosp-${{ hashFiles('tools/fetch-system-image.py') }}
-          enableCrossOsArchive: true
-          fail-on-cache-miss: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
+      # A self-hosted runner keeps its downloads in its own directory.
       - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 10
         with:
           path: work/downloads
           key: art-downloads-${{ hashFiles('art/sources.json') }}
           enableCrossOsArchive: true
       - name: Fetch sources and apply patches
-        run: python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache work/downloads
+        run: |
+          dl=work/downloads
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            dl=${ANZU_CACHE_DIR:-$HOME/anzu-cache}/art-downloads
+          fi
+          python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache "$dl"
       - name: Install Ninja and ccache
         run: |
           command -v ninja || brew install ninja
@@ -113,6 +120,7 @@ jobs:
       # A self-hosted runner keeps its own ccache between runs.
       - uses: actions/cache/restore@v4
         if: runner.environment == 'github-hosted'
+        timeout-minutes: 10
         with:
           path: ~/Library/Caches/ccache
           key: ccache-art-${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}-${{ github.sha }}

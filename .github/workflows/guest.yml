@@ -145,17 +145,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-target
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: guest
           path: target/guest
-      - uses: actions/cache/restore@v4
+      - uses: ./.github/actions/work-cache
+        timeout-minutes: 15
         with:
           path: work/mini-root
           key: mini-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tools/fetch-system-image.py') }}
-          enableCrossOsArchive: true
-          fail-on-cache-miss: true
       # The Darwin-only code the Linux job cannot build or test.
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -259,18 +259,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-target
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: guest
           path: target/guest
-      - uses: actions/cache/restore@v4
+      - uses: ./.github/actions/work-cache
+        timeout-minutes: 15
         with:
           path: work/art-root
           key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
-          enableCrossOsArchive: true
-          fail-on-cache-miss: true
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: art-bionic
           path: target/art-bionic

@@ -41,6 +41,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-target
       - name: Run differential test against host CPU
         run: cargo test -p anzu-interp --test aarch64_diff -- --nocapture
