@@ -8,6 +8,7 @@
 //! host descriptors.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anzu_abi::errno::*;
@@ -24,6 +25,35 @@ fn result(r: Result<usize, i64>) -> i64 {
     match r {
         Ok(n) => n as i64,
         Err(e) => -e,
+    }
+}
+
+/// An `epoll_wait` timeout in milliseconds: none when negative.
+fn ms(timeout: u64) -> Option<Duration> {
+    u64::try_from(timeout as i32)
+        .ok()
+        .map(Duration::from_millis)
+}
+
+/// Runs `f`, a wait of at most the time it is given, until it ends for
+/// something other than another thread's fork or stop. The wait goes on
+/// after the stop with what is left of `timeout`, so the guest sees
+/// neither an `EINTR` nor a longer wait, as on Linux, whose timeouts
+/// count from the call (man 2 epoll_wait, man 2 ppoll).
+fn timed<T>(
+    timeout: Option<Duration>,
+    mut f: impl FnMut(Option<Duration>) -> Result<T, i64>,
+) -> Result<T, i64> {
+    let deadline = timeout.map(|d| Instant::now() + d);
+    loop {
+        let r = f(deadline.map(|d| d.saturating_duration_since(Instant::now())));
+        if !matches!(r, Err(EINTR))
+            || signal::deliverable_pending()
+            || task::this().zap.load(Ordering::SeqCst)
+        {
+            return r;
+        }
+        signal::park();
     }
 }
 
@@ -159,7 +189,11 @@ pub(super) fn epoll_pwait(a: [u64; 6]) -> i64 {
         return -EINVAL;
     }
     let mut events = vec![EpollEvent::default(); max as usize];
-    let mut wait = || interruptible(|w| ep.pwait(&mut events, a[3] as i32, Some(w)));
+    let mut wait = || {
+        timed(ms(a[3]), |t| {
+            interruptible(|w| ep.wait(&mut events, t, Some(w)))
+        })
+    };
     let r = if a[4] != 0 {
         if a[5] != 8 {
             return -EINVAL;
@@ -372,7 +406,9 @@ fn poll_loop(
         if let Some(ep) = ep {
             let k = if hosts.is_empty() && bad == 0 {
                 // Objects alone: one exact wait.
-                interruptible(|w| ep.wait(&mut events, left, Some(w)))?
+                timed(left, |t| {
+                    interruptible(|w| ep.wait(&mut events, t, Some(w)))
+                })?
             } else {
                 ep.wait(&mut events, Some(Duration::ZERO), None)?
             };
@@ -412,8 +448,10 @@ fn poll_loop(
         if n > 0 || left == Some(Duration::ZERO) {
             return Ok(n);
         }
-        if signal::deliverable_pending() || task::interrupted() {
+        if signal::deliverable_pending() || task::this().zap.load(Ordering::SeqCst) {
             return Err(EINTR);
         }
+        // Another thread's fork or stop: the wait goes on after it.
+        signal::park();
     }
 }
