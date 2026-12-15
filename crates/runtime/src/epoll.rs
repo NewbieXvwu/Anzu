@@ -1169,6 +1169,33 @@ mod tests {
     }
 
     #[test]
+    fn readiness_with_an_interrupt_is_reported() {
+        // Linux's ep_poll (fs/eventpoll.c) checks for events before
+        // signals: a wait that is interrupted when its set is ready
+        // returns the events.
+        let ep = Epoll::create1(0).unwrap();
+        let efd = Arc::new(EventFd::new(0, EFD_NONBLOCK).unwrap());
+        ep.ctl_add(3, &as_pollable(&efd), EpollEvent::new(EPOLLIN, 3))
+            .unwrap();
+        for round in 0..50 {
+            let waiter = Arc::new(Waiter::new());
+            let interrupter = waiter.interrupter();
+            let ep_t = Arc::clone(&ep);
+            let waiter_t = Arc::clone(&waiter);
+            let handle = thread::spawn(move || {
+                let mut out = [EpollEvent::default(); 4];
+                ep_t.pwait(&mut out, -1, Some(&waiter_t))
+            });
+            thread::sleep(Duration::from_millis(round % 5));
+            efd.write_u64(1, None).unwrap();
+            interrupter.interrupt();
+            assert_eq!(handle.join().unwrap(), Ok(1), "round {round}");
+            let mut b = [0; 8];
+            efd.read(&mut b, None).unwrap();
+        }
+    }
+
+    #[test]
     fn nested_epoll_propagates_readiness_and_drains_cleanly() {
         let outer = Epoll::create1(0).unwrap();
         let inner = Epoll::create1(0).unwrap();
