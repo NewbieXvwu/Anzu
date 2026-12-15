@@ -69,13 +69,36 @@ MESON_FLAGS=(
   -Dlog-level=info
 )
 
+# Explicitly select ccache (or raw clang) for Meson so it does not auto-wrap
+# compilers with a host sccache daemon that may run under a different user on
+# self-hosted macOS runners and fail with EACCES writing .o.d files.
+if command -v ccache >/dev/null 2>&1; then
+  MESON_COMPILER_ENV=(
+    CC="ccache cc"
+    CXX="ccache c++"
+    OBJC="ccache clang"
+    OBJCXX="ccache clang++"
+  )
+else
+  MESON_COMPILER_ENV=(
+    CC="${CC:-cc}"
+    CXX="${CXX:-c++}"
+    OBJC="${OBJC:-clang}"
+    OBJCXX="${OBJCXX:-clang++}"
+  )
+fi
+
+if [ -f "$BUILD_DIR/gfxstream/build.ninja" ] && grep -q 'sccache' "$BUILD_DIR/gfxstream/build.ninja"; then
+  rm -rf "$BUILD_DIR/gfxstream"
+fi
+
 if [ ! -f "$BUILD_DIR/gfxstream/build.ninja" ]; then
   rm -rf "$BUILD_DIR/gfxstream"
-  meson setup "$BUILD_DIR/gfxstream" "$SRC_DIR/gfxstream" "${MESON_FLAGS[@]}"
+  env "${MESON_COMPILER_ENV[@]}" meson setup "$BUILD_DIR/gfxstream" "$SRC_DIR/gfxstream" "${MESON_FLAGS[@]}"
 else
-  meson configure "$BUILD_DIR/gfxstream" "${MESON_FLAGS[@]}" || {
+  env "${MESON_COMPILER_ENV[@]}" meson configure "$BUILD_DIR/gfxstream" "${MESON_FLAGS[@]}" || {
     rm -rf "$BUILD_DIR/gfxstream"
-    meson setup "$BUILD_DIR/gfxstream" "$SRC_DIR/gfxstream" "${MESON_FLAGS[@]}"
+    env "${MESON_COMPILER_ENV[@]}" meson setup "$BUILD_DIR/gfxstream" "$SRC_DIR/gfxstream" "${MESON_FLAGS[@]}"
   }
 fi
 meson compile -C "$BUILD_DIR/gfxstream" -j "$JOBS"
