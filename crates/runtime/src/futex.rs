@@ -10,6 +10,7 @@
 //! UAPI operation numbers, flags and `FUTEX_WAKE_OP` encodings follow bionic's
 //! `libc/kernel/uapi/linux/futex.h`.
 
+pub mod pi;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -754,7 +755,7 @@ impl FutexTable {
     /// `FUTEX_PRIVATE_FLAG` is accepted on all supported operations.
     /// `FUTEX_CLOCK_REALTIME` is accepted on `FUTEX_WAIT` and
     /// `FUTEX_WAIT_BITSET` and returns `ENOSYS` on other operations. PI futex
-    /// commands return `ENOSYS`.
+    /// commands need a guest TID and are dispatched separately by [`pi::PiTable`].
     ///
     /// # Safety
     /// Whenever `uaddr` (or `uaddr2` for `FUTEX_WAKE_OP`) is non-null,

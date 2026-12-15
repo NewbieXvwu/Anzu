@@ -34,6 +34,7 @@ static RELAY: AtomicI32 = AtomicI32::new(-1);
 /// A thread's futex state, in its task.
 #[derive(Default)]
 pub(super) struct Waiting {
+    robust: std::sync::atomic::AtomicU64,
     /// Set while the thread is in a futex wait; the signal handler reads it.
     active: AtomicBool,
     waiter: std::sync::Mutex<Option<FutexWaiter>>,
@@ -196,6 +197,9 @@ fn monotonic(ts: Timespec) -> Result<Instant, i64> {
 pub(super) fn syscall(a: [u64; 6]) -> i64 {
     let op = a[1] as u32;
     let cmd = op & FUTEX_CMD_MASK;
+    if let Some(r) = pi_call(a, cmd) {
+        return r.unwrap_or_else(|e| -e);
+    }
     let arg4 = match cmd {
         FUTEX_WAIT if a[3] != 0 => match timespec(a[3]) {
             Ok(ts) => FutexArg4::Relative(ts),
@@ -291,5 +295,138 @@ fn attempt(a: [u64; 6], arg4: FutexArg4) -> i64 {
     match r {
         Ok(n) => n as i64,
         Err(e) => -e,
+    }
+}
+
+use crate::futex::{
+    FUTEX_CMP_REQUEUE_PI, FUTEX_LOCK_PI, FUTEX_LOCK_PI2, FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI,
+    FUTEX_WAIT_REQUEUE_PI, pi::PiTable,
+};
+static PI: LazyLock<PiTable> = LazyLock::new(PiTable::default);
+
+fn pi_call(a: [u64; 6], cmd: u32) -> Option<Result<i64, i64>> {
+    if !matches!(
+        cmd,
+        FUTEX_LOCK_PI
+            | FUTEX_LOCK_PI2
+            | FUTEX_TRYLOCK_PI
+            | FUTEX_UNLOCK_PI
+            | FUTEX_WAIT_REQUEUE_PI
+            | FUTEX_CMP_REQUEUE_PI
+    ) {
+        return None;
+    }
+    Some(pi_op(a, cmd).map(|v| v as i64))
+}
+
+fn pi_op(a: [u64; 6], cmd: u32) -> Result<usize, i64> {
+    let realtime = a[1] as u32 & FUTEX_CLOCK_REALTIME != 0;
+    if realtime && !matches!(cmd, FUTEX_LOCK_PI2 | FUTEX_WAIT_REQUEUE_PI) {
+        return Err(ENOSYS);
+    }
+    let end = if a[3] != 0 && matches!(cmd, FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_WAIT_REQUEUE_PI)
+    {
+        let ts = timespec(a[3])?;
+        if realtime || cmd == FUTEX_LOCK_PI {
+            ts.to_realtime()?.map(Deadline::Realtime)
+        } else {
+            Some(Deadline::Monotonic(monotonic(ts)?))
+        }
+    } else {
+        None
+    };
+    let word = |addr: u64| {
+        if addr & 3 != 0 {
+            return Err(EINVAL);
+        }
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        // SAFETY: as in attempt, the guest supplies live aligned futex words.
+        Ok(unsafe { &*(addr as *const AtomicU32) })
+    };
+    let w = word(a[0])?;
+    let tid = task::this().tid() as u32;
+    let stop = || task::interrupted() || super::signal::deliverable_pending();
+    match cmd {
+        FUTEX_UNLOCK_PI => PI.release(w, tid, false),
+        FUTEX_CMP_REQUEUE_PI => PI.requeue(w, a[5] as u32, word(a[4])?, a[2] as u32, a[3] as u32),
+        FUTEX_WAIT_REQUEUE_PI => PI.wait_requeue(w, a[2] as u32, word(a[4])?, tid, end, stop),
+        _ => PI.lock(w, tid, cmd == FUTEX_TRYLOCK_PI, end, stop),
+    }
+}
+
+// AArch64 robust_list_head: first tagged link, signed offset, pending link.
+// See set_robust_list(2) and Documentation/locking/robust-futexes.rst.
+pub(super) fn set_robust(head: u64, len: u64) -> i64 {
+    if len != 24 {
+        return -EINVAL;
+    }
+    task::this().futex.robust.store(head, Ordering::Release);
+    0
+}
+
+fn read_link(addr: u64) -> Option<u64> {
+    let mut value = 0u64;
+    let mut size = 0;
+    // SAFETY: Mach validates the source and copies into a live u64.
+    let kr = unsafe {
+        mach2::vm::mach_vm_read_overwrite(
+            mach2::traps::mach_task_self(),
+            addr,
+            8,
+            &raw mut value as u64,
+            &mut size,
+        )
+    };
+    (kr == 0 && size == 8).then_some(value)
+}
+
+pub(super) fn owner_exit(t: &Task) {
+    use anzu_abi::uapi::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS};
+    let head = t.futex.robust.swap(0, Ordering::AcqRel);
+    if head == 0 {
+        return;
+    }
+    let Some(mut link) = read_link(head) else {
+        return;
+    };
+    let Some(offset) = read_link(head.wrapping_add(8)) else {
+        return;
+    };
+    let Some(pending) = read_link(head.wrapping_add(16)) else {
+        return;
+    };
+    let tid = t.tid() as u32;
+    let recover = |tag: u64| {
+        let addr = (tag & !1).wrapping_add(offset);
+        if addr == 0 || addr & 3 != 0 || read_link(addr & !7).is_none() {
+            return;
+        }
+        // SAFETY: registered guest mutexes supply writable aligned futexes.
+        let w = unsafe { &*(addr as *const AtomicU32) };
+        if tag & 1 != 0 {
+            let _ = PI.release(w, tid, true);
+        } else if let Ok(old) = w.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & FUTEX_TID_MASK == tid).then_some((v & FUTEX_WAITERS) | FUTEX_OWNER_DIED)
+        }) && old & FUTEX_WAITERS != 0
+        {
+            TABLE.wake(w, 1);
+        }
+    };
+    // Linux caps a walk at ROBUST_LIST_LIMIT, even for a cyclic list.
+    for _ in 0..2048 {
+        let node = link & !1;
+        if node == head || node == 0 {
+            break;
+        }
+        let Some(next) = read_link(node) else { break };
+        if node != pending & !1 {
+            recover(link)
+        }
+        link = next;
+    }
+    if pending & !1 != 0 {
+        recover(pending)
     }
 }

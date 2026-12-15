@@ -55,6 +55,7 @@ jobs:
             target/guest/threads
             target/guest/pthreads
             target/guest/forks
+            target/guest/pifutex
             target/guest/creds
             target/guest/events
             target/guest/memory
@@ -134,9 +135,9 @@ jobs:
       - name: Run natively
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/memory target/guest/faults target/guest/efault target/guest/uffd
+          chmod +x target/guest/pifutex target/guest/memory target/guest/faults target/guest/efault target/guest/uffd
           uname -r
-          GUEST_TESTS='memory:0 faults:0 efault:0 uffd:0' tests/guest/run.sh target/guest env
+          GUEST_TESTS='pifutex:0 memory:0 faults:0 efault:0 uffd:0' tests/guest/run.sh target/guest env
 
   macos:
     needs: [build, image, qemu]
