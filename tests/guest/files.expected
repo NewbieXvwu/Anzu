@@ -37,3 +37,6 @@ close twice gives EBADF: ok
 pipe: ok
 pipe carries bytes: ok
 standard output survives being closed: ok
+proc aliases: ok
+proc aliases in worker: ok
+invalid proc tasks: ok
