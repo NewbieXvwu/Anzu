@@ -163,3 +163,46 @@ fn native_exclusives_race_interpreted_ldadd() {
         3
     );
 }
+
+#[test]
+fn lse2_alignment_and_access_direction() {
+    // FEAT_LSE2: an access spanning two aligned 16-byte granules faults.
+    let mut words = [0u128; 2];
+    let base = words.as_mut_ptr() as u64;
+    // SAFETY: even a faulty implementation can only touch these two granules.
+    let mut mem = unsafe { HostMemory::new() };
+    for (op, write) in [
+        (LDXR, false),
+        (STXR, true),
+        (0xc87f_8d42, false),
+        (0xc826_9544, true), // LDAXP, STLXP
+        (0xc8df_fd42, false),
+        (0xc89f_fd41, true), // LDAR, STLR
+        (0xf8bf_c142, false),
+        (0xf8e1_8142, true), // LDAPR, SWPAL
+        (0xc8e2_fd44, true),
+        (0x4862_fd44, true), // CASAL, CASPAL
+    ] {
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = base + 15;
+        assert_eq!(
+            step(&mut cpu, &mut mem, op),
+            Some(Exit::Fault {
+                addr: base + 15,
+                write,
+                misaligned: true
+            }),
+            "{op:#x}"
+        );
+        assert_eq!(cpu.pc(), 0);
+        assert_eq!(words, [0; 2]);
+    }
+    for offset in [0, 1, 8] {
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = base + offset;
+        cpu.x_mut()[1] = 42;
+        assert_eq!(step(&mut cpu, &mut mem, 0xc89f_fd41), None);
+        assert_eq!(step(&mut cpu, &mut mem, 0xc8df_fd42), None);
+        assert_eq!(cpu.x()[2], 42);
+    }
+}
