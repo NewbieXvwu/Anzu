@@ -1017,7 +1017,7 @@ impl CgroupFs {
                 | "memory.current" => return Err(EACCES),
 
                 "cgroup.procs" => {
-                    let pid = parse_pid(value, caller_pid)?;
+                    let tid = parse_pid(value, caller_pid)?;
                     let node = st.nodes.get(&norm).unwrap();
                     if matches!(
                         node.cgroup_type,
@@ -1030,14 +1030,14 @@ impl CgroupFs {
                     if !node.is_root() && !node.subtree_control.is_empty() {
                         return Err(EBUSY);
                     }
-                    ensure_process(&mut st, pid);
-                    let old_path = st.procs.get(&pid).unwrap().cgroup_path.clone();
-                    if old_path != norm {
+                    // Any member TID selects the entire thread group. A write
+                    // to its current domain can still gather scattered threads.
+                    let pid = process_for_tid(&mut st, tid);
+                    let record = st.procs.get(&pid).unwrap();
+                    let old_path = record.cgroup_path.clone();
+                    if old_path != norm || record.threads.values().any(|p| p != &norm) {
                         // Remove process and all its threads from old locations.
-                        let tids: Vec<(u32, String)> = st
-                            .procs
-                            .get(&pid)
-                            .unwrap()
+                        let tids: Vec<(u32, String)> = record
                             .threads
                             .iter()
                             .map(|(&t, p)| (t, p.clone()))
@@ -1061,7 +1061,9 @@ impl CgroupFs {
                         for (tid, _) in &tids {
                             rec.threads.insert(*tid, norm.clone());
                         }
-                        move_event = Some((pid, old_path, norm.clone()));
+                        if old_path != norm {
+                            move_event = Some((pid, old_path, norm.clone()));
+                        }
                     }
                 }
 
@@ -1077,12 +1079,7 @@ impl CgroupFs {
                     {
                         return Err(EBUSY);
                     }
-                    let pid = if let Some(&p) = st.tid_to_pid.get(&tid) {
-                        p
-                    } else {
-                        ensure_process(&mut st, tid);
-                        tid
-                    };
+                    let pid = process_for_tid(&mut st, tid);
                     let proc_domain = st.procs.get(&pid).unwrap().cgroup_path.clone();
                     let target_domain = domain_root_of(&st, &norm);
                     if target_domain != proc_domain {
@@ -1318,9 +1315,11 @@ impl CgroupFs {
         let (v2_path, v1_lines) = {
             let st = self.state.lock().unwrap();
             let v2 = st
-                .procs
+                .tid_to_pid
                 .get(&pid)
-                .map(|r| r.cgroup_path.clone())
+                .and_then(|leader| st.procs.get(leader))
+                .and_then(|record| record.threads.get(&pid))
+                .cloned()
                 .unwrap_or_else(|| "/".to_string());
             let v1: Vec<(u32, String, Arc<CgroupV1Tree>)> = st
                 .v1_trees
@@ -1775,6 +1774,15 @@ fn node_files(node: &CgroupNode) -> Vec<(&'static str, u32)> {
 
 fn is_file_in_node(node: &CgroupNode, name: &str) -> bool {
     node_files(node).iter().any(|&(n, _)| n == name)
+}
+
+fn process_for_tid(st: &mut CgroupState, tid: u32) -> u32 {
+    if let Some(&pid) = st.tid_to_pid.get(&tid) {
+        return pid;
+    }
+    // Preserve the existing lazy registration of unknown process IDs.
+    ensure_process(st, tid);
+    tid
 }
 
 fn ensure_process(st: &mut CgroupState, pid: u32) {
