@@ -58,6 +58,13 @@ const LINUX_MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 // Accepted and ignored: GROWSDOWN, DENYWRITE, EXECUTABLE, LOCKED,
 // POPULATE, NONBLOCK, STACK.
 const LINUX_MAP_IGNORED: u64 = 0x100 | 0x800 | 0x1000 | 0x2000 | 0x8000 | 0x1_0000 | 0x2_0000;
+const LINUX_MAP_KNOWN: u64 = LINUX_MAP_SHARED
+    | LINUX_MAP_PRIVATE
+    | LINUX_MAP_FIXED
+    | LINUX_MAP_ANONYMOUS
+    | LINUX_MAP_NORESERVE
+    | LINUX_MAP_FIXED_NOREPLACE
+    | LINUX_MAP_IGNORED;
 
 // PROT_BTI and PROT_MTE (asm-arm64/asm/mman.h): Darwin has neither, and
 // Apple CPUs do not enforce BTI for user code.
@@ -65,17 +72,29 @@ const PROT_ARM64_ONLY: u64 = 0x10 | 0x20;
 
 fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     let mut maps = vm::maps();
-    let r = place(addr, len, prot, flags, fd, off);
+    // Unknown flags are rejected before the descriptor is resolved, as they
+    // were when `place` did the lookup itself.
+    if flags & !LINUX_MAP_KNOWN != 0 {
+        return -EINVAL;
+    }
+    // The mapping and its bookkeeping must name the same open file. Resolve
+    // the descriptor once, before placing anything, and hold that reference
+    // through both: a guest thread that closes or replaces `fd` in between
+    // cannot turn the mapping anonymous or attribute it to another file.
+    let file = if flags & LINUX_MAP_ANONYMOUS != 0 {
+        None
+    } else {
+        match files::get(fd as i32) {
+            Ok(file) => Some(file),
+            Err(e) => return -e,
+        }
+    };
+    let r = place(addr, len, prot, flags, file.as_deref(), off);
     if r >= 0 {
-        // The hook pauses only for file mappings: an anonymous mapping has no
-        // descriptor whose close or dup3 could race the bookkeeping.
-        if flags & LINUX_MAP_ANONYMOUS == 0 {
+        if file.is_some() {
             test_pause_after_place();
         }
         let shared = flags & LINUX_MAP_SHARED != 0;
-        let file = (flags & LINUX_MAP_ANONYMOUS == 0)
-            .then(|| files::get(fd as i32).ok())
-            .flatten();
         let region = match file {
             // The binder receive area is not copied on fork either.
             Some(f) => vm::file(
@@ -118,18 +137,10 @@ fn forget_uffd(start: u64, len: u64) {
     mm.forget(start, len);
 }
 
-/// `mmap` on the host, for each kind of file.
-fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
-    let known = LINUX_MAP_SHARED
-        | LINUX_MAP_PRIVATE
-        | LINUX_MAP_FIXED
-        | LINUX_MAP_ANONYMOUS
-        | LINUX_MAP_NORESERVE
-        | LINUX_MAP_FIXED_NOREPLACE
-        | LINUX_MAP_IGNORED;
-    if flags & !known != 0 {
-        return -EINVAL;
-    }
+/// `mmap` on the host, for each kind of file. `flags` is already checked by
+/// `mmap`; `file` is the open file it resolved for `fd`, or `None` for an
+/// anonymous mapping.
+fn place(addr: u64, len: u64, prot: u64, flags: u64, file: Option<&files::File>, off: u64) -> i64 {
     let mut f = 0;
     if flags & LINUX_MAP_SHARED != 0 {
         f |= libc::MAP_SHARED;
@@ -143,25 +154,19 @@ fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     if flags & LINUX_MAP_NORESERVE != 0 {
         f |= libc::MAP_NORESERVE;
     }
-    let file = if flags & LINUX_MAP_ANONYMOUS != 0 {
+    if flags & LINUX_MAP_ANONYMOUS != 0 {
         f |= libc::MAP_ANON;
-        None
-    } else {
-        match files::get(fd as i32) {
-            Ok(file) => Some(file),
-            Err(e) => return -e,
-        }
-    };
-    let fd = file.as_ref().map_or(-1, |f| f.fd());
+    }
+    let fd = file.map_or(-1, |f| f.fd());
     let noreplace = flags & LINUX_MAP_FIXED_NOREPLACE != 0 && flags & LINUX_MAP_FIXED == 0;
-    if let Some(file) = &file
+    if let Some(file) = file
         && !noreplace
         && let Some(r) = super::binder::mmap(file, addr, len, prot, flags & LINUX_MAP_FIXED != 0)
     {
         return r;
     }
     let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
-    if let Some(file) = &file
+    if let Some(file) = file
         && !noreplace
         && let Some(r) = super::translated::mmap(file, addr, len, host_prot, f, off)
     {
