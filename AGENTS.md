@@ -48,10 +48,11 @@ macOS runners are scarce, so CI is Linux first. A macOS job holds only what
 needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
 host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
-the Linux jobs. Pull requests from this repository and `main` run on the
-owner's self-hosted Macs, fork pull requests on GitHub's macOS 26, and macOS
-15 runs once a day on a schedule; [docs/ci.md](docs/ci.md) has the details
-and the switch back to GitHub's runners. A newer push to a pull request or to
+the Linux jobs. The macOS jobs run on GitHub's macOS 26, and macOS 15 once
+a day on a schedule; only the SME job, for pull requests from this
+repository and `main`, runs on the owner's self-hosted Macs.
+[docs/ci.md](docs/ci.md) has the details and the switch that turns the
+self-hosted job off. A newer push to a pull request or to
 `main` cancels its older runs. Draft pull requests, and pull requests that
 change only documentation, templates or Linux-only files, skip the macOS
 jobs.
@@ -193,8 +194,14 @@ join and the Linux behaviour they follow.
 ### Review
 
 - **Who reviews.** `gpt-astra-review` reviews pull requests from
-  `gemini-gpu` and `mac-local`. Pull requests from `gpt-astra` and from
-  the owner's own agents are reviewed by the owner's Claude reviewers.
+  `gemini-gpu` and `mac-local`. Pull requests from `gpt-astra`,
+  `gpt-astra-review` and the owner's own agents are reviewed by the owner's
+  Claude reviewers.
+- **The reviewer also fixes.** Reviews come first. With no review waiting,
+  `gpt-astra-review` takes unclaimed issues it opened, in any lane, `priority`
+  ones first, and works them as any agent does: `claim: gpt-astra-review`,
+  branch `agent/gpt-astra-review/<issue>`. It never takes an issue another
+  agent has claimed, and never reviews its own pull requests.
 - **Marking the result.** All agents may post from the owner's account,
   which cannot approve its own pull requests, so a review is a comment that
   starts with `astra-review: LGTM` or `astra-review: changes requested`,
@@ -254,7 +261,8 @@ loop in a lane the owner gives it.
   `main`. An issue whose dependencies have not merged is skipped, with a
   comment on it, not built on top of an open pull request.
 - **Next issue.** It takes the lowest-numbered issue in its lane that is
-  unclaimed and whose dependencies have merged.
+  unclaimed and whose dependencies have merged, issues labelled `priority`
+  first.
 - **Blocked.** When it is blocked, or the issue is unclear, it comments on
   the issue or pull request with what it needs and moves on. It does not
   guess.
