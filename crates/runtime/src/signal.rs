@@ -4,6 +4,27 @@
 //! sets, the `rt_sigframe` the kernel builds on the guest stack, and wait
 //! statuses. Host-neutral; the Darwin backend delivers.
 
+#[cfg(any(test, target_vendor = "apple"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TrapSource {
+    Switch,
+    Breakpoint,
+    Other,
+}
+
+// XNU sendsig may leave si_code zero. Require the arm64 BRK syndrome
+// and dispatch the runtime's own context-switch trap first.
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) fn trap_source(trap: bool, pc: u64, switch: u64, esr: u32, code: i32) -> TrapSource {
+    if trap && pc == switch {
+        TrapSource::Switch
+    } else if trap && esr >> 26 == 0x3c && (0..0x10000).contains(&code) {
+        TrapSource::Breakpoint
+    } else {
+        TrapSource::Other
+    }
+}
+
 /// (Linux, Darwin) for every signal both have.
 const MAP: &[(u32, u32)] = &[
     (1, 1),   // SIGHUP
@@ -285,6 +306,7 @@ pub fn write_frame(
     mask: u64,
     stack: AltStack,
     fault_address: u64,
+    esr: Option<u32>,
 ) {
     b.fill(0);
     put(b, 0, info);
@@ -307,7 +329,14 @@ pub fn write_frame(
     for (i, v) in ctx.v.iter().enumerate() {
         put(b, fp + 16 + i * 16, &v.to_le_bytes());
     }
-    // The terminating record after fpsimd_context stays zero.
+    // Bionic asm/sigcontext.h: esr_context follows the SIMD state.
+    // The zeroed record after the last extension terminates the list.
+    if let Some(esr) = esr {
+        let at = fp + FPSIMD_SIZE as usize;
+        put(b, at, &0x4553_5201u32.to_le_bytes());
+        put(b, at + 4, &16u32.to_le_bytes());
+        put(b, at + 8, &u64::from(esr).to_le_bytes());
+    }
     let rec = UC + UCONTEXT_SIZE;
     put(b, rec, &ctx.x[29].to_le_bytes());
     put(b, rec + 8, &ctx.x[30].to_le_bytes());
@@ -506,6 +535,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_code_trap_source() {
+        use TrapSource::*;
+        let classify = |pc, esr| trap_source(true, pc, 0x1000, esr, 0);
+        assert_eq!(classify(0x2000, 0x3c << 26 | 17), Breakpoint);
+        assert_eq!(classify(0x2000, 0), Other);
+        assert_eq!(classify(0x1000, 0x3c << 26), Switch);
+        assert_eq!(trap_source(false, 0x1000, 0x1000, 0x3c << 26, 0), Other);
+        assert_eq!(trap_source(true, 0x2000, 0x1000, 0x3c << 26, -1), Other);
+    }
+
+    #[test]
     fn maps_both_ways() {
         assert_eq!(to_darwin(17), Some(20));
         assert_eq!(to_linux(20), Some(17));
@@ -534,6 +574,28 @@ mod tests {
     }
 
     #[test]
+    fn data_abort_has_an_esr_record_and_terminator() {
+        let mut b = [0xff; FRAME_SIZE];
+        let ctx = sample();
+        let info = siginfo(sig::SIGSEGV, 2, [42, 0, 0]);
+        write_frame(
+            &mut b,
+            &ctx,
+            &info,
+            0,
+            AltStack::disabled(),
+            42,
+            Some(0x9200004f),
+        );
+        let at = UC + UC_MCONTEXT + SC_RESERVED + 528;
+        assert_eq!(get32(&b, at), 0x45535201);
+        assert_eq!(get32(&b, at + 4), 16);
+        assert_eq!(get64(&b, at + 8), 0x9200004f);
+        assert_eq!(get64(&b, at + 16), 0);
+        assert_eq!(read_ucontext(&b[UC..], &Context::default()).0, ctx);
+    }
+
+    #[test]
     fn frame_round_trips() {
         let ctx = sample();
         let mut b = [0; FRAME_SIZE];
@@ -545,8 +607,10 @@ mod tests {
             0x1234 | UNBLOCKABLE,
             AltStack::disabled(),
             0,
+            None,
         );
         assert_eq!(&b[..128], &info[..]);
+        assert_eq!(get64(&b, UC + UC_MCONTEXT + SC_RESERVED + 528), 0);
         let (back, mask) = read_ucontext(&b[UC..UC + UCONTEXT_SIZE], &Context::default());
         assert_eq!(back, ctx);
         assert_eq!(mask, 0x1234);

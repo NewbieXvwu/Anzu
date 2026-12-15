@@ -85,6 +85,12 @@ pub(super) enum Fault {
 /// raises `SIGBUS` with `BUS_ADRERR`, as `UFFD_FEATURE_SIGBUS` does. Only
 /// for faults in guest code, which holds no runtime lock.
 pub(super) fn guest_fault(addr: u64, esr: u32) -> Fault {
+    // Arm ESR_EL1: a data abort with DFSC 0b100001 is an alignment
+    // fault even when a file backs the address (Linux arm64/mm/fault.c).
+    if esr >> 26 == 0x24 && esr & 0x3f == 0x21 {
+        const BUS_ADRALN: i32 = 1;
+        return Fault::Signal(siginfo(sig::SIGBUS, BUS_ADRALN, [addr, 0, 0]));
+    }
     let region = super::vm::maps()
         .find(addr)
         .map(|(_, r)| (r.prot, matches!(r.backing, Backing::File { .. })));
