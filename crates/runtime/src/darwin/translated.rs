@@ -151,9 +151,23 @@ pub(super) fn mmap(
 ) -> Option<i64> {
     DIR.get()?;
     let guest = file.path.as_deref()?;
-    let fd = file.fd();
     let lib = lib(guest)?;
-    let seg = crate::segment::replacement(&lib.loads, off, prot_ & libc::PROT_EXEC != 0)?;
+    map(file.fd(), &lib, addr, len, prot_, flags, off)
+}
+
+/// The mapping half of [`mmap`], for one translated file: `lib` is its
+/// image and `fd` its guest descriptor. `prot` and `flags` are Darwin values.
+fn map(
+    fd: libc::c_int,
+    lib: &Lib,
+    addr: u64,
+    len: u64,
+    prot_: i32,
+    flags: i32,
+    off: u64,
+) -> Option<i64> {
+    let shared = flags & libc::MAP_SHARED != 0;
+    let seg = crate::segment::replacement(&lib.loads, off, prot_ & libc::PROT_EXEC != 0, shared)?;
     if seg.prot & prot::EXECUTE != 0 {
         // SAFETY: the guest owns its address space, as for any mmap.
         let p = unsafe {
@@ -173,7 +187,10 @@ pub(super) fn mmap(
         });
     }
     debug_assert_eq!(seg.name, "__ANZU_DATA");
-    // The slot segment: map it, then fill in the slots.
+    // The slot segment: the loader's private page. Map it writable just
+    // long enough to fill the slots, then restore the guest's protection.
+    // A failed restore unmaps the view and is the mmap call's error, as
+    // when the host refuses the protection of any other mapping.
     // SAFETY: as above, then the slots are written into the fresh mapping
     // with write access granted for the moment.
     unsafe {
@@ -190,9 +207,261 @@ pub(super) fn mmap(
         }
         let slots = p as u64 + lib.opened.image.info.slots - seg.vmaddr;
         fill_slots(slots);
-        if prot_ & libc::PROT_WRITE == 0 {
-            libc::mprotect(p, len as usize, prot_);
+        if prot_ & libc::PROT_WRITE == 0
+            && let Err(errno) = restore_protection(p, len as usize, prot_)
+        {
+            libc::munmap(p, len as usize);
+            return Some(errno);
         }
         Some(p as i64)
+    }
+}
+
+/// Restores the guest's protection on the slot view mapped at `p`. Returns
+/// the Linux errno when the host refuses it.
+fn restore_protection(p: *mut libc::c_void, len: usize, prot_: i32) -> Result<(), i64> {
+    #[cfg(test)]
+    if let Some(errno) = tests::take_protect_failure() {
+        return Err(errno);
+    }
+    // SAFETY: p and len describe the mapping made just above.
+    if unsafe { libc::mprotect(p, len, prot_) } == 0 {
+        Ok(())
+    } else {
+        Err(super::syscall::errno())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs::OpenOptions;
+    use std::sync::Once;
+
+    use anzu_image::{Info, PAGE, PT_LOAD, Segment, TpMode};
+
+    use super::*;
+
+    /// File offset of the slot page in the guest ELF used by the tests.
+    const SLOT_OFF: u64 = 0x8000;
+    /// Image address of the slot page; the translator gives `__ANZU_DATA`
+    /// the same address.
+    const SLOT_VADDR: u64 = 0x8000;
+
+    thread_local! {
+        /// A one-shot failure for the next slot protection restore.
+        static PROTECT_FAILURE: Cell<Option<i64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn take_protect_failure() -> Option<i64> {
+        PROTECT_FAILURE.with(|f| f.take())
+    }
+
+    fn fail_next_protect(errno: i64) {
+        PROTECT_FAILURE.with(|f| f.set(Some(errno)));
+    }
+
+    /// Sets the slot values once and returns what they are.
+    fn expected_slots() -> [u64; slot::COUNT] {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let mut slots = [0u64; slot::COUNT];
+            for (i, s) in slots.iter_mut().enumerate() {
+                *s = 0x1000_0000 + i as u64;
+            }
+            set_slots(slots);
+        });
+        *SLOTS.get().expect("slot values set")
+    }
+
+    /// A translated file with one slot segment, and a guest file whose
+    /// bytes at the slot page are `0xa5`.
+    fn test_lib() -> (tempfile::TempDir, Lib, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let info = Info {
+            tp_mode: TpMode::Stub,
+            elf_type: 2,
+            elf_base: 0,
+            elf_end: SLOT_OFF,
+            entry: 0,
+            phdr: 0,
+            phnum: 0,
+            phent: 0,
+            slots: SLOT_VADDR,
+        };
+        let segments = [
+            Segment {
+                name: "__ELF0".into(),
+                vmaddr: 0x4000,
+                vmsize: PAGE,
+                prot: prot::READ | prot::EXECUTE,
+                data: vec![0x11; 0x20],
+            },
+            Segment {
+                name: "__ANZU_DATA".into(),
+                vmaddr: SLOT_VADDR,
+                vmsize: PAGE,
+                prot: prot::READ | prot::WRITE,
+                data: vec![0; slot::SIZE as usize],
+            },
+        ];
+        let bytes = anzu_image::write(&info, &segments).unwrap();
+        let image_path = dir.path().join("test.anzu");
+        std::fs::write(&image_path, &bytes).unwrap();
+        let image = anzu_image::read(&bytes).unwrap();
+        let slot = image
+            .segments
+            .iter()
+            .find(|s| s.name == "__ANZU_DATA")
+            .unwrap()
+            .clone();
+        let loads = vec![(
+            ProgramHeader {
+                p_type: PT_LOAD,
+                p_flags: 0,
+                p_offset: SLOT_OFF,
+                p_vaddr: SLOT_VADDR,
+                p_filesz: slot::SIZE,
+                p_memsz: slot::SIZE,
+            },
+            slot,
+        )];
+        let opened = Opened {
+            file: File::open(&image_path).unwrap(),
+            data: bytes,
+            image,
+        };
+        let lib = Lib { opened, loads };
+        let guest = dir.path().join("guest");
+        std::fs::write(&guest, vec![0xa5u8; (SLOT_OFF + 2 * PAGE) as usize]).unwrap();
+        (dir, lib, guest)
+    }
+
+    #[test]
+    fn shared_slot_views_are_ordinary_file_mappings() {
+        let (_dir, lib, guest) = test_lib();
+        let ro = File::open(&guest).unwrap();
+        let rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&guest)
+            .unwrap();
+        let before = std::fs::read(&guest).unwrap();
+        for fd in [ro.as_raw_fd(), rw.as_raw_fd()] {
+            for flags in [libc::MAP_SHARED, libc::MAP_SHARED | libc::MAP_PRIVATE] {
+                assert_eq!(
+                    map(fd, &lib, 0, PAGE, libc::PROT_READ, flags, SLOT_OFF),
+                    None
+                );
+                assert_eq!(
+                    map(
+                        fd,
+                        &lib,
+                        0,
+                        PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        flags,
+                        SLOT_OFF
+                    ),
+                    None
+                );
+            }
+        }
+        // The view is declined before any mmap: the syscall layer then maps
+        // the guest descriptor, so neither descriptor nor file changes here.
+        assert_eq!(std::fs::read(&guest).unwrap(), before);
+    }
+
+    #[test]
+    fn private_slot_views_get_the_slots_and_keep_the_file() {
+        let (_dir, lib, guest) = test_lib();
+        let slots = expected_slots();
+        let ro = File::open(&guest).unwrap();
+        let rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&guest)
+            .unwrap();
+        let before = std::fs::read(&guest).unwrap();
+        for fd in [ro.as_raw_fd(), rw.as_raw_fd()] {
+            let p = map(
+                fd,
+                &lib,
+                0,
+                PAGE,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                SLOT_OFF,
+            )
+            .expect("read-only slot view maps");
+            let at = unsafe { std::slice::from_raw_parts(p as *const u64, slot::COUNT) };
+            assert_eq!(at, &slots[..]);
+            let w = map(
+                fd,
+                &lib,
+                0,
+                PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                SLOT_OFF,
+            )
+            .expect("writable slot view maps");
+            let wm = unsafe { std::slice::from_raw_parts_mut(w as *mut u64, slot::COUNT) };
+            assert_eq!(wm, &slots[..]);
+            wm[0] = 0xdead_beef;
+            assert_eq!(
+                unsafe { libc::munmap(p as *mut libc::c_void, PAGE as usize) },
+                0
+            );
+            assert_eq!(
+                unsafe { libc::munmap(w as *mut libc::c_void, PAGE as usize) },
+                0
+            );
+        }
+        assert_eq!(std::fs::read(&guest).unwrap(), before);
+    }
+
+    #[test]
+    fn failed_protect_restore_unmaps_the_slot_view() {
+        let (_dir, lib, guest) = test_lib();
+        let _ = expected_slots();
+        let rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&guest)
+            .unwrap();
+        // Reserve a page at a known address; MAP_FIXED lets the slot view
+        // replace the reservation, so no other mapping can take the address
+        // first while the tests run in parallel.
+        let hint = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PAGE as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(hint, libc::MAP_FAILED);
+        let errno = -i64::from(libc::ENOMEM);
+        fail_next_protect(errno);
+        let r = map(
+            rw.as_raw_fd(),
+            &lib,
+            hint as u64,
+            PAGE,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE | libc::MAP_FIXED,
+            SLOT_OFF,
+        );
+        assert_eq!(r, Some(errno));
+        // Nothing is left at the address: mprotect reports an unmapped range.
+        let m = unsafe { libc::mprotect(hint, PAGE as usize, libc::PROT_READ) };
+        assert_eq!(m, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOMEM)
+        );
     }
 }
