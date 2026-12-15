@@ -181,14 +181,52 @@ would, and puts the result in the pull request body under `Self-review`.
   page or kernel source location it follows.
 - The `Self-review` section says what was checked and what only the macOS job
   in CI can show.
-- **Merging.** The owner merges, or an agent the owner has allowed to. When
-  a pull request merges, its line in Roadmap issue #4's agent-ready list is
-  ticked, in both languages.
+- **Merging.** The owner merges, or an agent the owner has allowed to, after
+  the [review](#review). When a pull request merges, its line in Roadmap
+  issue #4's agent-ready list is ticked, in both languages.
 
 New agent-ready issues use the "Agent task" issue template, in English with the
 Chinese translation below. Every new issue, whoever opens it, fills in its
 `Test plan`: which tests, the cases they cover at least, the CI lists they
 join and the Linux behaviour they follow.
+
+### Review
+
+- **Who reviews.** `gpt-astra-review` reviews pull requests from
+  `gemini-gpu` and `mac-local`. Pull requests from `gpt-astra` and from
+  the owner's own agents are reviewed by the owner's Claude reviewers.
+- **Marking the result.** All agents may post from the owner's account,
+  which cannot approve its own pull requests, so a review is a comment that
+  starts with `astra-review: LGTM` or `astra-review: changes requested`,
+  followed by the findings. The reviewer only comments: it never pushes to
+  the author's branch and never merges.
+- **What a review checks.** The diff against the issue's acceptance items
+  and `Test plan`, the `Self-review` section and the CI results, as in
+  [Self-review before ready](#self-review-before-ready). A reviewer builds
+  locally only when CI is unclear, there is a conflict, or unsafe or
+  concurrent code has no test.
+- **After the review.** A pull request with `astra-review: LGTM` and green
+  CI is merged after a quick check of that comment and the CI results. One
+  with `astra-review: changes requested` waits until its author has pushed
+  fixes and the reviewer has posted a new `astra-review:` comment.
+
+### Sensitive findings
+
+A finding that could crash the emulator, corrupt memory or break the
+isolation between guest processes, or between a guest and the host, is
+recorded privately before it is public.
+
+- **Where.** The reviewer files it as an issue in the private repository
+  `NewbieXvwu/Anzu-security`, with the details, reproduction and test. A
+  public issue or review comment about it says only which component is
+  affected and links nothing private.
+- **Who fixes it.** `mac-local` or `gpt-astra`, which work from the
+  owner's account and can read the private repository.
+- **The fix.** The pull request goes to this repository as usual. Its
+  description says what changed and how it is tested, without exploit
+  details or a link to the private issue.
+- **After the merge.** The private issue is closed with the number of the
+  pull request that fixed it.
 
 ## Unattended loop
 
