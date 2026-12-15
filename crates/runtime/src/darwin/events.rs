@@ -318,10 +318,14 @@ struct PollFd {
 
 // asm-generic/poll.h. Darwin shares the low bits; its POLLWRNORM is
 // POLLOUT and its POLLWRBAND is Linux's POLLWRNORM.
+const POLLIN: i16 = 0x1;
+const POLLPRI: i16 = 0x2;
 const POLLOUT: i16 = 0x4;
 const POLLERR: i16 = 0x8;
 const POLLHUP: i16 = 0x10;
 const POLLNVAL: i16 = 0x20;
+const POLLRDNORM: i16 = 0x40;
+const POLLRDBAND: i16 = 0x80;
 const POLLWRNORM: i16 = 0x100;
 const POLLWRBAND: i16 = 0x200;
 /// What poll reports whether asked or not.
@@ -386,6 +390,97 @@ pub(super) fn ppoll(a: [u64; 6]) -> i64 {
         wait()
     };
     result(r)
+}
+
+/// `pselect6(n, readfds, writefds, exceptfds, timeout, sigmask)`:
+/// `select` on `ppoll`'s machinery, as Linux's `do_select` in
+/// fs/select.c builds it on each file's poll. `sigmask` points at
+/// `{ const sigset_t *ss; size_t ss_len; }`. A descriptor in a set that
+/// is not open fails the call with `EBADF`; the sets are written back
+/// only on success.
+pub(super) fn pselect6(a: [u64; 6]) -> i64 {
+    // Linux reads no further than its descriptor table; bionic's fd_set
+    // ends at FD_SETSIZE.
+    const FD_SETSIZE: usize = 1024;
+    // fs/select.c: what each set reports.
+    const IN: i16 = POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR;
+    const OUT: i16 = POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR;
+    const EX: i16 = POLLPRI;
+    let Ok(n) = usize::try_from(a[0] as i32) else {
+        return -EINVAL;
+    };
+    let n = n.min(FD_SETSIZE);
+    let timeout = match timespec(a[4]) {
+        Ok(t) => t,
+        Err(e) => return -e,
+    };
+    let mask = if a[5] == 0 {
+        None
+    } else {
+        // SAFETY: a guest pointer to the sigmask pair.
+        let [ss, len] = unsafe { *(a[5] as *const [u64; 2]) };
+        if ss == 0 {
+            None
+        } else if len != 8 {
+            return -EINVAL;
+        } else {
+            // SAFETY: a guest pointer to a sigset_t.
+            Some(unsafe { *(ss as *const u64) })
+        }
+    };
+    let sets: Vec<Option<&mut [u64]>> = a[1..4]
+        .iter()
+        .map(|&at| {
+            // SAFETY: the guest passed sets of n bits.
+            (at != 0)
+                .then(|| unsafe { std::slice::from_raw_parts_mut(at as *mut u64, n.div_ceil(64)) })
+        })
+        .collect();
+    let has = |set: usize, fd: usize| {
+        sets[set]
+            .as_ref()
+            .is_some_and(|s| s[fd / 64] & 1 << (fd % 64) != 0)
+    };
+    let mut fds = Vec::new();
+    for fd in 0..n {
+        let events = [IN, OUT, EX]
+            .iter()
+            .enumerate()
+            .filter(|&(set, _)| has(set, fd))
+            .fold(0, |e, (_, bits)| e | bits);
+        if events != 0 {
+            if files::get(fd as i32).is_err() {
+                return -EBADF;
+            }
+            fds.push(PollFd {
+                fd: fd as i32,
+                events,
+                revents: 0,
+            });
+        }
+    }
+    let mut wait = || poll(&mut fds, timeout);
+    let r = match mask {
+        Some(set) => signal::with_wait_mask(set, wait),
+        None => wait(),
+    };
+    if let Err(e) = r {
+        return -e;
+    }
+    let mut count = 0;
+    for (set, bits) in sets.into_iter().zip([IN, OUT, EX]) {
+        let Some(set) = set else { continue };
+        let asked = set.to_vec();
+        set.fill(0);
+        for p in &fds {
+            let fd = p.fd as usize;
+            if asked[fd / 64] & 1 << (fd % 64) != 0 && p.revents & bits != 0 {
+                set[fd / 64] |= 1 << (fd % 64);
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Polls `fds` until one is ready, `timeout` passes or a signal is due.
