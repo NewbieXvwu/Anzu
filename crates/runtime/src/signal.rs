@@ -373,6 +373,49 @@ impl Default for Actions {
     }
 }
 
+/// Access to one process's dispositions. Darwin masks local signals before
+/// entering, so a handler cannot spin on its own interrupted writer.
+#[cfg(any(test, target_vendor = "apple"))]
+#[derive(Default)]
+pub(crate) struct PublishedActions {
+    held: std::sync::atomic::AtomicBool,
+    table: std::cell::UnsafeCell<Actions>,
+}
+
+#[cfg(any(test, target_vendor = "apple"))]
+// SAFETY: the table is only borrowed while holding the exclusive gate.
+unsafe impl Sync for PublishedActions {}
+
+#[cfg(any(test, target_vendor = "apple"))]
+impl PublishedActions {
+    // Callers keep guest transfers and frame construction outside the gate.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Actions) -> R) -> R {
+        use std::sync::atomic::Ordering;
+        #[cfg(target_vendor = "apple")]
+        let old = crate::darwin::signal::block_all();
+        while self.held.swap(true, Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        // SAFETY: the acquire above excludes other access until the release.
+        let result = f(unsafe { &mut *self.table.get() });
+        self.held.store(false, Ordering::Release);
+        #[cfg(target_vendor = "apple")]
+        crate::darwin::signal::restore_mask(&old);
+        result
+    }
+
+    pub(crate) fn select(&self, s: u32, reset: impl FnOnce(Action)) -> Action {
+        self.with(|table| {
+            let a = *table.get(s);
+            if a.catches() && a.flags & SA_RESETHAND != 0 {
+                table.set(s, Action::default());
+                reset(Action::default());
+            }
+            a
+        })
+    }
+}
+
 impl Actions {
     pub fn get(&self, sig: u32) -> &Action {
         &self.0[sig as usize - 1]
@@ -428,6 +471,19 @@ impl Thread {
         saved_mask: u64,
     ) -> (FrameAddrs, AltStack, Context) {
         let action = *actions.get(sig);
+        if action.flags & SA_RESETHAND != 0 {
+            actions.set(sig, Action::default());
+        }
+        self.deliver_selected(action, ctx, sig, saved_mask)
+    }
+
+    pub(crate) fn deliver_selected(
+        &mut self,
+        action: Action,
+        ctx: &Context,
+        sig: u32,
+        saved_mask: u64,
+    ) -> (FrameAddrs, AltStack, Context) {
         let sp = if action.flags & SA_ONSTACK != 0
             && self.altstack.flags & SS_DISABLE == 0
             && !self.altstack.contains(ctx.sp)
@@ -444,9 +500,6 @@ impl Thread {
             self.mask |= bit(sig);
         }
         self.mask &= !UNBLOCKABLE;
-        if action.flags & SA_RESETHAND != 0 {
-            actions.set(sig, Action::default());
-        }
         (addrs, stack, handler)
     }
 
@@ -504,6 +557,47 @@ pub fn wait_status_to_linux(darwin: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_shot_is_consumed_once_and_frame_uses_selected_action() {
+        let table = PublishedActions::default();
+        let action = Action {
+            handler: 0x5000,
+            flags: SA_RESETHAND,
+            mask: bit(12),
+            ..Action::default()
+        };
+        table.with(|a| a.set(10, action));
+        let barrier = std::sync::Barrier::new(2);
+        let take = || {
+            barrier.wait();
+            table.select(10, |_| {})
+        };
+        let mut pair = std::thread::scope(|scope| {
+            let other = scope.spawn(take);
+            [take(), other.join().unwrap()]
+        });
+        pair.sort_by_key(|a| a.handler);
+        assert_eq!(pair, [Action::default(), action]);
+        table.with(|a| {
+            a.set(
+                10,
+                Action {
+                    handler: 0x6000,
+                    ..Action::default()
+                },
+            )
+        });
+        let mut thread = Thread::default();
+        let ctx = Context {
+            sp: 0x400000,
+            ..Context::default()
+        };
+        let (_, _, handler) = thread.deliver_selected(pair[1], &ctx, 10, 0);
+        assert_eq!(handler.pc, action.handler);
+        assert_eq!(thread.mask, bit(10) | bit(12));
+        assert_eq!(table.select(10, |_| {}).handler, 0x6000);
+    }
 
     #[test]
     fn maps_both_ways() {
