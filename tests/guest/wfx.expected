@@ -1,0 +1,7 @@
+wfi: ok
+wfit ~0: ok
+wfit 1<<62: ok
+wfit cntvct+1: ok
+wfe: ok
+wfet cntvct+100: ok
+wfi and wfit with a SIGILL handler: ok
