@@ -6,6 +6,8 @@
 //! driver:
 //! - `drivers/gpu/drm/drm_ioctl.c`: `drm_ioctl`, `drm_version`, `drm_copy_field`,
 //!   `drm_getcap`
+//! - `drivers/gpu/drm/drm_syncobj.c`: `drm_syncobj_create_ioctl`,
+//!   `drm_syncobj_destroy_ioctl`
 //! - `drivers/gpu/drm/drm_gem.c`: `drm_gem_close_ioctl`, `drm_gem_handle_delete`,
 //!   `drm_gem_dumb_map_offset`
 //! - `drivers/gpu/drm/drm_dumb_buffers.c`: `drm_mode_create_dumb_ioctl`,
@@ -34,8 +36,9 @@ use anzu_abi::drm::{
     DRM_CAP_VBLANK_HIGH_CRTC, DRM_CLOEXEC, DRM_COMMAND_BASE, DRM_IOCTL_BASE, DRM_IOCTL_GEM_CLOSE,
     DRM_IOCTL_GET_CAP, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB,
     DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
-    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_GET_CAPS,
-    DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,
+    DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_VERSION,
+    DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM,
+    DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,
     DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
     DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_PRIME_CAP_EXPORT,
     DRM_PRIME_CAP_IMPORT, DRM_RDWR, DRM_VIRTGPU_CONTEXT_INIT, DRM_VIRTGPU_GET_CAPS,
@@ -53,8 +56,8 @@ use anzu_abi::drm::{
 use anzu_abi::errno::{EEXIST, EINVAL, ENOENT, ENOSYS, ENOTTY, EOPNOTSUPP};
 
 use crate::backend::{
-    Backend, BlobMapping, ContextInitParams, MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN, MAX_RINGS,
-    ResourceCreateBlobParams, ResourceCreateParams, TransferBox, TransferParams,
+    Backend, BackendFeatures, BlobMapping, ContextInitParams, MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN,
+    MAX_RINGS, ResourceCreateBlobParams, ResourceCreateParams, TransferBox, TransferParams,
 };
 use crate::gem::{DmaBuf, GemObject, GemTable, ResourceKind, ResourceOwner};
 use crate::mem::UserMemory;
@@ -99,6 +102,24 @@ const MAX_CONTEXT_INIT_PARAMS: u32 = 4;
 
 /// Size of `struct drm_virtgpu_context_set_param` on arm64 Linux (2 × `u64`).
 const CONTEXT_SET_PARAM_SIZE: usize = 16;
+
+/// Whether `DrmFile` implements the DRM syncobj ioctls (`SYNCOBJ_CREATE` /
+/// `SYNCOBJ_DESTROY`, `drivers/gpu/drm/drm_syncobj.c`). `DRM_CAP_SYNCOBJ` and
+/// `DRM_CAP_SYNCOBJ_TIMELINE` are gated on this flag so `GET_CAP` never
+/// advertises sync objects while `SYNCOBJ_CREATE` is unsupported.
+const SUPPORTS_SYNCOBJ_IOCTLS: bool = false;
+
+/// Computes the effective `(DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE)` bits
+/// given ioctl implementation support and backend features
+/// (`drivers/gpu/drm/drm_ioctl.c`, `drm_getcap`; `drivers/gpu/drm/drm_syncobj.c`).
+///
+/// Timeline sync objects require base `DRIVER_SYNCOBJ`, and neither capability
+/// is advertised when `supports_syncobj_ioctls` is false.
+fn resolve_syncobj_caps(supports_syncobj_ioctls: bool, features: &BackendFeatures) -> (bool, bool) {
+    let syncobj = supports_syncobj_ioctls && features.has_syncobj;
+    let timeline = syncobj && features.has_syncobj_timeline;
+    (syncobj, timeline)
+}
 
 /// Stack scratch buffer size for ioctl argument staging, matching
 /// `stack_kdata[128]` in `drivers/gpu/drm/drm_ioctl.c`.
@@ -390,6 +411,8 @@ impl<B: Backend + 'static> DrmFile<B> {
             n if n == ioc_nr(DRM_IOCTL_MODE_CREATE_DUMB) => DRM_IOCTL_MODE_CREATE_DUMB,
             n if n == ioc_nr(DRM_IOCTL_MODE_MAP_DUMB) => DRM_IOCTL_MODE_MAP_DUMB,
             n if n == ioc_nr(DRM_IOCTL_MODE_DESTROY_DUMB) => DRM_IOCTL_MODE_DESTROY_DUMB,
+            n if n == ioc_nr(DRM_IOCTL_SYNCOBJ_CREATE) => DRM_IOCTL_SYNCOBJ_CREATE,
+            n if n == ioc_nr(DRM_IOCTL_SYNCOBJ_DESTROY) => DRM_IOCTL_SYNCOBJ_DESTROY,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_MAP => DRM_IOCTL_VIRTGPU_MAP,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_GETPARAM => DRM_IOCTL_VIRTGPU_GETPARAM,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_CREATE => {
@@ -448,6 +471,10 @@ impl<B: Backend + 'static> DrmFile<B> {
             DRM_IOCTL_MODE_CREATE_DUMB => self.ioctl_mode_create_dumb(&mut kbuf[..drv_size]),
             DRM_IOCTL_MODE_MAP_DUMB => self.ioctl_mode_map_dumb(&mut kbuf[..drv_size]),
             DRM_IOCTL_MODE_DESTROY_DUMB => self.ioctl_mode_destroy_dumb(&kbuf[..drv_size]),
+            // `drm_syncobj_create_ioctl` / `drm_syncobj_destroy_ioctl` in
+            // `drivers/gpu/drm/drm_syncobj.c` return `-EOPNOTSUPP` when
+            // `!drm_core_check_feature(dev, DRIVER_SYNCOBJ)`.
+            DRM_IOCTL_SYNCOBJ_CREATE | DRM_IOCTL_SYNCOBJ_DESTROY => Err(EOPNOTSUPP),
             DRM_IOCTL_VIRTGPU_MAP => self.ioctl_virtgpu_map(&mut kbuf[..drv_size]),
             DRM_IOCTL_VIRTGPU_GETPARAM => self.ioctl_virtgpu_getparam(&kbuf[..drv_size], mem),
             DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => {
@@ -537,10 +564,12 @@ impl<B: Backend + 'static> DrmFile<B> {
             c if c == u64::from(DRM_CAP_PRIME) => {
                 Some(u64::from(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT))
             }
-            c if c == u64::from(DRM_CAP_SYNCOBJ) => Some(u64::from(features.has_syncobj)),
-            c if c == u64::from(DRM_CAP_SYNCOBJ_TIMELINE) => {
-                Some(u64::from(features.has_syncobj_timeline))
-            }
+            c if c == u64::from(DRM_CAP_SYNCOBJ) => Some(u64::from(
+                resolve_syncobj_caps(SUPPORTS_SYNCOBJ_IOCTLS, &features).0,
+            )),
+            c if c == u64::from(DRM_CAP_SYNCOBJ_TIMELINE) => Some(u64::from(
+                resolve_syncobj_caps(SUPPORTS_SYNCOBJ_IOCTLS, &features).1,
+            )),
             _ => None,
         };
         if let Some(val) = render_value {
@@ -1316,4 +1345,36 @@ fn write_u32(buf: &mut [u8], offset: usize, val: u32) {
 
 fn write_u64(buf: &mut [u8], offset: usize, val: u64) {
     buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+}
+
+#[cfg(test)]
+mod syncobj_cap_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_syncobj_caps_enforces_support_and_timeline_dependency() {
+        let cases = [
+            (false, false, false, (false, false)),
+            (false, true, false, (false, false)),
+            (false, false, true, (false, false)),
+            (false, true, true, (false, false)),
+            (true, false, false, (false, false)),
+            (true, true, false, (true, false)),
+            // Timeline depends on base DRIVER_SYNCOBJ.
+            (true, false, true, (false, false)),
+            (true, true, true, (true, true)),
+        ];
+        for (ioctls, has_syncobj, has_timeline, expected) in cases {
+            let features = BackendFeatures {
+                has_syncobj,
+                has_syncobj_timeline: has_timeline,
+                ..BackendFeatures::default()
+            };
+            assert_eq!(
+                resolve_syncobj_caps(ioctls, &features),
+                expected,
+                "ioctls={ioctls} syncobj={has_syncobj} timeline={has_timeline}"
+            );
+        }
+    }
 }

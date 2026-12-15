@@ -57,9 +57,11 @@ pub struct BackendFeatures {
     pub has_modeset: bool,
     /// `DRIVER_ATOMIC` (used by `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`).
     pub has_atomic: bool,
-    /// `DRIVER_SYNCOBJ` (`DRM_CAP_SYNCOBJ`).
+    /// `DRIVER_SYNCOBJ` (`DRM_CAP_SYNCOBJ`). Only advertised when `DrmFile`
+    /// implements the DRM syncobj ioctls (`SYNCOBJ_CREATE`/`SYNCOBJ_DESTROY`).
     pub has_syncobj: bool,
-    /// `DRIVER_SYNCOBJ_TIMELINE` (`DRM_CAP_SYNCOBJ_TIMELINE`).
+    /// `DRIVER_SYNCOBJ_TIMELINE` (`DRM_CAP_SYNCOBJ_TIMELINE`). Requires
+    /// `has_syncobj` as well as DRM syncobj ioctl support.
     pub has_syncobj_timeline: bool,
     /// `mode_config.preferred_depth` (`DRM_CAP_DUMB_PREFERRED_DEPTH`).
     pub preferred_depth: u32,
@@ -87,8 +89,8 @@ impl Default for BackendFeatures {
             has_context_init: true,
             has_modeset: true,
             has_atomic: true,
-            has_syncobj: true,
-            has_syncobj_timeline: true,
+            has_syncobj: false,
+            has_syncobj_timeline: false,
             preferred_depth: 0,
             prefer_shadow: false,
             cursor_width: 64,
