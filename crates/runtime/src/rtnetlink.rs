@@ -971,14 +971,18 @@ impl RouteNetlink {
         // Queue the batch while still holding the model lock: a second writer
         // cannot queue its batch until this one has, and a batch queued by a
         // writer that is not the drainer is picked up by the current drainer
-        // after the batch ahead of it.
+        // after the batch ahead of it. Keep `draining` set whenever a batch is
+        // queued, whether or not this caller becomes the drainer: a writer
+        // that saw it set must not clear the flag of the drainer already
+        // running, or a third writer could start a concurrent or recursive
+        // drain while that drainer is still dispatching observers.
         let drain = {
             let mut pending = self.pending.lock().unwrap();
             let mut drain = false;
             if !notes.is_empty() {
                 pending.batches.push_back(notes);
                 drain = !pending.draining;
-                pending.draining = drain;
+                pending.draining = true;
             }
             drain
         };
@@ -991,8 +995,9 @@ impl RouteNetlink {
     /// Dispatches queued notification batches in commit order until the queue
     /// is empty, then clears the draining flag in the same lock acquisition
     /// that observes the queue empty. A writer that queues a batch while this
-    /// runs sees `draining` set and returns; this loop pops and dispatches its
-    /// batch next, so no wakeup is lost and order is preserved.
+    /// runs sees `draining` set, leaves it set and returns; this loop pops and
+    /// dispatches its batch next, so no wakeup is lost, only this drainer
+    /// dispatches, and order is preserved.
     fn drain_notifications(&self, hub: Option<&NetlinkHub>) {
         let _reset = ResetOnPanic {
             pending: &self.pending,
@@ -2365,6 +2370,70 @@ mod tests {
         );
         assert_eq!(recv(&v6addr).len(), 1);
         assert!(recv(&requester).is_empty());
+    }
+
+    /// A subscriber's readiness callback may call `set_carrier` itself. The
+    /// updates it queues must wait for the batch being dispatched: the active
+    /// drainer dispatches them after the callback returns, in commit order, so
+    /// no recursive or concurrent drainer runs observers early.
+    #[test]
+    fn callbacks_do_not_dispatch_their_updates_recursively() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (hub, rt, _requester) = setup();
+        let links = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        links.bind(nl_addr(0, RTMGRP_LINK), 100).unwrap();
+
+        // Counts readiness callbacks; during the first one, commit two more
+        // carrier states (up, then down) before sampling the count.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (sample_tx, sample_rx) = channel();
+        let sample_tx = Mutex::new(sample_tx);
+        let callback_calls = Arc::clone(&calls);
+        let callback_rt = Arc::clone(&rt);
+        let observer = links
+            .register_waiter(
+                EPOLLIN,
+                false,
+                Arc::new(move |_event| {
+                    if callback_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Queue the second and third notifications from
+                        // inside the first callback; they must not dispatch
+                        // before this callback returns.
+                        assert!(callback_rt.set_carrier(2, true));
+                        assert!(callback_rt.set_carrier(2, false));
+                        let _ = sample_tx
+                            .lock()
+                            .unwrap()
+                            .send(callback_calls.load(Ordering::SeqCst));
+                    }
+                }),
+            )
+            .expect("socket wait queue is open");
+
+        assert!(rt.set_carrier(2, false));
+        let sampled = sample_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first readiness callback did not run");
+        let total = calls.load(Ordering::SeqCst);
+        // While the first update's batch is still being dispatched, only the
+        // first callback has run when it samples; the two updates it queued
+        // wait for the drainer, which then runs both: three callbacks in all.
+        assert_eq!(
+            (sampled, total),
+            (1, 3),
+            "updates queued from a callback must not dispatch while it runs"
+        );
+        links.unregister_waiter(observer);
+
+        // The three states still arrive in commit order: down, up, down.
+        let got: Vec<u8> = recv_notes(&links)
+            .iter()
+            .map(|(_, _, body)| get(&parse_attrs(&body[16..]), IFLA_CARRIER)[0])
+            .collect();
+        assert_eq!(got, [0, 1, 0]);
     }
 
     /// Two writers change the same link's carrier at the same time. The first
