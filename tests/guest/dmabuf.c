@@ -51,10 +51,12 @@ static int send_fd(int sock, int fd) {
 }
 
 static int count_open_fds(void) {
+    int saved_errno = errno;
     int count = 0;
     for (int i = 0; i < 256; i++) {
         if (fcntl(i, F_GETFD) != -1) count++;
     }
+    errno = saved_errno;
     return count;
 }
 
@@ -312,8 +314,9 @@ int main(void) {
                 };
                 errno = 0;
                 ssize_t rr = recvmsg(u_sv[1], &r_msg, 0);
+                int saved_errno = errno;
                 int after_fds = count_open_fds();
-                ro_ctrl_ok = rr < 0 && errno == EFAULT && before_fds == after_fds;
+                ro_ctrl_ok = rr < 0 && saved_errno == EFAULT && before_fds == after_fds;
             }
             munmap(ro_page, page);
         }
