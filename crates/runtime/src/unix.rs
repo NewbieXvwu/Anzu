@@ -240,7 +240,10 @@ impl UnixAddr {
         let mut raw = [0u8; SOCKADDR_UN_SIZE];
         raw[..2].copy_from_slice(&addr.sun_family.to_ne_bytes());
         for (i, &c) in addr.sun_path.iter().enumerate() {
-            raw[2 + i] = c as u8;
+            // `c_char` is `i8` on some targets and `u8` on others; `to_ne_bytes`
+            // keeps the bit pattern without a cast that is a no-op (and a clippy
+            // error) where `c_char` is `u8`.
+            raw[2 + i] = c.to_ne_bytes()[0];
         }
         Self::parse_raw(&raw[..addrlen])
     }
@@ -261,14 +264,14 @@ impl UnixAddr {
                 let n = name.len().min(SUN_PATH_MAX - 1);
                 sa.sun_path[0] = 0;
                 for (i, &b) in name[..n].iter().enumerate() {
-                    sa.sun_path[1 + i] = b as core::ffi::c_char;
+                    sa.sun_path[1 + i] = core::ffi::c_char::from_ne_bytes([b]);
                 }
                 (sa, (SUN_FAMILY_LEN + 1 + n) as u32)
             }
             Self::Path(path) => {
                 let n = path.len().min(SUN_PATH_MAX);
                 for (i, &b) in path[..n].iter().enumerate() {
-                    sa.sun_path[i] = b as core::ffi::c_char;
+                    sa.sun_path[i] = core::ffi::c_char::from_ne_bytes([b]);
                 }
                 let addrlen = if n < SUN_PATH_MAX {
                     SUN_FAMILY_LEN + n + 1
@@ -2762,6 +2765,37 @@ mod tests {
             UnixAddr::from_sockaddr_un(&sa, len as usize),
             Ok(Some(path))
         );
+    }
+
+    #[test]
+    fn sockaddr_roundtrip_bytes_above_0x7f() {
+        // `sun_path` bytes are copied as they are (`man 7 unix`), including
+        // values >= 0x80, whatever `c_char`'s signedness is on the target.
+        let path_bytes = b"/run/\x80\xff.sock".to_vec();
+        let path = UnixAddr::Path(path_bytes.clone());
+        let (sa, len) = path.to_sockaddr_un();
+        assert_eq!(len as usize, 2 + path_bytes.len() + 1);
+        let stored: Vec<u8> = sa.sun_path[..path_bytes.len()]
+            .iter()
+            .map(|c| c.to_ne_bytes()[0])
+            .collect();
+        assert_eq!(stored, path_bytes);
+        assert_eq!(
+            UnixAddr::from_sockaddr_un(&sa, len as usize),
+            Ok(Some(path))
+        );
+
+        let name = vec![0x80, 0xff, b'x'];
+        let abs = UnixAddr::Abstract(name.clone());
+        let (sa, len) = abs.to_sockaddr_un();
+        assert_eq!(len as usize, 2 + 1 + name.len());
+        assert_eq!(sa.sun_path[0].to_ne_bytes()[0], 0);
+        let stored: Vec<u8> = sa.sun_path[1..1 + name.len()]
+            .iter()
+            .map(|c| c.to_ne_bytes()[0])
+            .collect();
+        assert_eq!(stored, name);
+        assert_eq!(UnixAddr::from_sockaddr_un(&sa, len as usize), Ok(Some(abs)));
     }
 
     #[test]
