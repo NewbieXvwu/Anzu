@@ -4,6 +4,9 @@
 // and a file descriptor, and gets a reply. Needs the runtime's binder
 // device; real Linux needs binderfs mounted in the root.
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <linux/android/binder.h>
 #include <stddef.h>
@@ -81,7 +84,39 @@ static int open_binder(void) {
     return area == MAP_FAILED ? -1 : fd;
 }
 
+static atomic_int done;
+static pthread_t reader;
+static void catch_signal(int sig) { (void)sig; }
+
+static void *interrupt_read(void *unused) {
+    for (int i = 0; i < 500 && !done; i++) {
+        usleep(2000);
+        if (!done) pthread_kill(reader, SIGUSR1);
+    }
+    if (!done) _exit(124);
+    return NULL;
+}
+
+static int first_read(void) {
+    int fd = open_binder();
+    if (fd < 0 || fcntl(fd, F_SETFL, 0)) return 0;
+    struct sigaction sa = {.sa_handler = catch_signal};
+    if (sigaction(SIGUSR1, &sa, NULL)) return 0;
+    reader = pthread_self();
+    pthread_t sender;
+    if (pthread_create(&sender, NULL, interrupt_read, NULL)) return 0;
+    struct got g;
+    int ok = talk(fd, NULL, 0, &g) == -1 && errno == EINTR;
+    done = 1;
+    pthread_join(sender, NULL);
+    ok = ok && !fcntl(fd, F_SETFL, O_NONBLOCK) &&
+         talk(fd, NULL, 0, &g) == -1 && errno == EAGAIN;
+    close(fd);
+    return ok;
+}
+
 int main(void) {
+    check("first blocking read interrupted", first_read());
     int sm = open_binder();
     check("open and map", sm >= 0);
     if (sm < 0) return 1;

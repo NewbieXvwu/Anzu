@@ -142,12 +142,16 @@ impl ProcState {
     }
 }
 
+/// A single blocking BINDER_WRITE_READ, independent of tid reuse.
+#[derive(Clone, Default)]
+pub struct ReadCall(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
 struct ThreadState<F> {
     id: rb::ThreadId,
     inbox: VecDeque<Inbound<F>>,
     /// Frames read from the broker, for `Wait`.
     read: u64,
-    interrupted: bool,
+    interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     closed: bool,
     error: ExtendedError,
     /// Stack of target processes for active outgoing synchronous calls.
@@ -392,12 +396,22 @@ impl<F> Device<F> {
         self.notify();
     }
 
-    /// Wakes `thread` from a blocking read with `EINTR`, for a signal.
-    pub fn interrupt(&self, thread: Thread) {
-        if let Some(ts) = self.lock().threads.get_mut(&thread) {
-            ts.interrupted = true;
-        }
-        self.notify();
+    /// Register a distinct interruption token before the pending-signal
+    /// check. Replacing it retires every earlier call on this thread.
+    pub fn register_read(&self, thread: Thread) -> Result<ReadCall, Error> {
+        let mut st = self.lock();
+        st.ensure_thread(thread)?;
+        let call = ReadCall::default();
+        st.threads.get_mut(&thread).unwrap().interrupt = Some(call.0.clone());
+        Ok(call)
+    }
+
+    /// Synchronize with the final predicate check before the condvar wait.
+    /// A delayed wake alone cannot interrupt any subsequent read.
+    pub fn interrupt(&self, call: &ReadCall) {
+        let _state = self.lock();
+        call.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_all();
     }
 
     /// Whether `thread` has something to read now, for `poll`. Like a
@@ -707,6 +721,7 @@ impl<F> Device<F> {
             return Err(Error::Invalid);
         }
         st.ensure_thread(thread)?;
+        let interrupt = st.threads.get_mut(&thread).unwrap().interrupt.take();
 
         if bwr.write_size > bwr.write_consumed {
             let len = usize::try_from(bwr.write_size).map_err(|_| Error::Fault)?;
@@ -759,7 +774,11 @@ impl<F> Device<F> {
                     }
                 }
                 let ts = st.threads.get_mut(&thread).ok_or(Error::Invalid)?;
-                if nonblock || std::mem::take(&mut ts.interrupted) {
+                if nonblock
+                    || interrupt
+                        .as_ref()
+                        .is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+                {
                     // The broker keeps Wait active until delivery. Its ExitLooper
                     // withdraws that offer without clearing looper membership.
                     if !ts.closed {
@@ -861,7 +880,7 @@ impl<F> State<F> {
                 id,
                 inbox: VecDeque::new(),
                 read: 0,
-                interrupted: false,
+                interrupt: None,
                 closed: false,
                 error: ExtendedError {
                     id: 0,

@@ -589,11 +589,11 @@ fn a_blocking_read_waits_for_work_and_can_be_interrupted() {
         let (_, got, _) = only_delivery(&mut svc, &rs);
         assert_eq!(got.data, b"wake");
         // A second blocking read ends with EINTR when interrupted.
-        let blocked = svc.thread;
+        let blocked = svc.dev.register_read(svc.thread).unwrap();
         let dev = svc.dev.clone();
         let interrupter = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            dev.interrupt(blocked);
+            dev.interrupt(&blocked);
         });
         let free = Command::FreeBuffer(got.tr.buffer);
         let r = svc.talk(&[free], true, false);
@@ -1310,7 +1310,7 @@ fn interrupted_read_does_not_reserve_the_next_call() {
         client_handle,
         ..
     } = world();
-    dev.interrupt(svc.thread);
+    dev.interrupt(&dev.register_read(svc.thread).unwrap());
     assert_eq!(svc.talk(&[], true, false), Err(Error::Interrupted));
     let call = client.call(client_handle, ECHO, 0, b"", &[]);
     client.talk(&[call], false, true).unwrap();
@@ -1485,15 +1485,32 @@ fn first_blocking_read_observes_early_interrupt() {
     let dev = Arc::new(Device::<String>::new());
     let mem = Arc::new(Mutex::new(vec![0; 3 * REGION as usize]));
     let mut p = P::new(&dev, &mem, 1);
-    dev.interrupt(p.thread);
-    let d = dev.clone();
-    let t = p.thread;
+    let first_call = dev.register_read(p.thread).unwrap();
+    dev.interrupt(&first_call);
     let (tx, rx) = std::sync::mpsc::channel();
     let h = std::thread::spawn(move || {
-        tx.send(p.talk(&[], true, false)).unwrap();
+        let result = p.talk(&[], true, false);
+        tx.send(result).unwrap();
+        p
     });
-    let first = rx.recv_timeout(std::time::Duration::from_millis(500));
-    d.interrupt(t);
-    h.join().unwrap();
+    let first = rx.recv_timeout(std::time::Duration::from_secs(2));
+    if first.is_err() {
+        dev.interrupt(&first_call);
+    }
+    let mut p = h.join().unwrap();
     assert_eq!(first, Ok(Err(Error::Interrupted)));
+    let second = dev.register_read(p.thread).unwrap();
+    dev.interrupt(&first_call);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || tx.send(p.talk(&[], true, false)).unwrap());
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
+    dev.interrupt(&second);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)),
+        Ok(Err(Error::Interrupted))
+    );
+    h.join().unwrap();
 }
