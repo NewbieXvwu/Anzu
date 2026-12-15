@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Adds what the image's own ART and app_process64 need to a guest root made
-by mini-root.sh: the ART, i18n, time zone data, Conscrypt and statsd APEXes,
-app_process64, system/etc/classpaths/bootclasspath.pb and its framework jars,
-the system libraries ART loads with dlopen, and every system library these link
-against. Nothing under OUT is committed.
+by mini-root.sh: the ART, i18n, time zone data, Conscrypt, statsd and
+tethering APEXes, app_process64, system/etc/classpaths/bootclasspath.pb and its
+framework jars, the system libraries ART and the framework load with dlopen, and
+every system library these link against. Nothing under OUT is committed.
 
     tests/guest/art-root.py ROOTFS OUT
     tests/guest/art-root.py --bootclasspath ROOT
@@ -18,13 +18,17 @@ import sys
 
 # System programs and libraries ART/app_process64 need beyond mini-root.sh.
 PROGRAMS = ["system/bin/app_process64"]
-DLOPENED = ["libartpalette-system.so"]
+# libhwui (from libandroid_runtime) opens libandroid.so for
+# AHardwareBuffer_fromHardwareBuffer and aborts without it.
+DLOPENED = ["libartpalette-system.so", "libandroid.so"]
 APEXES = [
     "com.android.art",
     "com.android.i18n",
     "com.android.tzdata",
     "com.android.conscrypt",
     "com.android.os.statsd",
+    # libandroid.so needs libcom.android.tethering.connectivity_native.so.
+    "com.android.tethering",
 ]
 BOOTCLASSPATH_PB = "system/etc/classpaths/bootclasspath.pb"
 
