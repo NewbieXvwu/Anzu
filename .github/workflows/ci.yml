@@ -81,7 +81,14 @@ jobs:
             echo sme= >> "$GITHUB_OUTPUT"
           elif [ "$SAME_REPO" = true ]; then
             echo mac=macos-26 >> "$GITHUB_OUTPUT"
-            echo "sme=$own" >> "$GITHUB_OUTPUT"
+            # Pull requests run guest / sme only when they touch code that
+            # handles the thread pointer; main runs it on every push.
+            sme_paths='^(crates/(translate|interp|elf)/|crates/runtime/src/(cpu\.rs|darwin/(entry|signal|mod|fork|task|translated)\.rs)|tests/guest/|\.github/workflows/(ci|guest)\.yml$)'
+            if grep -E "$sme_paths" "$RUNNER_TEMP/changed" >/dev/null; then
+              echo "sme=$own" >> "$GITHUB_OUTPUT"
+            else
+              echo sme= >> "$GITHUB_OUTPUT"
+            fi
           else
             echo mac=macos-26 >> "$GITHUB_OUTPUT"
             echo sme= >> "$GITHUB_OUTPUT"
