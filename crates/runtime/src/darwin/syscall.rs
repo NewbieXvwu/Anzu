@@ -125,6 +125,11 @@ fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     }
     let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
     if let Some(file) = &file
+        && let Some(r) = super::dmabuf::mmap(file, addr, len, host_prot, f, off, noreplace)
+    {
+        return r;
+    }
+    if let Some(file) = &file
         && !noreplace
         && let Some(r) = super::translated::mmap(file, addr, len, host_prot, f, off)
     {
@@ -181,7 +186,7 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
                 if r == -1 {
                     return errno();
                 }
-                let mut f = (r & libc::O_ACCMODE) as u64;
+                let mut f = super::dmabuf::accmode(&file).unwrap_or((r & libc::O_ACCMODE) as u64);
                 if r & libc::O_APPEND != 0 {
                     f |= LINUX_O_APPEND;
                 }
@@ -892,6 +897,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::IOCTL => match files::get(a[0] as i32) {
                 Ok(f) => super::uffd::ioctl(&f, a[1], a[2])
                     .or_else(|| super::binder::ioctl(&f, a[1], a[2]))
+                    .or_else(|| super::dmabuf::ioctl(&f, a[1], a[2]))
                     .unwrap_or(-ENOTTY),
                 Err(e) => -e,
             },
@@ -920,9 +926,14 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::DUP3 => fs::dup3(a[0] as i32, a[1] as i32, a[2]),
             nr::PIPE2 => fs::pipe2(a[0], a[1]),
             nr::SOCKET => super::propsock::socket(a),
+            nr::SOCKETPAIR => super::unixsock::socketpair(a),
             nr::CONNECT => super::propsock::connect(a),
-            nr::SENDTO => super::propsock::sendto(a),
-            nr::RECVFROM => super::propsock::recvfrom(a),
+            nr::SENDTO => super::unixsock::sendto(a).unwrap_or_else(|| super::propsock::sendto(a)),
+            nr::RECVFROM => {
+                super::unixsock::recvfrom(a).unwrap_or_else(|| super::propsock::recvfrom(a))
+            }
+            nr::SENDMSG => super::unixsock::sendmsg(a),
+            nr::RECVMSG => super::unixsock::recvmsg(a),
             _ => not_implemented(nr),
         }
     }

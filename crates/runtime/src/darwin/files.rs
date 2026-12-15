@@ -20,6 +20,7 @@ use crate::epoll::Epoll;
 use crate::eventfd::EventFd;
 use crate::fdtable::FdTable;
 use crate::timerfd::TimerFd;
+use crate::unix::UnixSocket;
 use crate::waitq::Pollable;
 
 /// A runtime object behind a descriptor.
@@ -29,6 +30,9 @@ pub(super) enum Object {
     Epoll(Arc<Epoll>),
     PropSock(Arc<PropSock>),
     Userfaultfd(Arc<super::uffd::Uffd>),
+    DmaHeap,
+    DmaBuf(super::dmabuf::Open),
+    UnixSock(Arc<UnixSocket<super::unixsock::SharedFile>>),
 }
 
 /// An open file.
@@ -55,6 +59,8 @@ impl Drop for File {
             Some(Object::Epoll(e)) => e.close(),
             Some(Object::PropSock(p)) => p.close(),
             Some(Object::Userfaultfd(u)) => u.close(),
+            Some(Object::UnixSock(s)) => s.close(),
+            Some(Object::DmaHeap) | Some(Object::DmaBuf(_)) => {}
             None => {}
         }
     }
@@ -79,6 +85,8 @@ impl File {
             Some(Object::Epoll(e)) => Some(e.clone() as Arc<dyn Pollable>),
             Some(Object::PropSock(p)) => Some(p.clone() as Arc<dyn Pollable>),
             Some(Object::Userfaultfd(u)) => Some(u.pollable()),
+            Some(Object::UnixSock(s)) => Some(s.clone() as Arc<dyn Pollable>),
+            Some(Object::DmaHeap) | Some(Object::DmaBuf(_)) => None,
             None => self
                 .binder
                 .as_ref()
@@ -131,6 +139,31 @@ pub fn install(file: File, cloexec: bool) -> i64 {
         Ok(fd) => fd.into(),
         Err(e) => -e,
     }
+}
+
+/// Reserves the lowest free descriptor without publishing a file yet.
+pub fn reserve() -> Result<i32, i64> {
+    with(|t| t.reserve())
+}
+
+/// Publishes staged `(fd, file, cloexec)` entries into their reserved slots.
+pub fn commit_reserved(entries: Vec<(i32, Arc<File>, bool)>) {
+    with(|t| {
+        for (fd, file, cloexec) in entries {
+            let _ = t.commit_reserved(fd, file, cloexec);
+        }
+    });
+}
+
+/// Cancels staged `(fd, file, cloexec)` reservations and drops the files
+/// outside the table lock.
+pub fn cancel_reserved(entries: Vec<(i32, Arc<File>, bool)>) {
+    with(|t| {
+        for (fd, _, _) in &entries {
+            t.cancel_reserved(*fd);
+        }
+    });
+    drop(entries);
 }
 
 /// Wraps a fresh host descriptor and installs it.
@@ -223,9 +256,11 @@ pub(super) mod guest;
 /// a slice made from the caller's pointer. Counters use one 64-bit word.
 fn object_io(file: &File, object: &Object, addr: u64, len: u64, read: bool) -> i64 {
     let limit = match object {
-        Object::PropSock(_) => 65536,
+        Object::PropSock(_) | Object::UnixSock(_) => 65536,
         Object::Userfaultfd(u) if read => return super::uffd::read(u, len),
-        Object::Epoll(_) | Object::Userfaultfd(_) => return -EINVAL,
+        Object::Epoll(_) | Object::Userfaultfd(_) | Object::DmaHeap | Object::DmaBuf(_) => {
+            return -EINVAL;
+        }
         Object::TimerFd(_) if !read => return -EINVAL,
         _ => 8,
     };

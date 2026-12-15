@@ -192,6 +192,8 @@ pub(super) fn read(f: &File, buf: u64, len: u64) -> Option<i64> {
         Object::Epoll(_) => -EINVAL,
         Object::PropSock(p) => result(p.recv(b)),
         Object::Userfaultfd(u) => super::uffd::read(u, len),
+        Object::UnixSock(s) => result(interruptible(|w| s.recv(b, 0, Some(w))).map(|r| r.len)),
+        Object::DmaHeap | Object::DmaBuf(_) => -EINVAL,
     })
 }
 
@@ -203,6 +205,10 @@ pub(super) fn write(f: &File, buf: u64, len: u64) -> Option<i64> {
         Object::EventFd(e) => result(interruptible(|w| e.write(b, Some(w)))),
         Object::TimerFd(_) | Object::Epoll(_) | Object::Userfaultfd(_) => -EINVAL,
         Object::PropSock(p) => result(p.send(b)),
+        Object::UnixSock(s) => result(interruptible(|w| {
+            s.send(b, 0, Some(w)).map_err(|e| e.errno)
+        })),
+        Object::DmaHeap | Object::DmaBuf(_) => -EINVAL,
     })
 }
 
@@ -212,6 +218,7 @@ pub(super) fn set_nonblock(f: &File, on: bool) {
         Some(Object::EventFd(e)) => e.set_nonblock(on),
         Some(Object::TimerFd(t)) => t.set_nonblock(on),
         Some(Object::Userfaultfd(u)) => u.set_nonblock(on),
+        Some(Object::UnixSock(s)) => s.set_nonblock(on),
         _ => {}
     }
 }
