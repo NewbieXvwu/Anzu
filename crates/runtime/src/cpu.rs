@@ -178,6 +178,9 @@ pub const INTERP_FEATURE_MAP: &[(anzu_interp::Features, Features)] = &[
     (anzu_interp::Features::USCAT, Features::FEAT_LSE2),
     (anzu_interp::Features::BF16, Features::FEAT_BF16),
     (anzu_interp::Features::I8MM, Features::FEAT_I8MM),
+    (anzu_interp::Features::CSSC, Features::FEAT_CSSC),
+    (anzu_interp::Features::HBC, Features::FEAT_HBC),
+    (anzu_interp::Features::WFXT, Features::FEAT_WFXT),
 ];
 
 /// Converts an [`anzu_interp::Features`] bitset into [`Features`] via
@@ -718,7 +721,7 @@ const fn build_sysregs(
     };
     let id_aa64pfr1_el1 = ssbs << 4;
 
-    // ID_AA64ISAR2_EL1: WFxT (3:0), RPRES (7:4), BC/HBC (47:44), CSSC (55:52).
+    // ID_AA64ISAR2_EL1: WFxT (3:0), RPRES (7:4), BC/HBC (23:20), CSSC (55:52).
     let wfxt: u64 = if f.contains(Features::FEAT_WFXT) {
         2
     } else {
@@ -735,7 +738,7 @@ const fn build_sysregs(
     } else {
         0
     };
-    let id_aa64isar2_el1 = wfxt | (rpres << 4) | (bc << 44) | (cssc << 52);
+    let id_aa64isar2_el1 = wfxt | (rpres << 4) | (bc << 20) | (cssc << 52);
 
     // ID_AA64MMFR0_EL1: TGran4=0xf, TGran64=0xf, ECV (63:60).
     let ecv: u64 = if f.contains(Features::FEAT_ECV) { 1 } else { 0 };
@@ -900,7 +903,7 @@ const fn derive_hwcaps(r: &SysRegs) -> (u64, u64) {
     if ufield(isar2, 4) >= 1 {
         h2 |= HWCAP2_RPRES;
     }
-    if ufield(isar2, 44) >= 1 {
+    if ufield(isar2, 20) >= 1 {
         h2 |= HWCAP2_HBC;
     }
     if ufield(isar2, 52) >= 1 {
@@ -1150,12 +1153,19 @@ mod tests {
     }
 
     #[test]
-    fn m5_hides_mte_sme2p1_cssc_hbc_wfxt() {
+    fn m5_hides_mte_sme2p1_and_advertises_cssc_hbc_wfxt() {
         let m = CpuModel::from_host(host_m5());
         assert_eq!(m.hwcap(), 0x2FB3_F7FB);
         assert_eq!(
             m.hwcap2(),
-            HWCAP2_DCPODP | HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_BF16 | HWCAP2_I8MM
+            HWCAP2_DCPODP
+                | HWCAP2_FLAGM2
+                | HWCAP2_FRINT
+                | HWCAP2_BF16
+                | HWCAP2_I8MM
+                | HWCAP2_CSSC
+                | HWCAP2_HBC
+                | HWCAP2_WFXT
         );
         assert_eq!(
             m.hwcap2()
@@ -1164,15 +1174,19 @@ mod tests {
                     | HWCAP2_SME
                     | HWCAP2_SME2
                     | HWCAP2_SME2P1
-                    | HWCAP2_CSSC
-                    | HWCAP2_HBC
-                    | HWCAP2_WFXT
-                    | HWCAP2_BTI),
+                    | HWCAP2_BTI
+                    | HWCAP2_EBF16
+                    | HWCAP2_ECV
+                    | HWCAP2_AFP
+                    | HWCAP2_RPRES),
             0
         );
         assert_eq!(m.regs().id_aa64pfr1_el1, 0);
         assert_eq!(m.regs().id_aa64smfr0_el1, 0);
-        assert_eq!(m.regs().id_aa64isar2_el1, 0);
+        assert_eq!(
+            m.regs().id_aa64isar2_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64isar2_el1
+        );
     }
 
     #[test]
@@ -1555,9 +1569,6 @@ mod tests {
             Features::FEAT_MTE3,
             Features::FEAT_MOPS,
             Features::FEAT_GCS,
-            Features::FEAT_CSSC,
-            Features::FEAT_HBC,
-            Features::FEAT_WFXT,
             Features::FEAT_EBF16,
             Features::FEAT_ECV,
             Features::FEAT_AFP,
@@ -1571,7 +1582,7 @@ mod tests {
             all_defined_cpu |= flag.bits();
         }
         // Every defined single-bit flag in cpu::Features is accounted for
-        // (bits 0..=48, 29 interpreter + 20 host-only/never-advertised).
+        // (bits 0..=48, 32 interpreter + 17 host-only/never-advertised).
         assert_eq!(all_defined_cpu, (1u64 << 49) - 1);
 
         // FEAT_FP16 is the composite of FEAT_FPHP and FEAT_ASIMDHP.
@@ -1610,8 +1621,32 @@ mod tests {
             anzu_interp::INTERP_ID_REGS.id_aa64isar1_el1
         );
         assert_eq!(
+            r.id_aa64isar2_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64isar2_el1
+        );
+        assert_eq!(
             r.id_aa64mmfr2_el1,
             anzu_interp::INTERP_ID_REGS.id_aa64mmfr2_el1
         );
+    }
+
+    #[test]
+    fn id_aa64isar2_bc_field_is_bits_23_20_and_drives_hwcap2_hbc() {
+        let host = HostCpu {
+            features: Features::ARMV8_0_BASE.union(Features::FEAT_HBC),
+            icache_line: 64,
+            dcache_line: 64,
+            cpus: 1,
+            cpu_family: 0,
+        };
+        let model = CpuModel::from_features(host, host.features);
+        assert_eq!(model.regs().id_aa64isar2_el1, 1 << 20);
+        assert_ne!(model.hwcap2() & HWCAP2_HBC, 0);
+        assert_eq!(model.regs().id_aa64isar2_el1 & (0xf << 44), 0);
+
+        // Bits 47:44 (PCDPHINT) must not advertise HWCAP2_HBC.
+        let mut pcdphint = *model.regs();
+        pcdphint.id_aa64isar2_el1 = 1 << 44;
+        assert_eq!(derive_hwcaps(&pcdphint).1 & HWCAP2_HBC, 0);
     }
 }

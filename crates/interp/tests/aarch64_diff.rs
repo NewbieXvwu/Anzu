@@ -35,8 +35,8 @@
 use std::collections::BTreeMap;
 
 use anzu_interp::{
-    AtomicRmwOp, AtomicSize, CpuState, DefaultSysRegs, Exit, Features, HostMemory, INTERP_FEATURES,
-    Interpreter, MemOrder, Memory,
+    AtomicRmwOp, AtomicSize, CacheOp, CpuState, DefaultSysRegs, Exit, Features, HostMemory,
+    INTERP_FEATURES, Interpreter, MemOrder, Memory,
 };
 
 struct ExtensionSpec {
@@ -203,6 +203,21 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         name: "BF16",
         feature: Some(Features::BF16),
         sysctls: &["hw.optional.arm.FEAT_BF16"],
+    },
+    ExtensionSpec {
+        name: "CSSC",
+        feature: Some(Features::CSSC),
+        sysctls: &["hw.optional.arm.FEAT_CSSC"],
+    },
+    ExtensionSpec {
+        name: "HBC",
+        feature: Some(Features::HBC),
+        sysctls: &["hw.optional.arm.FEAT_HBC"],
+    },
+    ExtensionSpec {
+        name: "WFXT",
+        feature: Some(Features::WFXT),
+        sysctls: &["hw.optional.arm.FEAT_WFxT"],
     },
     ExtensionSpec {
         name: "pauth",
@@ -413,9 +428,7 @@ fn classify(word: u32) -> (Class, u32) {
                 (Class::Branch, (word & 0xFF00_001F) | (2 << 5))
             }
             0b001 | 0b101 => (Class::Branch, (word & 0xFFF8_001F) | (2 << 5)),
-            0b010 if (word >> 24) & 3 == 0 && (word >> 4) & 1 == 0 => {
-                (Class::Branch, (word & 0xFF00_001F) | (2 << 5))
-            }
+            0b010 if (word >> 24) & 3 == 0 => (Class::Branch, (word & 0xFF00_001F) | (2 << 5)),
             0b110 if is_branch_reg(word) => (Class::BranchReg, word),
             // Safe EL0 HINT instructions (NOP, YIELD, SEV, SEVL, DGH, XPACLRI,
             // PACI*/AUTI*, ESB, PSB, TSB, CSDB, CLRBHB, BTI*, CHKFEAT, and
@@ -440,6 +453,9 @@ fn classify(word: u32) -> (Class, u32) {
             {
                 (Class::SysAddr, word)
             }
+            // WFET / WFIT (FEAT_WFxT): safe to run natively (wfet wakes on
+            // timer/event; xzr times out immediately).
+            0b110 if word & 0xFFFF_FFC0 == 0xD503_1000 => (Class::Plain, word),
             // System instructions safe to run natively: CFINV/XAFLAG/AXFLAG,
             // SB/DSB/DMB/ISB, and MRS/MSR of NZCV/FPSR plus MRS FPCR.
             0b110
@@ -631,6 +647,11 @@ impl Memory for GuardedHostMemory {
 
     fn fence(&self) {
         self.host.fence();
+    }
+
+    fn cache_op(&self, addr: u64, op: CacheOp) -> Result<(), u64> {
+        self.check_read(addr, 1)?;
+        self.host.cache_op(addr, op)
     }
 }
 
@@ -1395,8 +1416,21 @@ mod darwin_diff {
         } else {
             None
         };
+        // XPACI/XPACD/XPACLRI of a pointer with bit 55 set strips against the
+        // host kernel's upper-half TCR_EL1 settings, which differ between
+        // Apple chips (TBI1/MTX1 on M5) and are never a Linux user address.
+        let xpac_rd = if word & 0xFFFF_FBE0 == 0xDAC1_43E0 {
+            Some((word & 0x1f) as usize)
+        } else if word == 0xD503_20FF {
+            Some(30)
+        } else {
+            None
+        };
         for i in 0..31 {
             if i as u32 == r || i == 18 {
+                continue;
+            }
+            if xpac_rd == Some(i) && (input.x[i] >> 55) & 1 == 1 {
                 continue;
             }
             if pacga_rd == Some(i) {
@@ -1665,7 +1699,12 @@ mod darwin_diff {
                 report.cases += 1;
 
                 if sig != 0 {
+                    // Darwin traps WFET/WFIT at EL0 (SIGILL); Linux sets
+                    // SCTLR_EL1.nTWE/nTWI, so they run there, as in the
+                    // interpreter.
+                    let wfxt = word & 0xFFFF_FFC0 == 0xD503_1000;
                     let ok = match sig {
+                        SIGILL if wfxt => exit.is_none(),
                         SIGILL => matches!(exit, Some(Exit::Undefined { .. })),
                         SIGSEGV | SIGBUS => matches!(exit, Some(Exit::Fault { .. })),
                         SIGTRAP => matches!(exit, Some(Exit::Brk { .. })),
