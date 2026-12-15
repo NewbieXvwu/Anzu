@@ -167,6 +167,25 @@ pub fn close(fd: i32) -> i64 {
     }
 }
 
+// linux/close_range.h
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
+/// `close_range(2)`: closes, or with `CLOSE_RANGE_CLOEXEC` marks
+/// close-on-exec, the open descriptors from `first` to `last`, as
+/// `__close_range()` in Linux's `fs/file.c`. Every guest process has a
+/// table of its own and threads share it, so `CLOSE_RANGE_UNSHARE` gives a
+/// thread no private copy: the range closes for the whole process.
+pub fn close_range(first: u32, last: u32, flags: u32) -> i64 {
+    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+        return -EINVAL;
+    }
+    // Dropped after the lock, as in `close`.
+    let closed = with(|t| t.close_range(first, last, flags & CLOSE_RANGE_CLOEXEC != 0));
+    drop(closed);
+    0
+}
+
 /// `dup` and `F_DUPFD`: `fd`'s file at the lowest free descriptor not
 /// below `min`.
 pub fn dup(fd: i32, min: i32, cloexec: bool) -> i64 {

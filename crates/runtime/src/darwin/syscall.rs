@@ -785,6 +785,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EPOLL_PWAIT => super::events::epoll_pwait(a),
             nr::PPOLL => super::events::ppoll(a),
             nr::CLOSE => files::close(a[0] as i32),
+            nr::CLOSE_RANGE => files::close_range(a[0] as u32, a[1] as u32, a[2] as u32),
             nr::FSTAT => on_fd(a[0], |fd| {
                 let mut s: libc::stat = std::mem::zeroed();
                 let r = ret(libc::fstat(fd, &mut s).into());
