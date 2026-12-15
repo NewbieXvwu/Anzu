@@ -211,8 +211,21 @@ def unpack_fs(image, dest):
     os.makedirs(dest, exist_ok=True)
     kind = fs_kind(image)
     if kind == "ext4":
-        subprocess.run(["debugfs", "-R", f"rdump / {dest}", image], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+        # debugfs parses -R itself. Keep the output path out of its command
+        # language and resolve the input before changing the child's directory.
+        result = subprocess.run(["debugfs", "-R", "rdump / .", os.path.abspath(image)],
+                                cwd=dest, env=dict(os.environ, LC_ALL="C"),
+                                capture_output=True, timeout=1800)
+        # rdump can exit 0 on a failed open. An unprivileged extraction
+        # cannot restore Android ownership; this is expected for the host tree.
+        diagnostics = (result.stderr + b"\n" + result.stdout).decode(errors="replace")
+        errors = [line for line in diagnostics.splitlines()
+                  if line and not line.startswith("debugfs ")
+                  and " while changing ownership of " not in line]
+        if result.returncode or errors or not os.listdir(dest):
+            reason = errors[0] if errors else (f"exit {result.returncode}"
+                                              if result.returncode else "empty output")
+            raise SystemExit(f"debugfs: failed to extract {image} into {dest}: {reason}")
     elif kind == "erofs":
         subprocess.run(["fsck.erofs", f"--extract={dest}", image], check=True, timeout=1800)
     else:
