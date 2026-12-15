@@ -73,9 +73,11 @@ static void dontneed(void) {
 }
 
 static void dontunmap(void) {
+    // Bionic forwards x4 to mremap(2). Pass an explicit null hint even
+    // without MREMAP_FIXED so stale register bits cannot select EINVAL.
     char *p = map(4, PROT_READ | PROT_WRITE, MAP_PRIVATE);
     fill(p, 4);
-    char *q = mremap(p, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+    char *q = mremap(p, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, NULL);
     check("MREMAP_DONTUNMAP", q != MAP_FAILED && q != p);
     if (q == MAP_FAILED) return;
     check("the pages moved", holds(q, 1) && holds(q + 3 * P, 4));
@@ -96,7 +98,7 @@ static void dontunmap(void) {
 
     char *s = map(2, PROT_READ | PROT_WRITE, MAP_SHARED);
     fill(s, 2);
-    char *t = mremap(s, 2 * P, 2 * P, MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+    char *t = mremap(s, 2 * P, 2 * P, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, NULL);
     check("shared memory", t != MAP_FAILED && holds(t, 1));
     if (t != MAP_FAILED) {
         t[0] = 5;
@@ -108,10 +110,10 @@ static void dontunmap(void) {
     char *e = map(2, PROT_READ | PROT_WRITE, MAP_PRIVATE);
     errno = 0;
     check("a new length is EINVAL",
-          mremap(e, 2 * P, 3 * P, MREMAP_MAYMOVE | MREMAP_DONTUNMAP) == MAP_FAILED && errno == EINVAL);
+          mremap(e, 2 * P, 3 * P, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, NULL) == MAP_FAILED && errno == EINVAL);
     errno = 0;
     check("without MREMAP_MAYMOVE is EINVAL",
-          mremap(e, 2 * P, 2 * P, MREMAP_DONTUNMAP) == MAP_FAILED && errno == EINVAL);
+          mremap(e, 2 * P, 2 * P, MREMAP_DONTUNMAP, NULL) == MAP_FAILED && errno == EINVAL);
     munmap(e, 2 * P);
 }
 
