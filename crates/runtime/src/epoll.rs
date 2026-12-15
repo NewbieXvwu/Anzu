@@ -493,8 +493,8 @@ impl Epoll {
     /// entries.
     ///
     /// Returns `EINVAL` if `events` is empty or exceeds Linux's `maxevents`
-    /// limit, `EINTR` if `waiter` is interrupted while waiting, or `Ok(n)`
-    /// with the number of delivered events (`0` on timeout).
+    /// limit, `EINTR` if `waiter` is interrupted while nothing is ready,
+    /// or `Ok(n)` with the number of delivered events (`0` on timeout).
     pub fn wait(
         &self,
         events: &mut [EpollEvent],
@@ -553,7 +553,11 @@ impl Epoll {
             self.waitq.unregister(wait_key);
 
             match res {
-                WaitResult::Interrupted => return Err(EINTR),
+                // Events win over a signal, as in Linux's ep_poll.
+                WaitResult::Interrupted => {
+                    let n = self.collect_ready(events)?;
+                    return if n > 0 { Ok(n) } else { Err(EINTR) };
+                }
                 WaitResult::TimedOut => return self.collect_ready(events),
                 WaitResult::Notified => {}
             }
