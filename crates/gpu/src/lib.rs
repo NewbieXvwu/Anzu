@@ -22,7 +22,10 @@ pub use file::{
     DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL,
     DrmDevice, DrmFile,
 };
-pub use gem::{DmaBuf, GemObject, GemTable, ResourceGeometry, ResourceKind};
+pub use gem::{
+    DmaBuf, FormatLayout, GemObject, GemTable, ResourceGeometry, ResourceKind, format_layout,
+    is_virtio_2d_format,
+};
 pub use mem::{NoMemory, TestMemory, UserMemory};
 
 #[cfg(test)]

@@ -1027,6 +1027,54 @@ fn resource_create_table_driven_validation_and_overflow() {
             req: encode_resource_create_full(2, 1, 0, 64, 64, 1, 1, 0, 2, 0, 4096, 0),
             expected: Err(EINVAL),
         },
+        Case {
+            name: "2d non-virtio-2d virgl format (R8_UNORM=64) rejected",
+            virgl_3d: false,
+            req: encode_resource_create_full(2, 64, 0, 64, 64, 1, 1, 0, 0, 0, 4096, 0),
+            expected: Err(EINVAL),
+        },
+        Case {
+            name: "3d unknown format rejected",
+            virgl_3d: true,
+            req: encode_resource_create_full(2, 9999, 0, 64, 64, 1, 1, 0, 0, 0, 4096, 0),
+            expected: Err(EINVAL),
+        },
+        Case {
+            name: "3d stride smaller than tight row bytes (64*4=256 > 252)",
+            virgl_3d: true,
+            req: encode_resource_create_full(2, 1, 0, 64, 16, 1, 1, 0, 0, 0, 4096, 252),
+            expected: Err(EINVAL),
+        },
+        Case {
+            name: "3d DXT1 (4x4 8B/block) stride smaller than 5 blocks (40 > 36)",
+            virgl_3d: true,
+            req: encode_resource_create_full(2, 106, 0, 17, 9, 1, 1, 0, 0, 0, 4096, 36),
+            expected: Err(EINVAL),
+        },
+        Case {
+            name: "3d DXT1 (4x4 8B/block) valid padded stride=64 size=4096",
+            virgl_3d: true,
+            req: encode_resource_create_full(2, 106, 0x000a, 17, 9, 1, 1, 0, 0, 0, 0, 64),
+            expected: Ok(4096),
+        },
+        Case {
+            name: "3d R8_UNORM (1 bpp) valid stride=64",
+            virgl_3d: true,
+            req: encode_resource_create_full(2, 64, 0x000a, 64, 64, 1, 1, 0, 0, 0, 0, 64),
+            expected: Ok(4096),
+        },
+        Case {
+            name: "3d B5G6R5_UNORM (2 bpp) valid stride=128",
+            virgl_3d: true,
+            req: encode_resource_create_full(2, 7, 0x000a, 64, 32, 1, 1, 0, 0, 0, 0, 128),
+            expected: Ok(4096),
+        },
+        Case {
+            name: "3d R16G16B16A16_FLOAT (8 bpp) valid stride=512",
+            virgl_3d: true,
+            req: encode_resource_create_full(2, 94, 0x000a, 64, 16, 1, 1, 0, 0, 0, 0, 512),
+            expected: Ok(8192),
+        },
     ];
 
     for case in cases {
@@ -1230,8 +1278,11 @@ fn resource_create_blob_table_driven_validation_and_overflow() {
             req: encode_blob_create_full(VIRTGPU_BLOB_MEM_GUEST, 1 << 5, 4096, 0, 0, 0, 0),
             expected: Err(EINVAL),
         },
+        // Linux `verify_blob` (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, v6.12)
+        // only checks `has_cross_device` for `USE_CROSS_DEVICE`; it does not
+        // require `USE_SHAREABLE`.
         Case {
-            name: "USE_CROSS_DEVICE without USE_SHAREABLE",
+            name: "USE_CROSS_DEVICE without USE_SHAREABLE succeeds when has_cross_device",
             features: BackendFeatures {
                 has_cross_device: true,
                 ..default_feat
@@ -1245,7 +1296,7 @@ fn resource_create_blob_table_driven_validation_and_overflow() {
                 0,
                 1,
             ),
-            expected: Err(EINVAL),
+            expected: Ok(4096),
         },
         Case {
             name: "USE_CROSS_DEVICE without has_cross_device feature",
@@ -1310,8 +1361,11 @@ fn resource_create_blob_table_driven_validation_and_overflow() {
             ),
             expected: Err(EINVAL),
         },
+        // Per Linux `verify_blob` and the virtio-gpu spec (`description.tex`),
+        // `blob_id` is an opaque context-local u64 for host3d blobs; 0 is valid
+        // at the DRM ioctl layer (only `VIRTGPU_BLOB_MEM_GUEST` rejects non-zero).
         Case {
-            name: "host3d with blob_id == 0",
+            name: "host3d with blob_id == 0 succeeds",
             features: default_feat,
             req: encode_blob_create_full(
                 VIRTGPU_BLOB_MEM_HOST3D,
@@ -1322,10 +1376,10 @@ fn resource_create_blob_table_driven_validation_and_overflow() {
                 0,
                 0,
             ),
-            expected: Err(EINVAL),
+            expected: Ok(4096),
         },
         Case {
-            name: "host3d_guest with blob_id == 0",
+            name: "host3d_guest with blob_id == 0 succeeds",
             features: default_feat,
             req: encode_blob_create_full(
                 VIRTGPU_BLOB_MEM_HOST3D_GUEST,
@@ -1336,7 +1390,7 @@ fn resource_create_blob_table_driven_validation_and_overflow() {
                 0,
                 0,
             ),
-            expected: Err(EINVAL),
+            expected: Ok(4096),
         },
         Case {
             name: "guest blob with non-zero blob_id",
@@ -1518,9 +1572,10 @@ fn transfer_table_driven_validation_and_overflow() {
     let mut file = device.open();
     let mut mem = TestMemory::new();
 
-    // 1. 3D texture: 64x32x4, last_level = 2 (mip 0: 64x32x4, mip 1: 32x16x2, mip 2: 16x8x1),
-    //    size = 8192 bytes (2 pages), stride = 0.
-    let mut r_tex3d = encode_resource_create_full(3, 1, 0, 64, 32, 4, 1, 2, 0, 0, 8192, 0);
+    // 1. 3D texture: 64x32x4 B8G8R8A8_UNORM (4 bpp), last_level = 2
+    //    (mip 0: 64x32x4 = 32768 B, mip 1: 32x16x2 = 4096 B, mip 2: 16x8x1 = 512 B),
+    //    size = 32768 bytes (8 pages), stride = 0.
+    let mut r_tex3d = encode_resource_create_full(3, 1, 0, 64, 32, 4, 1, 2, 0, 0, 32768, 0);
     file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_tex3d, &mut mem)
         .unwrap();
     let h_tex3d = get_u32(&r_tex3d, 40);
@@ -1593,7 +1648,7 @@ fn transfer_table_driven_validation_and_overflow() {
     let cases = [
         // Valid classic 3D mip transfers.
         Case {
-            name: "tex3d mip 0 exact full extent within 8192 bytes",
+            name: "tex3d mip 0 exact full extent within 32768 bytes (64x32x4x4bpp)",
             handle: h_tex3d,
             bx: TransferBox {
                 x: 0,
@@ -1610,7 +1665,7 @@ fn transfer_table_driven_validation_and_overflow() {
             ok: true,
         },
         Case {
-            name: "tex3d mip 1 exact bounds (32x16x2)",
+            name: "tex3d mip 1 exact bounds (32x16x2, row_stride=128, span=7*128+64=960)",
             handle: h_tex3d,
             bx: TransferBox {
                 x: 16,
@@ -1621,7 +1676,7 @@ fn transfer_table_driven_validation_and_overflow() {
                 d: 1,
             },
             level: 1,
-            offset: 8064, // 8064 + 16*8 = 8192
+            offset: 31808, // 31808 + 960 = 32768
             stride: 0,
             layer_stride: 0,
             ok: true,
@@ -1775,7 +1830,7 @@ fn transfer_table_driven_validation_and_overflow() {
                 d: 1,
             },
             level: 1,
-            offset: 8065, // 8065 + 128 = 8193 > 8192
+            offset: 31809, // 31809 + (7*128 + 64) = 32769 > 32768
             stride: 0,
             layer_stride: 0,
             ok: false,
@@ -2229,5 +2284,473 @@ fn transfer_property_no_accepted_request_addresses_outside_backing_store() {
         device.with_backend(|b| b.transfers_to_host().len()),
         accepted,
         "backend must have received only the accepted transfers"
+    );
+}
+
+#[test]
+fn resource_create_bind_forwarding_and_format_aware_transfers() {
+    // Verify 2D mode zeroes `bind` (matching Linux `virtio_gpu_resource_create_ioctl`)
+    // whereas 3D mode forwards `bind` unchanged so the backend decides `(format, bind, target)`
+    // compatibility.
+    let dev_2d = DrmDevice::new(FakeBackend::new().with_features(BackendFeatures {
+        has_virgl_3d: false,
+        ..BackendFeatures::default()
+    }));
+    let mut f2d = dev_2d.open();
+    let mut r2d = encode_resource_create_full(2, 1, 0x000a, 32, 32, 1, 1, 0, 0, 0, 4096, 128);
+    f2d.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r2d, &mut NoMemory)
+        .unwrap();
+    assert_eq!(dev_2d.with_backend(|b| b.created_resources()[0].1.bind), 0);
+
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file = device.open();
+    let mut mem = TestMemory::new();
+
+    // 1. Padded 4-bpp minigbm texture: 50x16 R8G8B8A8_UNORM (format 67),
+    //    stride = 256 (aligned to 64 bytes), size = 4096.
+    //    Full 50x16 span = 15 * 256 + 50 * 4 = 4040 bytes.
+    let mut r_padded = encode_resource_create_full(2, 67, 0x000a, 50, 16, 1, 1, 0, 0, 0, 0, 256);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_padded, &mut mem)
+        .unwrap();
+    let h_padded = get_u32(&r_padded, 40);
+    assert_eq!(
+        device.with_backend(|b| b.created_resources()[0].1.bind),
+        0x000a
+    );
+
+    // 2. 32-bpp dumb buffer: 64x32 (pitch = 256, size = 8192).
+    let mut r_dumb = [0u8; 32];
+    put_u32(&mut r_dumb, 0, 32); // height
+    put_u32(&mut r_dumb, 4, 64); // width
+    put_u32(&mut r_dumb, 8, 32); // bpp
+    file.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut r_dumb, &mut mem)
+        .unwrap();
+    let h_dumb = get_u32(&r_dumb, 16);
+    assert_eq!(get_u32(&r_dumb, 20), 256);
+    assert_eq!(get_u64(&r_dumb, 24), 8192);
+
+    // 3. 1-bpp R8_UNORM (format 64, used by minigbm for planar YUV/linear buffers):
+    //    64x64, tight stride = 64, size = 4096.
+    let mut r_r8 = encode_resource_create_full(2, 64, 0x0008, 64, 64, 1, 1, 0, 0, 0, 4096, 0);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_r8, &mut mem)
+        .unwrap();
+    let h_r8 = get_u32(&r_r8, 40);
+
+    // 4. 2-bpp B5G6R5_UNORM (format 7): 64x32, size = 4096.
+    let mut r_565 = encode_resource_create_full(2, 7, 0x000a, 64, 32, 1, 1, 0, 0, 0, 4096, 0);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_565, &mut mem)
+        .unwrap();
+    let h_565 = get_u32(&r_565, 40);
+
+    // 5. 8-bpp R16G16B16A16_FLOAT (format 94): 32x16, size = 4096 (32*8*16 = 4096).
+    let mut r_f16 = encode_resource_create_full(2, 94, 0x000a, 32, 16, 1, 1, 0, 0, 0, 4096, 0);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_f16, &mut mem)
+        .unwrap();
+    let h_f16 = get_u32(&r_f16, 40);
+
+    // 6. 4x4 block-compressed DXT1_RGBA (format 106, 8 B/block):
+    //    non-multiple-of-4 dimensions 17x9 -> 5x3 blocks (row = 40 B, stride = 64 B),
+    //    size = 4096. Full span = 2 * 64 + 40 = 168 B.
+    let mut r_dxt1 = encode_resource_create_full(2, 106, 0x0008, 17, 9, 1, 1, 0, 0, 0, 4096, 64);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_dxt1, &mut mem)
+        .unwrap();
+    let h_dxt1 = get_u32(&r_dxt1, 40);
+
+    let cases = [
+        // Padded 50x16 4-bpp (stride 256, size 4096)
+        (
+            "padded 50x16 exact fit at off=56 (56+4040=4096)",
+            h_padded,
+            0,
+            0,
+            50,
+            16,
+            56,
+            true,
+        ),
+        (
+            "padded 50x16 1 byte past at off=57",
+            h_padded,
+            0,
+            0,
+            50,
+            16,
+            57,
+            false,
+        ),
+        (
+            "padded 50x1 single row exact fit at off=3896 (3896+200=4096)",
+            h_padded,
+            0,
+            15,
+            50,
+            1,
+            3896,
+            true,
+        ),
+        (
+            "padded 50x1 single row 1 byte past at off=3897",
+            h_padded,
+            0,
+            15,
+            50,
+            1,
+            3897,
+            false,
+        ),
+        // Dumb 64x32 32-bpp (pitch 256, size 8192)
+        (
+            "dumb 64x32 exact full transfer",
+            h_dumb,
+            0,
+            0,
+            64,
+            32,
+            0,
+            true,
+        ),
+        (
+            "dumb 64x32 off=1 overflows 8192",
+            h_dumb,
+            0,
+            0,
+            64,
+            32,
+            1,
+            false,
+        ),
+        (
+            "dumb 16x4 sub-rect exact fit (3*256+64=832, off=7360)",
+            h_dumb,
+            48,
+            28,
+            16,
+            4,
+            7360,
+            true,
+        ),
+        (
+            "dumb 16x4 sub-rect 1 byte past (off=7361)",
+            h_dumb,
+            48,
+            28,
+            16,
+            4,
+            7361,
+            false,
+        ),
+        // 1-bpp R8_UNORM 64x64 (size 4096)
+        ("r8 64x64 exact full", h_r8, 0, 0, 64, 64, 0, true),
+        ("r8 64x64 off=1 fails", h_r8, 0, 0, 64, 64, 1, false),
+        // 2-bpp B5G6R5_UNORM 64x32 (size 4096)
+        ("rgb565 64x32 exact full", h_565, 0, 0, 64, 32, 0, true),
+        ("rgb565 64x32 off=1 fails", h_565, 0, 0, 64, 32, 1, false),
+        // 8-bpp R16G16B16A16_FLOAT 32x16 (size 4096)
+        ("rgba16f 32x16 exact full", h_f16, 0, 0, 32, 16, 0, true),
+        ("rgba16f 32x16 off=1 fails", h_f16, 0, 0, 32, 16, 1, false),
+        // 4x4 DXT1 17x9 (stride 64, span 2*64+40=168, size 4096)
+        (
+            "dxt1 17x9 exact fit (off=3928, 3928+168=4096)",
+            h_dxt1,
+            0,
+            0,
+            17,
+            9,
+            3928,
+            true,
+        ),
+        (
+            "dxt1 17x9 1 byte past (off=3929)",
+            h_dxt1,
+            0,
+            0,
+            17,
+            9,
+            3929,
+            false,
+        ),
+    ];
+
+    for (name, handle, x, y, w, h, offset, ok) in cases {
+        let bx = TransferBox {
+            x,
+            y,
+            z: 0,
+            w,
+            h,
+            d: 1,
+        };
+        let mut req = encode_transfer(handle, bx, 0, offset, 0, 0);
+        let res = file.ioctl(DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &mut req, &mut mem);
+        if ok {
+            assert_eq!(res, Ok(()), "case '{name}' should succeed");
+        } else {
+            assert_eq!(res, Err(EINVAL), "case '{name}' should return EINVAL");
+        }
+    }
+}
+
+#[test]
+fn transfer_property_classic_and_dumb_match_format_aware_oracle() {
+    // Independent u128 format-aware transfer oracle (does not call `FormatLayout`).
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_valid(
+        res_w: u32,
+        res_h: u32,
+        res_d: u32,
+        target: u32,
+        last_level: u32,
+        res_stride: u32,
+        backing_size: u64,
+        bw: u32,
+        bh: u32,
+        block_bytes: u32,
+        bx: TransferBox,
+        level: u32,
+        offset: u32,
+    ) -> bool {
+        if bx.w == 0 || bx.h == 0 || bx.d == 0 || level > last_level {
+            return false;
+        }
+        let mip_w = (res_w >> level).max(1);
+        let mip_h = (res_h >> level).max(1);
+        let mip_d = if target == 3 {
+            (res_d >> level).max(1)
+        } else {
+            res_d
+        };
+        let (Some(xe), Some(ye), Some(ze)) = (
+            bx.x.checked_add(bx.w),
+            bx.y.checked_add(bx.h),
+            bx.z.checked_add(bx.d),
+        ) else {
+            return false;
+        };
+        if xe > mip_w || ye > mip_h || ze > mip_d {
+            return false;
+        }
+        let ceil_div = |n: u32, d: u32| -> u128 { u128::from(n).div_ceil(u128::from(d)) };
+        let box_row_bytes = ceil_div(bx.w, bw) * u128::from(block_bytes);
+        let box_block_rows = ceil_div(bx.h, bh);
+        let mip_row_bytes = ceil_div(mip_w, bw) * u128::from(block_bytes);
+        let row_stride = if level == 0 && res_stride != 0 {
+            u128::from(res_stride).max(box_row_bytes)
+        } else {
+            mip_row_bytes
+        };
+        let slice_span = (box_block_rows - 1) * row_stride + box_row_bytes;
+        let total_span = if bx.d == 1 {
+            slice_span
+        } else {
+            let mip_block_rows = ceil_div(mip_h, bh);
+            let layer_step = row_stride * mip_block_rows;
+            u128::from(bx.d - 1) * layer_step + slice_span
+        };
+        u128::from(offset) + total_span <= u128::from(backing_size)
+    }
+
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file = device.open();
+    let mut mem = TestMemory::new();
+
+    struct Fixture {
+        name: &'static str,
+        handle: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        target: u32,
+        last_level: u32,
+        stride: u32,
+        size: u64,
+        bw: u32,
+        bh: u32,
+        block_bytes: u32,
+    }
+
+    // Create representative minigbm classic resources + a 32-bpp dumb buffer.
+    let mut r_dumb = [0u8; 32];
+    put_u32(&mut r_dumb, 0, 16); // height
+    put_u32(&mut r_dumb, 4, 32); // width
+    put_u32(&mut r_dumb, 8, 32); // bpp
+    file.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut r_dumb, &mut mem)
+        .unwrap();
+    let h_dumb = get_u32(&r_dumb, 16);
+
+    let mut r_rgba_pad = encode_resource_create_full(2, 67, 0x000a, 50, 16, 1, 1, 1, 0, 0, 0, 256);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_rgba_pad, &mut mem)
+        .unwrap();
+    let h_rgba_pad = get_u32(&r_rgba_pad, 40);
+
+    let mut r_r8 = encode_resource_create_full(2, 64, 0x0008, 32, 16, 1, 1, 1, 0, 0, 4096, 0);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_r8, &mut mem)
+        .unwrap();
+    let h_r8 = get_u32(&r_r8, 40);
+
+    let mut r_565 = encode_resource_create_full(3, 7, 0x000a, 16, 16, 4, 1, 1, 0, 0, 4096, 0);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_565, &mut mem)
+        .unwrap();
+    let h_565 = get_u32(&r_565, 40);
+
+    let mut r_dxt1 = encode_resource_create_full(2, 106, 0x0008, 17, 9, 1, 1, 1, 0, 0, 4096, 64);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut r_dxt1, &mut mem)
+        .unwrap();
+    let h_dxt1 = get_u32(&r_dxt1, 40);
+
+    let fixtures = [
+        Fixture {
+            name: "dumb-32bpp-32x16",
+            handle: h_dumb,
+            w: 32,
+            h: 16,
+            d: 1,
+            target: 2,
+            last_level: 0,
+            stride: 128,
+            size: 4096,
+            bw: 1,
+            bh: 1,
+            block_bytes: 4,
+        },
+        Fixture {
+            name: "classic-rgba8-padded-50x16",
+            handle: h_rgba_pad,
+            w: 50,
+            h: 16,
+            d: 1,
+            target: 2,
+            last_level: 1,
+            stride: 256,
+            size: 4096,
+            bw: 1,
+            bh: 1,
+            block_bytes: 4,
+        },
+        Fixture {
+            name: "classic-r8-32x16",
+            handle: h_r8,
+            w: 32,
+            h: 16,
+            d: 1,
+            target: 2,
+            last_level: 1,
+            stride: 0,
+            size: 4096,
+            bw: 1,
+            bh: 1,
+            block_bytes: 1,
+        },
+        Fixture {
+            name: "classic-rgb565-3d-16x16x4",
+            handle: h_565,
+            w: 16,
+            h: 16,
+            d: 4,
+            target: 3,
+            last_level: 1,
+            stride: 0,
+            size: 4096,
+            bw: 1,
+            bh: 1,
+            block_bytes: 2,
+        },
+        Fixture {
+            name: "classic-dxt1-padded-17x9",
+            handle: h_dxt1,
+            w: 17,
+            h: 9,
+            d: 1,
+            target: 2,
+            last_level: 1,
+            stride: 64,
+            size: 4096,
+            bw: 4,
+            bh: 4,
+            block_bytes: 8,
+        },
+    ];
+
+    let xs = [0u32, 1, 16, u32::MAX];
+    let ws = [0u32, 1, 5, 16, 17, 32, 50, 51, u32::MAX];
+    let hs = [0u32, 1, 4, 8, 9, 16, 17];
+    let ds = [0u32, 1, 2, 4, 5];
+    let levels = [0u32, 1, 2];
+    let offsets = [
+        0u32,
+        56,
+        57,
+        2048,
+        3896,
+        3897,
+        3928,
+        3929,
+        4095,
+        4096,
+        u32::MAX,
+    ];
+
+    let mut total_accepted = 0usize;
+    for fx in &fixtures {
+        let mut fx_accepted = 0usize;
+        for &x in &xs {
+            for &w in &ws {
+                for &h in &hs {
+                    for &d in &ds {
+                        for &level in &levels {
+                            for &offset in &offsets {
+                                let bx = TransferBox {
+                                    x,
+                                    y: 0,
+                                    z: 0,
+                                    w,
+                                    h,
+                                    d,
+                                };
+                                let mut req = encode_transfer(fx.handle, bx, level, offset, 0, 0);
+                                let res = file.ioctl(
+                                    DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,
+                                    &mut req,
+                                    &mut mem,
+                                );
+                                let expected = oracle_valid(
+                                    fx.w,
+                                    fx.h,
+                                    fx.d,
+                                    fx.target,
+                                    fx.last_level,
+                                    fx.stride,
+                                    fx.size,
+                                    fx.bw,
+                                    fx.bh,
+                                    fx.block_bytes,
+                                    bx,
+                                    level,
+                                    offset,
+                                );
+                                assert_eq!(
+                                    res.is_ok(),
+                                    expected,
+                                    "oracle mismatch on {}: bx={bx:?} level={level} off={offset} res={res:?}",
+                                    fx.name
+                                );
+                                if res.is_ok() {
+                                    fx_accepted += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            fx_accepted > 0,
+            "fixture {} had zero accepted cases",
+            fx.name
+        );
+        total_accepted += fx_accepted;
+    }
+    assert_eq!(
+        device.with_backend(|b| b.transfers_to_host().len()),
+        total_accepted
     );
 }

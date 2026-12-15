@@ -26,12 +26,95 @@ pub(crate) trait ResourceOwner: Send + Sync {
     fn release_resource(&self, resource_id: u32);
 }
 
-/// Dimensions and mip metadata of a classic or dumb resource used to
-/// validate `TRANSFER_TO_HOST` and `TRANSFER_FROM_HOST` boxes against resource
-/// bounds (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, virtio-gpu spec).
+/// Byte and block layout of a single-plane virtio-gpu / Gallium pixel format.
+///
+/// Matches `enum virtio_gpu_formats` (`include/uapi/linux/virtio_gpu.h`) and
+/// single-plane `enum virgl_formats` (`minigbm/external/virgl_hw.h`,
+/// gfxstream `host/VirtioGpuFormatUtils.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatLayout {
+    /// Texels per block horizontally (`1` for uncompressed, `4` for 4x4 compressed).
+    pub block_width: u32,
+    /// Texels per block vertically (`1` for uncompressed, `4` for 4x4 compressed).
+    pub block_height: u32,
+    /// Bytes per block (equals bytes per pixel when `block_width == 1 && block_height == 1`).
+    pub block_bytes: u32,
+}
+
+impl FormatLayout {
+    pub const fn new(block_width: u32, block_height: u32, block_bytes: u32) -> Self {
+        Self {
+            block_width,
+            block_height,
+            block_bytes,
+        }
+    }
+
+    /// Tight linear byte width of a single block-row spanning `width` texels.
+    pub fn row_bytes(self, width: u32) -> Option<u64> {
+        u64::from(width)
+            .div_ceil(u64::from(self.block_width))
+            .checked_mul(u64::from(self.block_bytes))
+    }
+
+    /// Number of block rows covering `height` texels.
+    pub fn block_rows(self, height: u32) -> u64 {
+        u64::from(height).div_ceil(u64::from(self.block_height))
+    }
+}
+
+/// Returns whether `format` is one of the eight official 32-bpp 2D formats in
+/// `enum virtio_gpu_formats` (`include/uapi/linux/virtio_gpu.h`, virtio-gpu spec 5.7.6.7).
+pub const fn is_virtio_2d_format(format: u32) -> bool {
+    matches!(format, 1 | 2 | 3 | 4 | 67 | 68 | 121 | 134)
+}
+
+/// Returns the single-plane [`FormatLayout`] for a recognized `virtio_gpu_formats`
+/// or Gallium `virgl_formats` identifier, or `None` for unknown or
+/// multi-planar YUV formats (which minigbm emulates via `VIRGL_FORMAT_R8_UNORM`
+/// or handles via blob resources).
+pub const fn format_layout(format: u32) -> Option<FormatLayout> {
+    let layout = match format {
+        // 1-bpp uncompressed (L8, A8, S8, R8, B2G3R3).
+        9 | 10 | 23 | 64 | 74 | 139 | 147 | 148 | 177 | 181 | 201 | 203 | 205 | 207 | 312 => {
+            FormatLayout::new(1, 1, 1)
+        }
+        // 2-bpp uncompressed (B5G5R5A1, B4G4R4A4, B5G6R5, L8A8, L16, Z16, R16, R8G8, etc.).
+        5 | 6 | 7 | 12 | 13 | 16 | 48 | 56 | 65 | 75 | 91 | 96 | 122 | 135 | 141 | 149 | 151
+        | 152 | 155 | 156 | 178 | 182 | 185 | 189 | 204 | 208 | 209 | 211 | 213 | 215 | 311
+        | 313 => FormatLayout::new(1, 1, 2),
+        // 3-bpp uncompressed (R8G8B8).
+        66 | 76 | 179 | 183 => FormatLayout::new(1, 1, 3),
+        // 4-bpp uncompressed (B8G8R8A8, B8G8R8X8, A8R8G8B8, X8R8G8B8, R8G8B8A8, R8G8B8X8,
+        // R10G10B10A2, B10G10R10A2, Z24S8, Z24X8, Z32F, R32, R16G16, R11G11B10, R9G9B9E5).
+        1 | 2 | 3 | 4 | 8 | 17 | 18 | 19 | 20 | 21 | 28 | 49 | 57 | 67 | 68 | 77 | 92 | 95
+        | 100 | 101 | 104 | 121 | 124 | 125 | 131 | 134 | 136 | 137 | 140 | 153 | 157 | 159
+        | 160 | 180 | 184 | 186 | 190 | 193 | 197 | 212 | 216 | 217 | 219 | 221 | 223 | 225
+        | 229 | 230 | 231 | 232 | 233 | 253 | 308 => FormatLayout::new(1, 1, 4),
+        // 8-bpp uncompressed (R32G32, R16G16B16A16, R16G16B16X16, Z32_FLOAT_S8X24_UINT, L32A32).
+        29 | 51 | 59 | 94 | 126 | 161 | 188 | 192 | 194 | 198 | 220 | 224 | 234 | 235 | 236
+        | 237 | 238 => FormatLayout::new(1, 1, 8),
+        // 12-bpp uncompressed (R32G32B32).
+        30 | 195 | 199 => FormatLayout::new(1, 1, 12),
+        // 16-bpp uncompressed (R32G32B32A32).
+        31 | 196 | 200 => FormatLayout::new(1, 1, 16),
+        // 4x4 block-compressed, 8 bytes/block (DXT1, RGTC1).
+        105 | 106 | 109 | 110 | 113 | 114 => FormatLayout::new(4, 4, 8),
+        // 4x4 block-compressed, 16 bytes/block (DXT3, DXT5, RGTC2, BPTC).
+        107 | 108 | 111 | 112 | 115 | 116 | 255 | 256 | 257 | 258 => FormatLayout::new(4, 4, 16),
+        _ => return None,
+    };
+    Some(layout)
+}
+
+/// Dimensions, pixel format layout, and mip metadata of a classic or dumb
+/// resource used to validate `TRANSFER_TO_HOST` and `TRANSFER_FROM_HOST` boxes
+/// against resource bounds (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, virtio-gpu spec).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourceGeometry {
     pub target: u32,
+    pub format: u32,
+    pub layout: FormatLayout,
     pub width: u32,
     pub height: u32,
     pub depth: u32,
