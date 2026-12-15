@@ -70,6 +70,7 @@ jobs:
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk
+            target/guest/propsock
             target/guest/hello.dex
 
   # A small guest root out of an AOSP build (docs/system-image.md) for the

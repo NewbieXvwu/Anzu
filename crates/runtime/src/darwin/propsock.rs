@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use anzu_abi::errno::*;
-use anzu_abi::uapi::{EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
+use anzu_abi::uapi::{EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, MSG_PEEK};
 use anzu_props::service::Step;
 
 use super::files::{self, File, Object};
@@ -103,8 +103,9 @@ impl PropSock {
         Ok(bytes.len())
     }
 
-    /// `read` or `recv` into `out`.
-    pub fn recv(&self, out: &mut [u8]) -> Result<usize, i64> {
+    /// `read`, `recv` or `recvfrom` into `out`. With `peek` the reply stays
+    /// unread, as `MSG_PEEK` asks (`recv(2)`).
+    pub fn recv(&self, out: &mut [u8], peek: bool) -> Result<usize, i64> {
         let mut state = self.state.lock().unwrap();
         if let State::Sending(buf) = &*state {
             let reply = match super::props::serve(buf, true) {
@@ -119,7 +120,9 @@ impl PropSock {
             State::Answered(left) => {
                 let n = out.len().min(left.len());
                 out[..n].copy_from_slice(&left[..n]);
-                left.drain(..n);
+                if !peek {
+                    left.drain(..n);
+                }
                 Ok(n)
             }
         }
@@ -212,7 +215,8 @@ pub(super) fn sendto(a: [u64; 6]) -> i64 {
 }
 
 /// `recvfrom(fd, buf, len, flags, src, src_len)`. The peer has no name,
-/// so a source is reported as an unnamed `AF_UNIX` address.
+/// so a source is reported as an unnamed `AF_UNIX` address. `MSG_PEEK`
+/// leaves the reply for the reads that follow.
 pub(super) fn recvfrom(a: [u64; 6]) -> i64 {
     let (_f, p) = match sock(a[0]) {
         Ok(s) => s,
@@ -220,7 +224,7 @@ pub(super) fn recvfrom(a: [u64; 6]) -> i64 {
     };
     // SAFETY: the guest passed a buffer of len bytes.
     let b = unsafe { std::slice::from_raw_parts_mut(a[1] as *mut u8, a[2] as usize) };
-    let r = p.recv(b);
+    let r = p.recv(b, a[3] & u64::from(MSG_PEEK) != 0);
     if r.is_ok() && a[4] != 0 && a[5] != 0 {
         // SAFETY: the guest passed room for an address and its length.
         unsafe {
@@ -249,4 +253,28 @@ pub(super) fn writev(p: &PropSock, iov: u64, iovcnt: u64) -> i64 {
         });
     }
     result(p.send(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peek copies the answer without consuming it, and a normal read
+    /// then gets it whole, followed by end of file.
+    #[test]
+    fn peek_leaves_the_reply() {
+        let s = PropSock::new();
+        *s.state.lock().unwrap() = State::Answered(vec![0x0b, 0, 0, 0]);
+        let mut one = [0u8; 1];
+        assert_eq!(s.recv(&mut one, true), Ok(1));
+        assert_eq!(one, [0x0b]);
+        let mut four = [0u8; 4];
+        assert_eq!(s.recv(&mut four, true), Ok(4));
+        assert_eq!(four, [0x0b, 0, 0, 0]);
+        assert_eq!(s.recv(&mut four, true), Ok(4));
+        assert_eq!(four, [0x0b, 0, 0, 0]);
+        assert_eq!(s.recv(&mut four, false), Ok(4));
+        assert_eq!(four, [0x0b, 0, 0, 0]);
+        assert_eq!(s.recv(&mut four, false), Ok(0));
+    }
 }
