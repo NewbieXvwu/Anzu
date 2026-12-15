@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-target
       - name: Lint and test
         run: |
           cargo clippy -p anzu-present-probe --all-targets -- -D warnings
