@@ -1173,3 +1173,1128 @@ fn diff(old: &RouteModel, new: &RouteModel) -> Vec<(u32, Vec<u8>)> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anzu_abi::uapi::{
+        AF_NETLINK, IFF_RUNNING, MSG_DONTWAIT, MSG_TRUNC, NETLINK_ADD_MEMBERSHIP, NLM_F_MATCH,
+        NLM_F_ROOT, RTM_DELADDR, RTM_GETNEIGH, RTM_SETLINK, RTMGRP_IPV4_IFADDR, RTMGRP_LINK,
+        SOCK_DGRAM, SOCK_RAW, sockaddr_nl,
+    };
+
+    use crate::netlink::{NetlinkSocket, SOL_NETLINK};
+
+    const PID: u32 = 4321;
+
+    /// One decoded message.
+    #[derive(Debug)]
+    struct Msg {
+        len: u32,
+        ty: u16,
+        flags: u16,
+        seq: u32,
+        pid: u32,
+        body: Vec<u8>,
+    }
+
+    /// Splits a datagram into messages, checking that each starts at an
+    /// `NLMSG_ALIGN` boundary and that the datagram holds nothing else.
+    fn parse(d: &[u8]) -> Vec<Msg> {
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off < d.len() {
+            let h = read_nlmsghdr(&d[off..]).expect("truncated header");
+            let len = h.nlmsg_len as usize;
+            assert!(
+                len >= NLMSG_HDRLEN && off + len <= d.len(),
+                "bad nlmsg_len {len}"
+            );
+            assert_eq!(len % 4, 0, "nlmsg_len {len} includes its padding");
+            out.push(Msg {
+                len: h.nlmsg_len,
+                ty: h.nlmsg_type,
+                flags: h.nlmsg_flags,
+                seq: h.nlmsg_seq,
+                pid: h.nlmsg_pid,
+                body: d[off + NLMSG_HDRLEN..off + len].to_vec(),
+            });
+            off += nlmsg_align(len);
+        }
+        assert_eq!(off, d.len());
+        out
+    }
+
+    /// Strictly decodes attributes: each is at least a header, padding is
+    /// zero, and they fill `b` exactly.
+    fn parse_attrs(b: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off < b.len() {
+            let len = usize::from(u16::from_ne_bytes([b[off], b[off + 1]]));
+            let ty = u16::from_ne_bytes([b[off + 2], b[off + 3]]);
+            assert!(
+                len >= RTA_HDRLEN && off + len <= b.len(),
+                "bad rta_len {len}"
+            );
+            out.push((ty, b[off + RTA_HDRLEN..off + len].to_vec()));
+            let end = rta_align(off + len).min(b.len());
+            assert!(b[off + len..end].iter().all(|&x| x == 0), "padding");
+            assert_eq!(rta_align(off + len), end);
+            off = end;
+        }
+        out
+    }
+
+    fn u32_of(v: &[u8]) -> u32 {
+        u32::from_ne_bytes(v.try_into().unwrap())
+    }
+
+    fn i32_at(b: &[u8], off: usize) -> i32 {
+        i32::from_ne_bytes(b[off..off + 4].try_into().unwrap())
+    }
+
+    fn types(attrs: &[(u16, Vec<u8>)]) -> Vec<u32> {
+        attrs.iter().map(|(t, _)| u32::from(*t)).collect()
+    }
+
+    fn get(attrs: &[(u16, Vec<u8>)], ty: u32) -> &[u8] {
+        &attrs
+            .iter()
+            .find(|(t, _)| u32::from(*t) == ty)
+            .unwrap_or_else(|| panic!("no attribute {ty}"))
+            .1
+    }
+
+    fn uplink() -> UplinkConfig {
+        UplinkConfig {
+            name: "eth0".to_owned(),
+            mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            mtu: 1500,
+            ipv4: Some(Ipv4Config {
+                address: Ipv4Addr::new(10, 0, 2, 15),
+                prefix_len: 24,
+                gateway: Some(Ipv4Addr::new(10, 0, 2, 2)),
+            }),
+            ipv6: Some(Ipv6Config {
+                address: "fec0::15".parse().unwrap(),
+                prefix_len: 64,
+                gateway: Some("fec0::2".parse().unwrap()),
+            }),
+        }
+    }
+
+    fn nl_addr(pid: u32, groups: u32) -> sockaddr_nl {
+        sockaddr_nl {
+            nl_family: AF_NETLINK as u16,
+            nl_pad: 0,
+            nl_pid: pid,
+            nl_groups: groups,
+        }
+    }
+
+    fn setup_with(dump_size: usize) -> (Arc<NetlinkHub>, Arc<RouteNetlink>, NetlinkSocket) {
+        let hub = NetlinkHub::new();
+        let rt = RouteNetlink::register_with_dump_size(
+            &hub,
+            RouteModel::default_model(&uplink()),
+            dump_size,
+        );
+        let sock = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        sock.bind(nl_addr(0, 0), PID).unwrap();
+        (hub, rt, sock)
+    }
+
+    fn setup() -> (Arc<NetlinkHub>, Arc<RouteNetlink>, NetlinkSocket) {
+        setup_with(DEFAULT_DUMP_SIZE)
+    }
+
+    fn msg(ty: u32, flags: u32, seq: u32, body: &[u8]) -> Vec<u8> {
+        let mut m = MsgBuilder::new(ty, flags, seq, 0);
+        // Like bionic's 17-byte dump request, the body is not padded.
+        m.buf.extend_from_slice(body);
+        m.finish()
+    }
+
+    fn send(sock: &NetlinkSocket, payload: &[u8]) {
+        let len = sock
+            .sendmsg(Some(nl_addr(0, 0)), payload, PID, KERNEL_UCRED)
+            .unwrap();
+        assert_eq!(len, payload.len());
+    }
+
+    /// Reads every queued datagram.
+    fn recv_all(sock: &NetlinkSocket) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = vec![0; 65536];
+        while let Ok(r) = sock.recvmsg(&mut buf, MSG_DONTWAIT, None) {
+            assert_eq!(r.sender.nl_pid, 0);
+            assert_eq!(r.flags & MSG_TRUNC, 0);
+            out.push(buf[..r.len].to_vec());
+        }
+        out
+    }
+
+    fn ifinfo(index: i32) -> Vec<u8> {
+        ifinfomsg_bytes(&ifinfomsg {
+            ifi_family: AF_UNSPEC as u8,
+            __ifi_pad: 0,
+            ifi_type: 0,
+            ifi_index: index,
+            ifi_flags: 0,
+            ifi_change: 0,
+        })
+    }
+
+    fn with_attr(mut body: Vec<u8>, ty: u32, data: &[u8]) -> Vec<u8> {
+        body.resize(nlmsg_align(body.len()), 0);
+        let mut m = MsgBuilder { buf: Vec::new() };
+        m.attr(ty, data);
+        body.extend_from_slice(&m.buf);
+        body
+    }
+
+    /// Checks a dump: every message but `NLMSG_DONE` has type `ty`, all
+    /// carry `NLM_F_MULTI`, `seq` and the requester's port ID, and
+    /// `NLMSG_DONE` ends the last datagram with error 0. Returns the
+    /// messages before `NLMSG_DONE`.
+    fn check_dump(dgrams: &[Vec<u8>], ty: u32, seq: u32) -> Vec<Msg> {
+        let mut msgs: Vec<Msg> = dgrams.iter().flat_map(|d| parse(d)).collect();
+        let done = msgs.pop().expect("empty dump");
+        assert_eq!(u32::from(done.ty), NLMSG_DONE);
+        assert_eq!(done.len, 20);
+        assert_eq!(done.body, 0i32.to_ne_bytes());
+        for m in msgs.iter().chain([&done]) {
+            assert_eq!(u32::from(m.flags), NLM_F_MULTI);
+            assert_eq!(m.seq, seq);
+            assert_eq!(m.pid, PID);
+        }
+        for m in &msgs {
+            assert_eq!(u32::from(m.ty), ty);
+        }
+        msgs
+    }
+
+    /// Checks an `NLMSG_ERROR` and returns the echoed request.
+    fn check_error(d: &[u8], errno: i64, seq: u32) -> Vec<u8> {
+        let msgs = parse(d);
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(u32::from(m.ty), NLMSG_ERROR);
+        assert_eq!(m.seq, seq);
+        assert_eq!(m.pid, PID);
+        assert_eq!(i64::from(i32_at(&m.body, 0)), -errno);
+        let capped = if errno == 0 { NLM_F_CAPPED } else { 0 };
+        assert_eq!(u32::from(m.flags), capped);
+        m.body[4..].to_vec()
+    }
+
+    // ---- Dumps -------------------------------------------------------------
+
+    /// Attribute order of `RTM_NEWLINK` for lo in Linux 7.2 (arm64), as
+    /// measured: the model's attributes must appear in the same order.
+    const LINUX_LINK_ORDER: &[u32] = &[
+        3, 13, 16, 17, 67, 4, 50, 51, 27, 30, 61, 31, 40, 41, 58, 63, 64, 59, 60, 66, 32, 33, 35,
+        47, 48, 68, 69, 39, 1, 2, 23, 7, 43, 6, 26, 14,
+    ];
+
+    fn is_subsequence(sub: &[u32], of: &[u32]) -> bool {
+        let mut it = of.iter();
+        sub.iter().all(|x| it.any(|y| y == x))
+    }
+
+    #[test]
+    fn link_dump_bytes() {
+        let (_hub, _rt, sock) = setup();
+        send(
+            &sock,
+            &msg(
+                RTM_GETLINK,
+                NLM_F_REQUEST | NLM_F_DUMP,
+                7,
+                &[AF_UNSPEC as u8],
+            ),
+        );
+        let dgrams = recv_all(&sock);
+        // Links in one datagram, NLMSG_DONE alone in the next.
+        assert_eq!(dgrams.len(), 2);
+        assert_eq!(parse(&dgrams[1]).len(), 1);
+        let msgs = check_dump(&dgrams, RTM_NEWLINK, 7);
+        assert_eq!(msgs.len(), 2);
+
+        let expected = [
+            (
+                1,
+                "lo",
+                ARPHRD_LOOPBACK,
+                0x10049,
+                65536,
+                0,
+                0,
+                IF_OPER_UNKNOWN,
+                1,
+                vec![0; 6],
+                vec![0; 6],
+            ),
+            (
+                2,
+                "eth0",
+                ARPHRD_ETHER,
+                0x11043,
+                1500,
+                68,
+                65535,
+                IF_OPER_UP,
+                1,
+                vec![2, 0, 0, 0, 0, 1],
+                vec![0xff; 6],
+            ),
+        ];
+        for (m, (index, name, ty, flags, mtu, min, max, oper, carrier, addr, brd)) in
+            msgs.iter().zip(expected)
+        {
+            let b = &m.body;
+            assert_eq!(b[0], AF_UNSPEC as u8);
+            assert_eq!(b[1], 0);
+            assert_eq!(u32::from(u16::from_ne_bytes([b[2], b[3]])), ty);
+            assert_eq!(i32_at(b, 4), index);
+            assert_eq!(u32_of(&b[8..12]), flags);
+            assert_eq!(u32_of(&b[12..16]), 0, "ifi_change");
+            let attrs = parse_attrs(&b[16..]);
+            let t = types(&attrs);
+            assert!(is_subsequence(&t, LINUX_LINK_ORDER), "{t:?}");
+            assert_eq!(
+                t,
+                [
+                    IFLA_IFNAME,
+                    IFLA_TXQLEN,
+                    IFLA_OPERSTATE,
+                    IFLA_LINKMODE,
+                    IFLA_MTU,
+                    IFLA_MIN_MTU,
+                    IFLA_MAX_MTU,
+                    IFLA_GROUP,
+                    IFLA_PROMISCUITY,
+                    IFLA_NUM_TX_QUEUES,
+                    IFLA_NUM_RX_QUEUES,
+                    IFLA_CARRIER,
+                    IFLA_CARRIER_CHANGES,
+                    IFLA_PROTO_DOWN,
+                    IFLA_ADDRESS,
+                    IFLA_BROADCAST,
+                    IFLA_STATS64,
+                    IFLA_STATS,
+                    IFLA_QDISC,
+                ]
+            );
+            assert_eq!(get(&attrs, IFLA_IFNAME), format!("{name}\0").as_bytes());
+            assert_eq!(u32_of(get(&attrs, IFLA_TXQLEN)), 1000);
+            assert_eq!(get(&attrs, IFLA_OPERSTATE), [oper as u8]);
+            assert_eq!(get(&attrs, IFLA_LINKMODE), [0]);
+            assert_eq!(u32_of(get(&attrs, IFLA_MTU)), mtu);
+            assert_eq!(u32_of(get(&attrs, IFLA_MIN_MTU)), min);
+            assert_eq!(u32_of(get(&attrs, IFLA_MAX_MTU)), max);
+            assert_eq!(get(&attrs, IFLA_CARRIER), [carrier]);
+            assert_eq!(get(&attrs, IFLA_ADDRESS), addr);
+            assert_eq!(get(&attrs, IFLA_BROADCAST), brd);
+            assert_eq!(get(&attrs, IFLA_STATS64), [0; 200]);
+            assert_eq!(get(&attrs, IFLA_STATS), [0; 96]);
+            assert_eq!(get(&attrs, IFLA_QDISC), b"noqueue\0");
+        }
+    }
+
+    #[test]
+    fn link_without_hardware_address_omits_address_attributes() {
+        let (_hub, rt, sock) = setup();
+        rt.update(|m| {
+            m.links[1].address.clear();
+            m.links[1].broadcast.clear();
+        });
+        send(&sock, &msg(RTM_GETLINK, NLM_F_REQUEST, 1, &ifinfo(2)));
+        let d = recv_all(&sock);
+        let attrs = parse_attrs(&parse(&d[0])[0].body[16..]);
+        assert!(!types(&attrs).contains(&IFLA_ADDRESS));
+        assert!(!types(&attrs).contains(&IFLA_BROADCAST));
+    }
+
+    fn check_cacheinfo(v: &[u8]) {
+        assert_eq!(v.len(), 16);
+        assert_eq!(u32_of(&v[0..4]), INFINITY_LIFE_TIME);
+        assert_eq!(u32_of(&v[4..8]), INFINITY_LIFE_TIME);
+    }
+
+    #[test]
+    fn address_dump_bytes() {
+        let (_hub, _rt, sock) = setup();
+        send(
+            &sock,
+            &msg(
+                RTM_GETADDR,
+                NLM_F_REQUEST | NLM_F_DUMP,
+                9,
+                &[AF_UNSPEC as u8],
+            ),
+        );
+        let dgrams = recv_all(&sock);
+        assert_eq!(dgrams.len(), 2);
+        assert_eq!(parse(&dgrams[1]).len(), 1, "NLMSG_DONE alone");
+        let msgs = check_dump(&dgrams, RTM_NEWADDR, 9);
+        assert_eq!(msgs.len(), 4);
+
+        // ifaddrmsg: family, prefix length, flags, scope, index.
+        let heads: Vec<(u8, u8, u8, u8, u32)> = msgs
+            .iter()
+            .map(|m| {
+                (
+                    m.body[0],
+                    m.body[1],
+                    m.body[2],
+                    m.body[3],
+                    u32_of(&m.body[4..8]),
+                )
+            })
+            .collect();
+        let (v4, v6) = (AF_INET as u8, AF_INET6 as u8);
+        assert_eq!(
+            heads,
+            [
+                (v4, 8, 0x80, 254, 1),
+                (v4, 24, 0x80, 0, 2),
+                (v6, 128, 0x80, 254, 1),
+                (v6, 64, 0x80, 0, 2)
+            ]
+        );
+
+        // IPv4 lo, measured on Linux: ADDRESS LOCAL LABEL FLAGS CACHEINFO.
+        let lo4 = parse_attrs(&msgs[0].body[8..]);
+        assert_eq!(
+            types(&lo4),
+            [IFA_ADDRESS, IFA_LOCAL, IFA_LABEL, IFA_FLAGS, IFA_CACHEINFO]
+        );
+        assert_eq!(get(&lo4, IFA_ADDRESS), [127, 0, 0, 1]);
+        assert_eq!(get(&lo4, IFA_LOCAL), [127, 0, 0, 1]);
+        assert_eq!(get(&lo4, IFA_LABEL), b"lo\0");
+        assert_eq!(u32_of(get(&lo4, IFA_FLAGS)), IFA_F_PERMANENT);
+        check_cacheinfo(get(&lo4, IFA_CACHEINFO));
+        assert_eq!(msgs[0].len, 76, "as on Linux");
+
+        // IPv4 eth0 adds IFA_BROADCAST after IFA_LOCAL.
+        let eth4 = parse_attrs(&msgs[1].body[8..]);
+        assert_eq!(
+            types(&eth4),
+            [
+                IFA_ADDRESS,
+                IFA_LOCAL,
+                IFA_BROADCAST,
+                IFA_LABEL,
+                IFA_FLAGS,
+                IFA_CACHEINFO
+            ]
+        );
+        assert_eq!(get(&eth4, IFA_ADDRESS), [10, 0, 2, 15]);
+        assert_eq!(get(&eth4, IFA_BROADCAST), [10, 0, 2, 255]);
+        assert_eq!(get(&eth4, IFA_LABEL), b"eth0\0");
+        assert_eq!(msgs[1].len, 88, "as on Linux");
+
+        // IPv6 ::1, measured on Linux: ADDRESS CACHEINFO FLAGS PROTO, no label.
+        let lo6 = parse_attrs(&msgs[2].body[8..]);
+        assert_eq!(
+            types(&lo6),
+            [IFA_ADDRESS, IFA_CACHEINFO, IFA_FLAGS, IFA_PROTO]
+        );
+        assert_eq!(get(&lo6, IFA_ADDRESS), Ipv6Addr::LOCALHOST.octets());
+        check_cacheinfo(get(&lo6, IFA_CACHEINFO));
+        assert_eq!(u32_of(get(&lo6, IFA_FLAGS)), IFA_F_PERMANENT);
+        assert_eq!(get(&lo6, IFA_PROTO), [IFAPROT_KERNEL_LO as u8]);
+        assert_eq!(msgs[2].len, 80, "as on Linux");
+
+        let eth6 = parse_attrs(&msgs[3].body[8..]);
+        assert_eq!(types(&eth6), [IFA_ADDRESS, IFA_CACHEINFO, IFA_FLAGS]);
+        let fec0: Ipv6Addr = "fec0::15".parse().unwrap();
+        assert_eq!(get(&eth6, IFA_ADDRESS), fec0.octets());
+    }
+
+    #[test]
+    fn address_dump_by_family() {
+        let (_hub, _rt, sock) = setup();
+        send(
+            &sock,
+            &msg(RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, 1, &[AF_INET as u8]),
+        );
+        let dgrams = recv_all(&sock);
+        assert_eq!(dgrams.len(), 2);
+        let msgs = check_dump(&dgrams, RTM_NEWADDR, 1);
+        assert!(msgs.len() == 2 && msgs.iter().all(|m| m.body[0] == AF_INET as u8));
+
+        // Linux appends NLMSG_DONE to an IPv6-only address dump.
+        send(
+            &sock,
+            &msg(
+                RTM_GETADDR,
+                NLM_F_REQUEST | NLM_F_DUMP,
+                2,
+                &[AF_INET6 as u8],
+            ),
+        );
+        let dgrams = recv_all(&sock);
+        assert_eq!(dgrams.len(), 1);
+        let msgs = check_dump(&dgrams, RTM_NEWADDR, 2);
+        assert!(msgs.len() == 2 && msgs.iter().all(|m| m.body[0] == AF_INET6 as u8));
+
+        // Other families dump everything, as Linux does for AF_PACKET.
+        send(
+            &sock,
+            &msg(RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, 3, &[17]),
+        );
+        assert_eq!(check_dump(&recv_all(&sock), RTM_NEWADDR, 3).len(), 4);
+    }
+
+    #[test]
+    fn route_dump_bytes() {
+        let (_hub, _rt, sock) = setup();
+        send(
+            &sock,
+            &msg(
+                RTM_GETROUTE,
+                NLM_F_REQUEST | NLM_F_DUMP,
+                5,
+                &[AF_UNSPEC as u8],
+            ),
+        );
+        let dgrams = recv_all(&sock);
+        assert_eq!(parse(dgrams.last().unwrap()).len(), 1, "NLMSG_DONE alone");
+        let msgs = check_dump(&dgrams, RTM_NEWROUTE, 5);
+
+        let (v4, v6) = (AF_INET as u8, AF_INET6 as u8);
+        let (main, local) = (RT_TABLE_MAIN as u8, RT_TABLE_LOCAL as u8);
+        let (boot, kernel) = (RTPROT_BOOT as u8, RTPROT_KERNEL as u8);
+        let (uni, lnk, host) = (0u8, RT_SCOPE_LINK as u8, RT_SCOPE_HOST as u8);
+        let (ucast, lcl, bcast) = (RTN_UNICAST as u8, RTN_LOCAL as u8, RTN_BROADCAST as u8);
+        let ip = |s: &str| s.parse::<IpAddr>().map(ip_octets).unwrap();
+        let (gw4, src4) = (ip("10.0.2.2"), ip("10.0.2.15"));
+        let lo4 = ip("127.0.0.1");
+        let none: Vec<u8> = Vec::new();
+        // (rtmsg bytes 0..8, RTA_DST, RTA_PREFSRC, RTA_GATEWAY, RTA_OIF,
+        // RTA_PRIORITY)
+        type Row = ([u8; 8], Vec<u8>, Vec<u8>, Vec<u8>, u32, Option<u32>);
+        let rows: Vec<Row> = vec![
+            (
+                [v4, 0, 0, 0, main, boot, uni, ucast],
+                none.clone(),
+                none.clone(),
+                gw4,
+                2,
+                None,
+            ),
+            (
+                [v4, 24, 0, 0, main, kernel, lnk, ucast],
+                ip("10.0.2.0"),
+                src4.clone(),
+                none.clone(),
+                2,
+                None,
+            ),
+            (
+                [v4, 8, 0, 0, local, kernel, host, lcl],
+                ip("127.0.0.0"),
+                lo4.clone(),
+                none.clone(),
+                1,
+                None,
+            ),
+            (
+                [v4, 32, 0, 0, local, kernel, host, lcl],
+                lo4.clone(),
+                lo4.clone(),
+                none.clone(),
+                1,
+                None,
+            ),
+            (
+                [v4, 32, 0, 0, local, kernel, lnk, bcast],
+                ip("127.255.255.255"),
+                lo4.clone(),
+                none.clone(),
+                1,
+                None,
+            ),
+            (
+                [v4, 32, 0, 0, local, kernel, host, lcl],
+                src4.clone(),
+                src4.clone(),
+                none.clone(),
+                2,
+                None,
+            ),
+            (
+                [v4, 32, 0, 0, local, kernel, lnk, bcast],
+                ip("10.0.2.255"),
+                src4.clone(),
+                none.clone(),
+                2,
+                None,
+            ),
+            (
+                [v6, 0, 0, 0, main, boot, uni, ucast],
+                none.clone(),
+                none.clone(),
+                ip("fec0::2"),
+                2,
+                Some(1024),
+            ),
+            (
+                [v6, 64, 0, 0, main, kernel, uni, ucast],
+                ip("fec0::"),
+                none.clone(),
+                none.clone(),
+                2,
+                Some(256),
+            ),
+            (
+                [v6, 128, 0, 0, local, kernel, uni, lcl],
+                ip("::1"),
+                none.clone(),
+                none.clone(),
+                1,
+                Some(0),
+            ),
+            (
+                [v6, 128, 0, 0, local, kernel, uni, lcl],
+                ip("fec0::15"),
+                none.clone(),
+                none.clone(),
+                2,
+                Some(0),
+            ),
+        ];
+        assert_eq!(msgs.len(), rows.len());
+        for (m, (head, dst, src, gw, oif, prio)) in msgs.iter().zip(rows) {
+            assert_eq!(m.body[..8], head);
+            assert_eq!(u32_of(&m.body[8..12]), 0, "rtm_flags");
+            let attrs = parse_attrs(&m.body[12..]);
+            let opt = |ty, v: &Vec<u8>| (!v.is_empty()).then_some(ty);
+            let mut want: Vec<u32> = [Some(RTA_TABLE), opt(RTA_DST, &dst)]
+                .into_iter()
+                .flatten()
+                .collect();
+            if head[0] == v4 {
+                // fib_dump_info order, as measured on Linux.
+                want.extend(opt(RTA_PREFSRC, &src));
+                want.extend(opt(RTA_GATEWAY, &gw));
+                want.push(RTA_OIF);
+            } else {
+                // rt6_fill_node order, as measured on Linux for ::1.
+                want.push(RTA_PRIORITY);
+                want.extend(opt(RTA_GATEWAY, &gw));
+                want.extend([RTA_OIF, RTA_CACHEINFO, RTA_PREF]);
+            }
+            assert_eq!(types(&attrs), want, "{head:?}");
+            assert_eq!(u32_of(get(&attrs, RTA_TABLE)), u32::from(head[4]));
+            for (ty, v) in [(RTA_DST, &dst), (RTA_PREFSRC, &src), (RTA_GATEWAY, &gw)] {
+                if !v.is_empty() {
+                    assert_eq!(get(&attrs, ty), v.as_slice());
+                }
+            }
+            assert_eq!(u32_of(get(&attrs, RTA_OIF)), oif);
+            if let Some(p) = prio {
+                assert_eq!(u32_of(get(&attrs, RTA_PRIORITY)), p);
+                assert_eq!(get(&attrs, RTA_CACHEINFO), [0; 32]);
+                assert_eq!(get(&attrs, RTA_PREF), [0]);
+            }
+        }
+
+        // ::1/128 matches Linux's message length.
+        assert_eq!(msgs[9].len, 116);
+
+        send(
+            &sock,
+            &msg(
+                RTM_GETROUTE,
+                NLM_F_REQUEST | NLM_F_DUMP,
+                6,
+                &[AF_INET6 as u8],
+            ),
+        );
+        let msgs = check_dump(&recv_all(&sock), RTM_NEWROUTE, 6);
+        assert!(msgs.len() == 4 && msgs.iter().all(|m| m.body[0] == v6));
+    }
+
+    #[test]
+    fn dump_flag_bits_and_empty_tables() {
+        let (_hub, _rt, sock) = setup();
+        // Either half of NLM_F_DUMP starts a dump, as on Linux.
+        for (seq, f) in [(1, NLM_F_ROOT), (2, NLM_F_MATCH)] {
+            send(&sock, &msg(RTM_GETLINK, NLM_F_REQUEST | f, seq, &[0]));
+            assert_eq!(check_dump(&recv_all(&sock), RTM_NEWLINK, seq).len(), 2);
+        }
+        // A table the model does not hold is an empty dump; a dump with
+        // NLM_F_ACK gets no acknowledgement.
+        send(
+            &sock,
+            &msg(
+                RTM_GETNEIGH,
+                NLM_F_REQUEST | NLM_F_DUMP | NLM_F_ACK,
+                3,
+                &[0],
+            ),
+        );
+        let dgrams = recv_all(&sock);
+        assert_eq!(dgrams.len(), 1);
+        assert!(check_dump(&dgrams, 0, 3).is_empty());
+        // A dump request without even an rtgenmsg gets no reply.
+        send(&sock, &msg(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 4, &[]));
+        assert!(recv_all(&sock).is_empty());
+    }
+
+    #[test]
+    fn dump_split_across_reads() {
+        let (_hub, _rt, big) = setup();
+        let (_hub2, _rt2, small) = setup_with(200);
+        let req = msg(
+            RTM_GETROUTE,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            3,
+            &[AF_UNSPEC as u8],
+        );
+        send(&big, &req);
+        send(&small, &req);
+        let whole = recv_all(&big);
+        let parts = recv_all(&small);
+        assert_eq!(whole.len(), 2);
+        assert!(parts.len() > 4, "{} datagrams", parts.len());
+        for d in &parts {
+            assert!(d.len() <= 200);
+        }
+        // Same messages, never split across datagrams.
+        assert_eq!(whole.concat(), parts.concat());
+
+        // Link messages are larger than the limit: one per datagram.
+        send(
+            &small,
+            &msg(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 4, &[0]),
+        );
+        let parts = recv_all(&small);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|d| parse(d).len() == 1));
+        assert_eq!(check_dump(&parts, RTM_NEWLINK, 4).len(), 2);
+
+        // A reader with a buffer smaller than a datagram gets MSG_TRUNC and
+        // loses its rest; the next read returns the next datagram.
+        send(&small, &req);
+        let mut buf = [0u8; 64];
+        let r = small.recvmsg(&mut buf, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(r.flags & MSG_TRUNC, MSG_TRUNC);
+        assert_eq!(r.len, 64);
+        let first = &parts_of(&big, &req)[0];
+        assert_eq!(buf[..], first[..64]);
+        let r = small
+            .recvmsg(&mut buf, MSG_DONTWAIT | MSG_TRUNC, None)
+            .unwrap();
+        assert!(r.len > 64, "MSG_TRUNC reports the real length");
+    }
+
+    fn parts_of(sock: &NetlinkSocket, req: &[u8]) -> Vec<Vec<u8>> {
+        send(sock, req);
+        recv_all(sock)
+    }
+
+    // ---- Single requests -----------------------------------------------------
+
+    fn single_link(sock: &NetlinkSocket, seq: u32, body: &[u8]) -> Vec<Vec<u8>> {
+        send(sock, &msg(RTM_GETLINK, NLM_F_REQUEST, seq, body));
+        recv_all(sock)
+    }
+
+    fn link_index_of(d: &[u8], seq: u32) -> i32 {
+        let msgs = parse(d);
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(u32::from(m.ty), RTM_NEWLINK);
+        assert_eq!(m.flags, 0);
+        assert_eq!(m.seq, seq);
+        assert_eq!(m.pid, PID);
+        i32_at(&m.body, 4)
+    }
+
+    #[test]
+    fn single_getlink_by_index_and_name() {
+        let (_hub, _rt, sock) = setup();
+        let d = single_link(&sock, 1, &ifinfo(2));
+        assert_eq!(d.len(), 1, "no NLMSG_DONE");
+        assert_eq!(link_index_of(&d[0], 1), 2);
+
+        let d = single_link(&sock, 2, &with_attr(ifinfo(0), IFLA_IFNAME, b"lo\0"));
+        assert_eq!(link_index_of(&d[0], 2), 1);
+        // Name without its NUL, negative index, alternative name.
+        let d = single_link(&sock, 3, &with_attr(ifinfo(-1), IFLA_IFNAME, b"eth0"));
+        assert_eq!(link_index_of(&d[0], 3), 2);
+        let d = single_link(&sock, 4, &with_attr(ifinfo(0), IFLA_ALT_IFNAME, b"eth0\0"));
+        assert_eq!(link_index_of(&d[0], 4), 2);
+        // A positive index wins over the name.
+        let d = single_link(&sock, 5, &with_attr(ifinfo(1), IFLA_IFNAME, b"eth0\0"));
+        assert_eq!(link_index_of(&d[0], 5), 1);
+
+        // No such link: ENODEV, request echoed.
+        let req = msg(RTM_GETLINK, NLM_F_REQUEST, 6, &ifinfo(99));
+        send(&sock, &req);
+        let d = recv_all(&sock);
+        assert_eq!(check_error(&d[0], ENODEV, 6), req);
+        let d = single_link(&sock, 7, &with_attr(ifinfo(0), IFLA_IFNAME, b"nope\0"));
+        check_error(&d[0], ENODEV, 7);
+        // Neither index nor name, or no ifinfomsg: EINVAL.
+        let d = single_link(&sock, 8, &ifinfo(0));
+        check_error(&d[0], EINVAL, 8);
+        let req = msg(RTM_GETLINK, NLM_F_REQUEST, 9, &[0]);
+        send(&sock, &req);
+        let d = recv_all(&sock);
+        // 17-byte request: the echo is padded to 20 bytes, so 36 + 4 + 20.
+        assert_eq!(d[0].len(), 40);
+        assert_eq!(check_error(&d[0], EINVAL, 9)[..17], req[..]);
+    }
+
+    #[test]
+    fn single_ipv6_getaddr() {
+        let (_hub, _rt, sock) = setup();
+        let ifaddr = |index: u32| {
+            ifaddrmsg_bytes(&ifaddrmsg {
+                ifa_family: AF_INET6 as u8,
+                ifa_prefixlen: 128,
+                ifa_flags: 0,
+                ifa_scope: 0,
+                ifa_index: index,
+            })
+        };
+        let one = Ipv6Addr::LOCALHOST.octets();
+        for (seq, index) in [(1, 1), (2, 0)] {
+            send(
+                &sock,
+                &msg(
+                    RTM_GETADDR,
+                    NLM_F_REQUEST,
+                    seq,
+                    &with_attr(ifaddr(index), IFA_ADDRESS, &one),
+                ),
+            );
+            let d = recv_all(&sock);
+            let msgs = parse(&d[0]);
+            assert_eq!(u32::from(msgs[0].ty), RTM_NEWADDR);
+            assert_eq!(msgs[0].flags, 0);
+            assert_eq!(msgs[0].len, 80);
+            assert_eq!(u32_of(&msgs[0].body[4..8]), 1);
+        }
+        let two = "::2".parse::<Ipv6Addr>().unwrap().octets();
+        let cases: [(u32, Vec<u8>, i64); 3] = [
+            (3, with_attr(ifaddr(0), IFA_ADDRESS, &two), EADDRNOTAVAIL),
+            (4, with_attr(ifaddr(2), IFA_ADDRESS, &one), EADDRNOTAVAIL),
+            (5, ifaddr(0), EINVAL),
+        ];
+        for (seq, body, err) in cases {
+            send(&sock, &msg(RTM_GETADDR, NLM_F_REQUEST, seq, &body));
+            check_error(&recv_all(&sock)[0], err, seq);
+        }
+        // Single IPv4 and route lookups are not supported.
+        let mut v4 = ifaddr(1);
+        v4[0] = AF_INET as u8;
+        send(&sock, &msg(RTM_GETADDR, NLM_F_REQUEST, 6, &v4));
+        check_error(&recv_all(&sock)[0], EOPNOTSUPP, 6);
+        send(&sock, &msg(RTM_GETROUTE, NLM_F_REQUEST, 7, &[0; 12]));
+        check_error(&recv_all(&sock)[0], EOPNOTSUPP, 7);
+    }
+
+    #[test]
+    fn ack_follows_the_reply() {
+        let (_hub, _rt, sock) = setup();
+        let req = msg(RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, 11, &ifinfo(1));
+        send(&sock, &req);
+        let d = recv_all(&sock);
+        assert_eq!(d.len(), 2);
+        assert_eq!(link_index_of(&d[0], 11), 1);
+        // NLM_F_CAPPED acknowledgement echoes only the request header.
+        assert_eq!(d[1].len(), 36);
+        assert_eq!(check_error(&d[1], 0, 11), req[..NLMSG_HDRLEN]);
+
+        // Messages that are not requests, and control messages, are only
+        // acknowledged.
+        for (seq, ty, flags) in [
+            (12, RTM_GETLINK, NLM_F_ACK),
+            (13, 15, NLM_F_REQUEST | NLM_F_ACK),
+        ] {
+            send(&sock, &msg(ty, flags, seq, &ifinfo(1)));
+            let d = recv_all(&sock);
+            assert_eq!(d.len(), 1);
+            check_error(&d[0], 0, seq);
+        }
+        // An error replaces the acknowledgement.
+        send(
+            &sock,
+            &msg(RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, 14, &ifinfo(99)),
+        );
+        let d = recv_all(&sock);
+        assert_eq!(d.len(), 1);
+        check_error(&d[0], ENODEV, 14);
+    }
+
+    #[test]
+    fn changes_are_refused() {
+        let (_hub, rt, sock) = setup();
+        let before = rt.model();
+        let mut seq = 0;
+        for ty in [
+            RTM_NEWLINK,
+            RTM_DELLINK,
+            RTM_SETLINK,
+            RTM_NEWADDR,
+            RTM_DELADDR,
+            RTM_NEWROUTE,
+            RTM_DELROUTE,
+        ] {
+            seq += 1;
+            let body = with_attr(ifinfo(1), IFLA_MTU, &1280u32.to_ne_bytes());
+            let req = msg(ty, NLM_F_REQUEST | NLM_F_ACK, seq, &body);
+            send(&sock, &req);
+            let d = recv_all(&sock);
+            assert_eq!(d.len(), 1, "no acknowledgement after an error");
+            // EPERM, as for a caller without CAP_NET_ADMIN, and the whole
+            // request echoed.
+            assert_eq!(check_error(&d[0], EPERM, seq), req);
+            assert_eq!(d[0].len(), 20 + req.len());
+        }
+        // Unknown types: EOPNOTSUPP.
+        send(&sock, &msg(200, NLM_F_REQUEST, 20, &[0; 4]));
+        check_error(&recv_all(&sock)[0], EOPNOTSUPP, 20);
+        // A change without even an rtgenmsg is ignored.
+        send(&sock, &msg(RTM_NEWADDR, NLM_F_REQUEST, 21, &[]));
+        assert!(recv_all(&sock).is_empty());
+        assert_eq!(rt.model(), before);
+    }
+
+    #[test]
+    fn batched_requests() {
+        let (_hub, _rt, sock) = setup();
+        // Two single requests in one datagram: both answered.
+        let mut batch = msg(RTM_GETLINK, NLM_F_REQUEST, 1, &ifinfo(1));
+        batch.extend(msg(RTM_GETLINK, NLM_F_REQUEST, 2, &ifinfo(2)));
+        send(&sock, &batch);
+        let d = recv_all(&sock);
+        assert_eq!(d.len(), 2);
+        assert_eq!(link_index_of(&d[0], 1), 1);
+        assert_eq!(link_index_of(&d[1], 2), 2);
+
+        // A dump ends the datagram's processing.
+        let mut batch = msg(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 3, &ifinfo(0));
+        batch.extend(msg(RTM_GETLINK, NLM_F_REQUEST, 4, &ifinfo(1)));
+        send(&sock, &batch);
+        assert_eq!(check_dump(&recv_all(&sock), RTM_NEWLINK, 3).len(), 2);
+
+        // A message whose length runs past the datagram is dropped.
+        let mut bad = msg(RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, 5, &ifinfo(1));
+        bad[0..4].copy_from_slice(&200u32.to_ne_bytes());
+        send(&sock, &bad);
+        assert!(recv_all(&sock).is_empty());
+    }
+
+    // ---- Notifications ---------------------------------------------------------
+
+    #[test]
+    fn notifications_reach_subscribed_sockets_only() {
+        let (hub, rt, requester) = setup();
+        // `links` joins at bind time, `v6addr` by NETLINK_ADD_MEMBERSHIP.
+        let links = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        links
+            .bind(nl_addr(0, RTMGRP_LINK | RTMGRP_IPV4_IFADDR), 100)
+            .unwrap();
+        let v6addr = hub.socket(SOCK_DGRAM, NETLINK_ROUTE).unwrap();
+        v6addr.bind(nl_addr(0, 0), 101).unwrap();
+        v6addr
+            .setsockopt_u32(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, RTNLGRP_IPV6_IFADDR)
+            .unwrap();
+
+        let recv = |s: &NetlinkSocket| {
+            let mut out = Vec::new();
+            let mut buf = vec![0; 8192];
+            while let Ok(r) = s.recvmsg(&mut buf, MSG_DONTWAIT, None) {
+                assert_eq!(r.sender.nl_pid, 0);
+                let msgs = parse(&buf[..r.len]);
+                assert_eq!(msgs.len(), 1);
+                let m = &msgs[0];
+                assert_eq!((m.flags, m.seq, m.pid), (0, 0, 0));
+                out.push((r.sender.nl_groups, u32::from(m.ty), m.body.clone()));
+            }
+            out
+        };
+
+        // Carrier loss: RTM_NEWLINK with the changed flags.
+        assert!(rt.set_carrier(2, false));
+        assert!(!rt.set_carrier(9, false));
+        let got = recv(&links);
+        assert_eq!(got.len(), 1);
+        let (groups, ty, body) = &got[0];
+        assert_eq!((*groups, *ty), (RTMGRP_LINK, RTM_NEWLINK));
+        assert_eq!(i32_at(body, 4), 2);
+        assert_eq!(u32_of(&body[8..12]), IFF_UP | IFF_BROADCAST | IFF_MULTICAST);
+        assert_eq!(u32_of(&body[12..16]), IFF_RUNNING | IFF_LOWER_UP);
+        let attrs = parse_attrs(&body[16..]);
+        assert_eq!(get(&attrs, IFLA_OPERSTATE), [IF_OPER_DOWN as u8]);
+        assert_eq!(get(&attrs, IFLA_CARRIER), [0]);
+        assert!(recv(&v6addr).is_empty());
+        assert!(recv(&requester).is_empty(), "not subscribed");
+
+        // A new IPv4 address and a removed IPv6 one.
+        rt.update(|m| {
+            m.addresses.push(Address::permanent(
+                2,
+                Ipv4Addr::new(10, 0, 3, 1).into(),
+                24,
+                RT_SCOPE_UNIVERSE as u8,
+            ));
+            m.addresses
+                .retain(|a| a.address != IpAddr::V6(Ipv6Addr::LOCALHOST));
+        });
+        let got = recv(&links);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].0, got[0].1), (RTMGRP_IPV4_IFADDR, RTM_NEWADDR));
+        assert_eq!(got[0].2[0], AF_INET as u8);
+        let got = recv(&v6addr);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].0, got[0].1),
+            (1 << (RTNLGRP_IPV6_IFADDR - 1), RTM_DELADDR)
+        );
+        assert_eq!(
+            parse_attrs(&got[0].2[8..])[0].1,
+            Ipv6Addr::LOCALHOST.octets()
+        );
+
+        // No change, no message; route changes go to route groups only.
+        rt.update(|_| {});
+        rt.update(|m| {
+            m.routes.pop();
+        });
+        assert!(recv(&links).is_empty());
+        assert!(recv(&v6addr).is_empty());
+
+        // Removing a link: its addresses, then RTM_DELLINK.
+        rt.update(|m| {
+            m.links.retain(|l| l.index != 2);
+            m.addresses.retain(|a| a.index != 2);
+        });
+        let got: Vec<(u32, u32)> = recv(&links).iter().map(|(g, t, _)| (*g, *t)).collect();
+        assert_eq!(
+            got,
+            [
+                (RTMGRP_IPV4_IFADDR, RTM_DELADDR),
+                (RTMGRP_IPV4_IFADDR, RTM_DELADDR),
+                (RTMGRP_LINK, RTM_DELLINK),
+            ]
+        );
+        assert_eq!(recv(&v6addr).len(), 1);
+        assert!(recv(&requester).is_empty());
+    }
+
+    // ---- Clients -------------------------------------------------------------
+
+    /// Walks the dumps as bionic's `getifaddrs` does: `RTM_GETLINK` then
+    /// `RTM_GETADDR`, each an `AF_UNSPEC` rtgenmsg read with an 8 KiB buffer
+    /// until `NLMSG_DONE`.
+    #[test]
+    fn getifaddrs_walk() {
+        let (_hub, _rt, sock) = setup();
+        let mut seq = 0;
+        let mut dump = |ty| {
+            seq += 1;
+            send(
+                &sock,
+                &msg(ty, NLM_F_REQUEST | NLM_F_DUMP, seq, &[AF_UNSPEC as u8]),
+            );
+            let mut buf = vec![0; 8192];
+            let mut out = Vec::new();
+            loop {
+                let r = sock.recvmsg(&mut buf, MSG_DONTWAIT, None).unwrap();
+                assert_eq!(r.flags & MSG_TRUNC, 0);
+                for m in parse(&buf[..r.len]) {
+                    match u32::from(m.ty) {
+                        NLMSG_DONE => return out,
+                        NLMSG_ERROR => panic!("error {}", i32_at(&m.body, 0)),
+                        _ => out.push(m.body),
+                    }
+                }
+            }
+        };
+
+        // (name, flags, hardware address) by index.
+        let mut links = std::collections::HashMap::new();
+        for b in dump(RTM_GETLINK) {
+            let attrs = parse_attrs(&b[16..]);
+            let name = String::from_utf8(c_str(get(&attrs, IFLA_IFNAME)).to_vec()).unwrap();
+            links.insert(
+                i32_at(&b, 4),
+                (name, u32_of(&b[8..12]), get(&attrs, IFLA_ADDRESS).to_vec()),
+            );
+        }
+        assert_eq!(links[&1], ("lo".to_owned(), 0x10049, vec![0; 6]));
+        assert_eq!(
+            links[&2],
+            ("eth0".to_owned(), 0x11043, vec![2, 0, 0, 0, 0, 1])
+        );
+
+        let mut found = Vec::new();
+        for b in dump(RTM_GETADDR) {
+            let index = i32_at(&b, 4);
+            let attrs = parse_attrs(&b[8..]);
+            let addr = get(&attrs, IFA_ADDRESS);
+            let ip: IpAddr = match b[0] {
+                f if f == AF_INET as u8 => {
+                    Ipv4Addr::from(<[u8; 4]>::try_from(addr).unwrap()).into()
+                }
+                _ => Ipv6Addr::from(<[u8; 16]>::try_from(addr).unwrap()).into(),
+            };
+            let label = attrs
+                .iter()
+                .find(|(t, _)| u32::from(*t) == IFA_LABEL)
+                .map(|(_, v)| String::from_utf8(c_str(v).to_vec()).unwrap());
+            let name = label.unwrap_or_else(|| links[&index].0.clone());
+            found.push((name, ip.to_string(), b[1]));
+        }
+        let want = [
+            ("lo", "127.0.0.1", 8),
+            ("eth0", "10.0.2.15", 24),
+            ("lo", "::1", 128),
+            ("eth0", "fec0::15", 64),
+        ];
+        let want: Vec<(String, String, u8)> = want
+            .iter()
+            .map(|(n, a, p)| (n.to_string(), a.to_string(), *p))
+            .collect();
+        assert_eq!(found, want);
+    }
+
+    #[test]
+    fn default_model_without_uplink_addresses() {
+        let mut up = uplink();
+        up.ipv4 = None;
+        up.ipv6 = None;
+        let m = RouteModel::default_model(&up);
+        assert_eq!(m.links.len(), 2);
+        assert_eq!(m.addresses.len(), 2);
+        // 127.0.0.0/8, 127.0.0.1, 127.255.255.255 and ::1.
+        assert_eq!(m.routes.len(), 4);
+        assert!(m.routes.iter().all(|r| r.oif == 1));
+
+        // A /31 has no broadcast address or broadcast route.
+        let mut up = uplink();
+        up.ipv4.as_mut().unwrap().prefix_len = 31;
+        up.ipv4.as_mut().unwrap().gateway = None;
+        let m = RouteModel::default_model(&up);
+        assert_eq!(m.addresses[1].broadcast, None);
+        assert!(
+            !m.routes
+                .iter()
+                .any(|r| r.oif == 2 && r.kind == RTN_BROADCAST as u8)
+        );
+        assert!(
+            !m.routes
+                .iter()
+                .any(|r| r.gateway.is_some() && r.dst.is_ipv4())
+        );
+    }
+}
