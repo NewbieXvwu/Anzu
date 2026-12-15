@@ -53,10 +53,15 @@ use anzu_abi::drm::{
 use anzu_abi::errno::{EEXIST, EINVAL, ENOENT, ENOSYS, ENOTTY, EOPNOTSUPP};
 
 use crate::backend::{
-    Backend, BlobMapping, ContextInitParams, MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN, MAX_RINGS,
-    ResourceCreateBlobParams, ResourceCreateParams, TransferBox, TransferParams,
+    Backend, BlobMapping, ContextInitParams, MAX_BLOB_CMD_SIZE, MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN,
+    MAX_RESOURCE_LAST_LEVEL, MAX_RESOURCE_SAMPLES, MAX_RESOURCE_SIZE, MAX_RESOURCE_TARGET,
+    MAX_RINGS, ResourceCreateBlobParams, ResourceCreateParams, TransferBox, TransferParams,
+    VIRTGPU_RESOURCE_FLAG_Y_0_TOP,
 };
-use crate::gem::{DmaBuf, GemObject, GemTable, ResourceKind, ResourceOwner};
+use crate::gem::{
+    DmaBuf, FormatLayout, GemObject, GemTable, ResourceGeometry, ResourceKind, ResourceOwner,
+    format_layout, is_virtio_2d_format,
+};
 use crate::mem::UserMemory;
 
 /// Driver name returned by `DRM_IOCTL_VERSION` (`DRIVER_NAME` in
@@ -679,6 +684,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             nr_samples: 0,
             flags: 0,
             size,
+            stride: pitch,
             virgl: false,
             dumb: true,
         };
@@ -697,6 +703,17 @@ impl<B: Backend + 'static> DrmFile<B> {
             size,
             mmap_offset,
             ResourceKind::Dumb,
+            Some(ResourceGeometry {
+                target: 2,
+                format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+                layout: FormatLayout::new(1, 1, 4),
+                width,
+                height,
+                depth: 1,
+                array_size: 1,
+                last_level: 0,
+                stride: pitch,
+            }),
             owner,
         ));
         let handle = self.gem.insert(obj);
@@ -766,26 +783,104 @@ impl<B: Backend + 'static> DrmFile<B> {
         let nr_samples = read_u32(kbuf, 32);
         let flags = read_u32(kbuf, 36);
         let req_size = read_u32(kbuf, 48);
+        let stride = read_u32(kbuf, 52);
 
         let has_virgl_3d = self.device.lock().unwrap().backend.features().has_virgl_3d;
 
-        if has_virgl_3d {
-            self.ensure_context()?;
-        } else if depth > 1 || nr_samples > 1 || last_level > 1 || target != 2 || array_size > 1 {
+        // Validate all arguments before creating an implicit context or calling
+        // the backend (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`,
+        // `virtio_gpu_resource_create_ioctl`; virtio-gpu spec 5.7.6.7).
+        //
+        // Format / bind division of responsibility:
+        // - `file.rs` enforces structural validity: non-zero dimensions, valid
+        //   flags/target/mip/sample bounds, a known single-plane pixel/block
+        //   format layout (2D-only mode restricts `format` to the 8 32-bpp
+        //   formats in `enum virtio_gpu_formats`; 3D mode accepts the single-
+        //   plane `virgl_formats` in `crate::gem::format_layout`), and
+        //   `stride >= layout.row_bytes(width)` when `stride != 0`.
+        // - In 2D mode `bind` is ignored (cleared to `0`, matching Linux
+        //   `virtio_gpu_resource_create_ioctl`). In 3D mode `bind` is forwarded
+        //   to `Backend::create_resource`: renderer-specific `(format, bind,
+        //   target)` compatibility (e.g. render-target, depth-stencil, or
+        //   scanout capability on virgl/gfxstream/rutabaga) belongs to the
+        //   backend.
+        if width == 0 || height == 0 || format == 0 {
             return Err(EINVAL);
         }
+        if (flags & !VIRTGPU_RESOURCE_FLAG_Y_0_TOP) != 0 {
+            return Err(EINVAL);
+        }
+        let layout = if !has_virgl_3d {
+            if depth > 1 || nr_samples > 1 || last_level > 1 || target != 2 || array_size > 1 {
+                return Err(EINVAL);
+            }
+            if !is_virtio_2d_format(format) {
+                return Err(EINVAL);
+            }
+            FormatLayout::new(1, 1, 4)
+        } else {
+            if target > MAX_RESOURCE_TARGET
+                || depth == 0
+                || array_size == 0
+                || last_level > MAX_RESOURCE_LAST_LEVEL
+                || nr_samples > MAX_RESOURCE_SAMPLES
+            {
+                return Err(EINVAL);
+            }
+            // MSAA sample counts above 1 must be a power of two.
+            if nr_samples > 1 && !nr_samples.is_power_of_two() {
+                return Err(EINVAL);
+            }
+            format_layout(format).ok_or(EINVAL)?
+        };
+
+        // Check `stride >= row_bytes(width)` and `stride * block_rows(height) * slices`
+        // for overflow whenever `stride` is provided.
+        let stride_bytes = if stride != 0 {
+            let min_row = layout.row_bytes(width).ok_or(EINVAL)?;
+            if u64::from(stride) < min_row {
+                return Err(EINVAL);
+            }
+            let plane = u64::from(stride)
+                .checked_mul(layout.block_rows(height))
+                .ok_or(EINVAL)?;
+            let slices = u64::from(depth.max(1))
+                .checked_mul(u64::from(array_size.max(1)))
+                .ok_or(EINVAL)?;
+            let total = plane.checked_mul(slices).ok_or(EINVAL)?;
+            if total > MAX_RESOURCE_SIZE {
+                return Err(EINVAL);
+            }
+            Some(total)
+        } else {
+            None
+        };
 
         let size = if req_size == 0 {
-            PAGE_SIZE
+            let base = stride_bytes.unwrap_or(PAGE_SIZE).max(PAGE_SIZE);
+            page_align(base).ok_or(EINVAL)?
         } else {
-            page_align(u64::from(req_size)).ok_or(EINVAL)?
+            let aligned = page_align(u64::from(req_size)).ok_or(EINVAL)?;
+            if aligned > MAX_RESOURCE_SIZE {
+                return Err(EINVAL);
+            }
+            if let Some(min_bytes) = stride_bytes
+                && aligned < min_bytes
+            {
+                return Err(EINVAL);
+            }
+            aligned
         };
+
+        if has_virgl_3d {
+            self.ensure_context()?;
+        }
 
         let params = ResourceCreateParams {
             ctx_id: if has_virgl_3d { self.ctx_id } else { None },
             target,
             format,
-            bind,
+            bind: if has_virgl_3d { bind } else { 0 },
             width,
             height,
             depth,
@@ -794,6 +889,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             nr_samples,
             flags,
             size,
+            stride,
             virgl: has_virgl_3d,
             dumb: false,
         };
@@ -812,6 +908,17 @@ impl<B: Backend + 'static> DrmFile<B> {
             size,
             mmap_offset,
             ResourceKind::Classic,
+            Some(ResourceGeometry {
+                target,
+                format,
+                layout,
+                width,
+                height,
+                depth: depth.max(1),
+                array_size: array_size.max(1),
+                last_level: if has_virgl_3d { last_level } else { 0 },
+                stride,
+            }),
             owner,
         ));
         let handle = self.gem.insert(obj);
@@ -843,18 +950,32 @@ impl<B: Backend + 'static> DrmFile<B> {
         let blob_mem = read_u32(kbuf, 0);
         let blob_flags = read_u32(kbuf, 4);
         let req_size = read_u64(kbuf, 16);
+        let pad = read_u32(kbuf, 24);
         let cmd_size = read_u32(kbuf, 28);
         let cmd_ptr = read_u64(kbuf, 32);
         let blob_id = read_u64(kbuf, 40);
 
         let features = self.device.lock().unwrap().backend.features();
 
+        // Linux `verify_blob` (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, v6.12):
+        // feature gate, `blob_flags` mask, `USE_CROSS_DEVICE` capability gate,
+        // `blob_mem` dispatch, 3D gate for host3d blobs, and rejecting non-zero
+        // `blob_id`/`cmd_size` on `VIRTGPU_BLOB_MEM_GUEST`.
+        //
+        // Anzu local policy (hardening beyond `verify_blob`): non-zero `pad`
+        // (`EINVAL`), `cmd_size` 4-byte alignment and `MAX_BLOB_CMD_SIZE` cap,
+        // zero `req_size`, and `MAX_RESOURCE_SIZE` cap.
         if !features.has_resource_blob {
+            return Err(EINVAL);
+        }
+        if pad != 0 {
             return Err(EINVAL);
         }
         if (blob_flags & !VIRTGPU_BLOB_FLAG_USE_MASK) != 0 {
             return Err(EINVAL);
         }
+        // Linux `verify_blob` checks `has_cross_device` for `USE_CROSS_DEVICE`
+        // without requiring `USE_SHAREABLE`.
         if (blob_flags & VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE) != 0 && !features.has_cross_device {
             return Err(EINVAL);
         }
@@ -870,7 +991,11 @@ impl<B: Backend + 'static> DrmFile<B> {
             if !features.has_virgl_3d {
                 return Err(EINVAL);
             }
-            if !cmd_size.is_multiple_of(4) {
+            // Per Linux `verify_blob` and the virtio-gpu spec (`description.tex`),
+            // `blob_id` is an opaque context-local u64 for host3d blobs (0 is not
+            // rejected by the kernel). Only guest-only blobs forbid non-zero IDs.
+            // `cmd_size` alignment and cap are Anzu local hardening.
+            if !cmd_size.is_multiple_of(4) || cmd_size > MAX_BLOB_CMD_SIZE {
                 return Err(EINVAL);
             }
         } else if blob_id != 0 || cmd_size != 0 {
@@ -887,10 +1012,15 @@ impl<B: Backend + 'static> DrmFile<B> {
             return Err(EINVAL);
         }
 
+        // Local policy: reject zero-sized and excessively large blobs before
+        // allocating a backend resource ID or mmap slot.
         if req_size == 0 {
             return Err(EINVAL);
         }
         let size = page_align(req_size).ok_or(EINVAL)?;
+        if size > MAX_RESOURCE_SIZE {
+            return Err(EINVAL);
+        }
 
         let cmd = if cmd_size > 0 {
             let mut buf = vec![0u8; cmd_size as usize];
@@ -930,6 +1060,7 @@ impl<B: Backend + 'static> DrmFile<B> {
                 blob_mem,
                 blob_flags,
             },
+            None,
             owner,
         ));
         let handle = self.gem.insert(obj);
@@ -959,7 +1090,8 @@ impl<B: Backend + 'static> DrmFile<B> {
     }
 
     /// `DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST`
-    /// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtio_gpu_transfer_to_host_ioctl`).
+    /// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtio_gpu_transfer_to_host_ioctl`;
+    /// `drivers/gpu/drm/virtio/virtgpu_vq.c`).
     fn ioctl_virtgpu_transfer_to_host(&mut self, kbuf: &[u8]) -> Result<(), i64> {
         // Layout of `struct drm_virtgpu_3d_transfer_to_host` (44 bytes):
         //   0..4:   bo_handle
@@ -975,17 +1107,20 @@ impl<B: Backend + 'static> DrmFile<B> {
         let stride = read_u32(kbuf, 36);
         let layer_stride = read_u32(kbuf, 40);
 
-        let obj = self.gem.get(handle).ok_or(ENOENT)?.clone();
-        if obj.is_guest_only_blob() {
-            return Err(EINVAL);
-        }
-
         let has_virgl_3d = self.device.lock().unwrap().backend.features().has_virgl_3d;
+        let obj = self.gem.get(handle).ok_or(ENOENT)?.clone();
+        validate_transfer(
+            &obj,
+            has_virgl_3d,
+            box_,
+            level,
+            offset,
+            stride,
+            layer_stride,
+        )?;
+
         if has_virgl_3d {
             self.ensure_context()?;
-            if !obj.is_host3d_blob() && (stride != 0 || layer_stride != 0) {
-                return Err(EINVAL);
-            }
         }
 
         let params = TransferParams {
@@ -1005,7 +1140,8 @@ impl<B: Backend + 'static> DrmFile<B> {
     }
 
     /// `DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST`
-    /// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtio_gpu_transfer_from_host_ioctl`).
+    /// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtio_gpu_transfer_from_host_ioctl`;
+    /// `drivers/gpu/drm/virtio/virtgpu_vq.c`).
     fn ioctl_virtgpu_transfer_from_host(&mut self, kbuf: &[u8]) -> Result<(), i64> {
         // Layout of `struct drm_virtgpu_3d_transfer_from_host` (44 bytes):
         // identical to `drm_virtgpu_3d_transfer_to_host`.
@@ -1021,14 +1157,10 @@ impl<B: Backend + 'static> DrmFile<B> {
         let stride = read_u32(kbuf, 36);
         let layer_stride = read_u32(kbuf, 40);
 
-        self.ensure_context()?;
         let obj = self.gem.get(handle).ok_or(ENOENT)?.clone();
-        if obj.is_guest_only_blob() {
-            return Err(EINVAL);
-        }
-        if !obj.is_host3d_blob() && (stride != 0 || layer_stride != 0) {
-            return Err(EINVAL);
-        }
+        validate_transfer(&obj, true, box_, level, offset, stride, layer_stride)?;
+
+        self.ensure_context()?;
 
         let params = TransferParams {
             ctx_id: self.ctx_id,
@@ -1279,6 +1411,149 @@ fn copy_drm_field(
 
     if copy_len > 0 && user_ptr != 0 {
         mem.write(user_ptr, &bytes[..copy_len])?;
+    }
+    Ok(())
+}
+
+/// Validates `TRANSFER_TO_HOST` / `TRANSFER_FROM_HOST` arguments against the
+/// resource kind, mip-level geometry, and guest backing-store size, using
+/// checked arithmetic so no `u32`/`u64` product or sum can overflow
+/// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtgpu_vq.c`, virtio-gpu spec).
+fn validate_transfer(
+    obj: &GemObject,
+    has_virgl_3d: bool,
+    box_: TransferBox,
+    level: u32,
+    offset: u32,
+    stride: u32,
+    layer_stride: u32,
+) -> Result<(), i64> {
+    // Reject blobs without both guest and host storage:
+    // - `VIRTGPU_BLOB_MEM_GUEST` has no host resource
+    // - `VIRTGPU_BLOB_MEM_HOST3D` (VRAM) has no guest backing pages
+    if !obj.supports_transfer() {
+        return Err(EINVAL);
+    }
+
+    // Only `HOST3D_GUEST` blobs accept explicit transfer strides
+    // (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`).
+    if !obj.is_host3d_blob() && (stride != 0 || layer_stride != 0) {
+        return Err(EINVAL);
+    }
+
+    // Non-empty 3D box required and coordinates must not overflow `u32`.
+    if box_.w == 0 || box_.h == 0 || box_.d == 0 {
+        return Err(EINVAL);
+    }
+    let x_end = box_.x.checked_add(box_.w).ok_or(EINVAL)?;
+    let y_end = box_.y.checked_add(box_.h).ok_or(EINVAL)?;
+    let z_end = box_.z.checked_add(box_.d).ok_or(EINVAL)?;
+
+    // In 2D mode (`!has_virgl_3d`), only mip level 0 and single slice z=0, d=1 exist.
+    if !has_virgl_3d && (level != 0 || box_.z != 0 || box_.d != 1) {
+        return Err(EINVAL);
+    }
+
+    // Compute the exact byte span addressed by `(offset, box_, stride,
+    // layer_stride)` in `u64` checked arithmetic.
+    //
+    // - Classic and dumb resources carry an explicit pixel/block `FormatLayout`:
+    //   `box_.w` and `box_.h` are texels, converted to byte rows (`row_bytes`)
+    //   and block rows (`block_rows`). Row pitch is `geom.stride` on mip 0 when
+    //   provided (padded scanlines), otherwise the mip level's tight row width
+    //   `layout.row_bytes(mip_w)`. Multi-slice transfers step by one full mip
+    //   plane (`row_stride * layout.block_rows(mip_h)`), matching gfxstream's
+    //   `VirtioGpuResource` transfer layout (`VirtioGpuResource.cpp`).
+    // - `HOST3D_GUEST` blobs have no pixel format metadata (`geometry == None`)
+    //   and address raw byte extents (`box_.w` bytes × `box_.h` rows × `box_.d`
+    //   layers) with optional explicit `stride` and `layer_stride`.
+    let total_span = if let Some(geom) = obj.geometry {
+        if level > geom.last_level {
+            return Err(EINVAL);
+        }
+        let mip_w = (geom.width >> level).max(1);
+        let mip_h = (geom.height >> level).max(1);
+        // `PIPE_TEXTURE_3D` (3) shrinks depth per mip level; 2D/array/cube
+        // resources keep their layer count across mip levels.
+        let mip_d = if geom.target == 3 {
+            (geom.depth >> level).max(1)
+        } else {
+            geom.depth.checked_mul(geom.array_size).ok_or(EINVAL)?
+        };
+        if x_end > mip_w || y_end > mip_h || z_end > mip_d {
+            return Err(EINVAL);
+        }
+
+        let box_row_bytes = geom.layout.row_bytes(box_.w).ok_or(EINVAL)?;
+        let box_block_rows = geom.layout.block_rows(box_.h);
+        let mip_row_bytes = geom.layout.row_bytes(mip_w).ok_or(EINVAL)?;
+        let row_stride = if level == 0 && geom.stride != 0 {
+            u64::from(geom.stride).max(box_row_bytes)
+        } else {
+            mip_row_bytes
+        };
+
+        let slice_span = (box_block_rows - 1)
+            .checked_mul(row_stride)
+            .and_then(|n| n.checked_add(box_row_bytes))
+            .ok_or(EINVAL)?;
+
+        let d = u64::from(box_.d);
+        if d == 1 {
+            slice_span
+        } else {
+            let mip_block_rows = geom.layout.block_rows(mip_h);
+            let layer_step = row_stride.checked_mul(mip_block_rows).ok_or(EINVAL)?;
+            (d - 1)
+                .checked_mul(layer_step)
+                .and_then(|n| n.checked_add(slice_span))
+                .ok_or(EINVAL)?
+        }
+    } else {
+        if level > MAX_RESOURCE_LAST_LEVEL {
+            return Err(EINVAL);
+        }
+        let w = u64::from(box_.w);
+        let h = u64::from(box_.h);
+        let d = u64::from(box_.d);
+
+        let row_stride = if stride != 0 {
+            let s = u64::from(stride);
+            if s < w {
+                return Err(EINVAL);
+            }
+            s
+        } else {
+            w
+        };
+
+        let slice_span = (h - 1)
+            .checked_mul(row_stride)
+            .and_then(|n| n.checked_add(w))
+            .ok_or(EINVAL)?;
+
+        if d == 1 {
+            slice_span
+        } else {
+            let layer_step = if layer_stride != 0 {
+                let ls = u64::from(layer_stride);
+                if ls < slice_span {
+                    return Err(EINVAL);
+                }
+                ls
+            } else {
+                h.checked_mul(row_stride).ok_or(EINVAL)?
+            };
+            (d - 1)
+                .checked_mul(layer_step)
+                .and_then(|n| n.checked_add(slice_span))
+                .ok_or(EINVAL)?
+        }
+    };
+
+    let end_offset = u64::from(offset).checked_add(total_span).ok_or(EINVAL)?;
+    if end_offset > obj.size {
+        return Err(EINVAL);
     }
     Ok(())
 }

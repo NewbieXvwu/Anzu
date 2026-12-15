@@ -19,6 +19,30 @@ pub const MAX_RINGS: u32 = 64;
 /// NUL byte (`DEBUG_NAME_MAX_LEN - 1` in `drivers/gpu/drm/virtio/virtgpu_drv.h`).
 pub const MAX_DEBUG_NAME_LEN: usize = 64;
 
+/// Highest valid Gallium `pipe_texture_target` value accepted by
+/// `VIRTGPU_RESOURCE_CREATE` (`PIPE_BUFFER = 0` through
+/// `PIPE_TEXTURE_CUBE_ARRAY = 8`).
+pub const MAX_RESOURCE_TARGET: u32 = 8;
+
+/// Highest valid mipmap `last_level` for 32-bit resource dimensions.
+pub const MAX_RESOURCE_LAST_LEVEL: u32 = 31;
+
+/// Highest valid MSAA `nr_samples` accepted by `VIRTGPU_RESOURCE_CREATE`.
+pub const MAX_RESOURCE_SAMPLES: u32 = 64;
+
+/// Only valid flag bit for `drm_virtgpu_resource_create::flags`
+/// (`VIRTGPU_RESOURCE_FLAG_Y_0_TOP` in `include/uapi/drm/virtgpu_drm.h`).
+pub const VIRTGPU_RESOURCE_FLAG_Y_0_TOP: u32 = 1;
+
+/// Upper bound on inline command buffer bytes accepted by
+/// `VIRTGPU_RESOURCE_CREATE_BLOB`.
+pub const MAX_BLOB_CMD_SIZE: u32 = 16 * 1024 * 1024;
+
+/// Maximum page-aligned resource size accepted by `VIRTGPU_RESOURCE_CREATE` and
+/// `VIRTGPU_RESOURCE_CREATE_BLOB` (4 GiB minus one 4 KiB page, matching the
+/// `u32` `size` field reported by `VIRTGPU_RESOURCE_INFO`).
+pub const MAX_RESOURCE_SIZE: u64 = (u32::MAX as u64) & !0xfff;
+
 /// Description of one capability set advertised by the backend.
 ///
 /// Matches the per-capset metadata queried by Linux's `virtio_gpu` driver in
@@ -134,6 +158,7 @@ pub struct ResourceCreateParams {
     pub nr_samples: u32,
     pub flags: u32,
     pub size: u64,
+    pub stride: u32,
     pub virgl: bool,
     pub dumb: bool,
 }
