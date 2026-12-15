@@ -17,8 +17,7 @@
 //! compatibility and documented as never firing `ECANCELED` because this
 //! host-neutral timer does not observe discontinuous host wall-clock jumps.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
@@ -180,7 +179,7 @@ struct TimerState {
     /// Unread expiration count.
     expirations: u64,
     /// Monotonically incremented on every `settime` / `close` to invalidate
-    /// stale entries in the shared scheduler heap.
+    /// in-flight callbacks for an earlier arm.
     generation: u64,
     nonblock: bool,
     closed: bool,
@@ -235,28 +234,35 @@ struct TimerFdInner {
 }
 
 impl TimerFdInner {
-    /// Called by the shared scheduler thread when a scheduled deadline arrives.
-    fn on_deadline(&self, expected_gen: u64, now: Instant) -> Option<(Instant, u64)> {
-        let (fired, reschedule) = {
+    /// The worker released the scheduler lock before entering this callback.
+    fn on_deadline(self: &Arc<Self>, expected_gen: u64, now: Instant) {
+        let fired = {
             let mut st = self.state.lock().unwrap();
             if st.closed || st.generation != expected_gen {
-                return None;
+                return;
             }
             let fired = st.advance(now);
-            let next = st.next_expiry.map(|exp| (exp, st.generation));
-            (fired, next)
+            // A concurrent read may already have advanced this periodic timer.
+            // Publish the current deadline even if this callback did not fire.
+            TimerScheduler::global().update(self, &st);
+            fired
         };
         if fired {
             self.waitq.notify(EPOLLIN);
         }
-        reschedule
     }
 }
 
+struct Scheduled {
+    deadline: Instant,
+    generation: u64,
+    timer: Weak<TimerFdInner>,
+}
+
 struct SchedulerState {
-    /// Min-heap of `(deadline, timer_id, generation)`.
-    heap: BinaryHeap<Reverse<(Instant, u64, u64)>>,
-    timers: HashMap<u64, Weak<TimerFdInner>>,
+    /// Each armed ID has one entry in both indexes, or is in flight.
+    deadlines: BTreeSet<(Instant, u64)>,
+    timers: HashMap<u64, Scheduled>,
 }
 
 struct TimerScheduler {
@@ -270,7 +276,7 @@ impl TimerScheduler {
         SCHED.get_or_init(|| {
             let sched = TimerScheduler {
                 state: Mutex::new(SchedulerState {
-                    heap: BinaryHeap::new(),
+                    deadlines: BTreeSet::new(),
                     timers: HashMap::new(),
                 }),
                 wake: Condvar::new(),
@@ -290,50 +296,59 @@ impl TimerScheduler {
         });
     }
 
-    fn schedule(&self, inner: &Arc<TimerFdInner>, deadline: Instant, generation: u64) {
-        Self::ensure_started();
+    /// Call with the timer state locked. This orders rearm, close and
+    /// periodic rescheduling together. The worker never takes the timer
+    /// lock under the scheduler lock.
+    fn update(&self, inner: &Arc<TimerFdInner>, timer: &TimerState) {
+        if timer.next_expiry.is_some() {
+            Self::ensure_started();
+        }
         let mut st = self.state.lock().unwrap();
-        st.timers.insert(inner.id, Arc::downgrade(inner));
-        st.heap.push(Reverse((deadline, inner.id, generation)));
-        self.wake.notify_one();
+        let first = st.deadlines.first().copied();
+        if let Some(old) = st.timers.remove(&inner.id) {
+            st.deadlines.remove(&(old.deadline, inner.id));
+        }
+        if let Some(deadline) = timer.next_expiry {
+            st.deadlines.insert((deadline, inner.id));
+            st.timers.insert(
+                inner.id,
+                Scheduled {
+                    deadline,
+                    generation: timer.generation,
+                    timer: Arc::downgrade(inner),
+                },
+            );
+        }
+        if first != st.deadlines.first().copied() {
+            self.wake.notify_one();
+        }
     }
 
     fn run(&self) {
         loop {
-            let due: Option<(Arc<TimerFdInner>, u64)> = {
+            let (inner, epoch) = {
                 let mut st = self.state.lock().unwrap();
                 loop {
-                    let Some(&Reverse((deadline, id, epoch))) = st.heap.peek() else {
+                    let Some(&(deadline, id)) = st.deadlines.first() else {
                         st = self.wake.wait(st).unwrap();
                         continue;
                     };
                     let now = Instant::now();
                     if now >= deadline {
-                        st.heap.pop();
-                        let Some(weak) = st.timers.get(&id) else {
-                            continue;
-                        };
-                        match weak.upgrade() {
-                            Some(inner) => break Some((inner, epoch)),
-                            None => {
-                                st.timers.remove(&id);
-                                continue;
-                            }
+                        st.deadlines.pop_first();
+                        if let Some(entry) = st.timers.remove(&id)
+                            && let Some(inner) = entry.timer.upgrade()
+                        {
+                            break (inner, entry.generation);
                         }
+                        continue;
                     }
                     let wait = deadline.saturating_duration_since(now);
                     let (guard, _) = self.wake.wait_timeout(st, wait).unwrap();
                     st = guard;
                 }
             };
-
-            if let Some((inner, epoch)) = due {
-                let now = Instant::now();
-                if let Some((next_deadline, next_gen)) = inner.on_deadline(epoch, now) {
-                    let mut st = self.state.lock().unwrap();
-                    st.heap.push(Reverse((next_deadline, inner.id, next_gen)));
-                }
-            }
+            inner.on_deadline(epoch, Instant::now());
         }
     }
 }
@@ -420,7 +435,7 @@ impl TimerFd {
             None
         };
 
-        let (old, schedule_next, notify_now) = {
+        let (old, notify_now) = {
             let mut st = self.inner.state.lock().unwrap();
             if st.closed {
                 return Err(EBADF);
@@ -432,10 +447,10 @@ impl TimerFd {
             st.generation = st.generation.wrapping_add(1);
             st.expirations = 0;
 
-            if value.is_zero() {
+            let notify_now = if value.is_zero() {
                 st.next_expiry = None;
                 st.interval = Duration::ZERO;
-                (old, None, false)
+                false
             } else {
                 st.interval = interval;
                 let mut fired_immediately = false;
@@ -480,14 +495,12 @@ impl TimerFd {
                     st.next_expiry = now_mono.checked_add(value);
                 }
 
-                let sched = st.next_expiry.map(|exp| (exp, st.generation));
-                (old, sched, fired_immediately)
-            }
+                fired_immediately
+            };
+            TimerScheduler::global().update(&self.inner, &st);
+            (old, notify_now)
         };
 
-        if let Some((deadline, epoch)) = schedule_next {
-            TimerScheduler::global().schedule(&self.inner, deadline, epoch);
-        }
         if notify_now {
             self.inner.waitq.notify(EPOLLIN);
         }
@@ -597,6 +610,7 @@ impl TimerFd {
             st.closed = true;
             st.next_expiry = None;
             st.generation = st.generation.wrapping_add(1);
+            TimerScheduler::global().update(&self.inner, &st);
         }
         self.inner.waitq.close();
     }
@@ -879,32 +893,74 @@ mod tests {
 #[cfg(test)]
 mod review_timer_lifetime {
     use super::*;
+    use std::sync::Barrier;
+
+    fn counts(id: u64) -> (usize, bool) {
+        let state = TimerScheduler::global().state.lock().unwrap();
+        (
+            state.deadlines.iter().filter(|(_, t)| *t == id).count(),
+            state.timers.contains_key(&id),
+        )
+    }
+
+    fn arm(t: &TimerFd, sec: u64, period: u64) -> (Instant, u64) {
+        t.settime(
+            0,
+            &Itimerspec::from_durations(Duration::from_secs(sec), Duration::from_secs(period)),
+        )
+        .unwrap();
+        let st = t.inner.state.lock().unwrap();
+        (st.next_expiry.unwrap(), st.generation)
+    }
+
     #[test]
     fn last_close_releases_scheduler_entries() {
         let t = TimerFd::new(CLOCK_MONOTONIC, 0).unwrap();
         let id = t.inner.id;
         for sec in [300, 301, 302] {
-            t.settime(
-                0,
-                &Itimerspec::from_durations(Duration::from_secs(sec), Duration::ZERO),
-            )
-            .unwrap();
+            arm(&t, sec, 0);
+            assert_eq!(counts(id), (1, true));
         }
         drop(t);
-        let counts = || {
-            let state = TimerScheduler::global().state.lock().unwrap();
-            (
-                state.heap.iter().filter(|r| r.0.1 == id).count(),
-                state.timers.contains_key(&id),
-            )
-        };
-        // Allow an asynchronous cleanup pass.
-        for _ in 0..20 {
-            if counts() == (0, false) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(counts(), (0, false));
+        assert_eq!(counts(id), (0, false));
+    }
+
+    #[test]
+    fn rearm_after_expiry_rejects_old_callback_and_disarm_cleans_up() {
+        let t = TimerFd::new(CLOCK_MONOTONIC, TFD_NONBLOCK).unwrap();
+        let (deadline, epoch) = arm(&t, 300, 0);
+        t.inner.on_deadline(epoch, deadline);
+        assert_eq!(counts(t.inner.id), (0, false));
+        assert_eq!(t.read_u64(None), Ok(1));
+
+        let (new_deadline, _) = arm(&t, 301, 0);
+        t.inner.on_deadline(epoch, new_deadline);
+        assert_eq!(counts(t.inner.id), (1, true));
+        assert_eq!(t.read_u64(None), Err(EAGAIN));
+        t.settime(0, &Itimerspec::default()).unwrap();
+        assert_eq!(counts(t.inner.id), (0, false));
+    }
+
+    #[test]
+    fn close_and_periodic_reschedule_leave_no_record() {
+        let t = TimerFd::new(CLOCK_MONOTONIC, 0).unwrap();
+        let (deadline, epoch) = arm(&t, 300, 10);
+        t.inner.on_deadline(epoch, deadline);
+        assert_eq!(counts(t.inner.id), (1, true));
+
+        let next = deadline + Duration::from_secs(10);
+        let barrier = Arc::new(Barrier::new(2));
+        let gate = barrier.clone();
+        let inner = t.inner.clone();
+        let worker = thread::spawn(move || {
+            gate.wait();
+            inner.on_deadline(epoch, next);
+        });
+        barrier.wait();
+        t.close();
+        worker.join().unwrap();
+        assert_eq!(counts(t.inner.id), (0, false));
+        t.inner.on_deadline(epoch, next);
+        assert_eq!(counts(t.inner.id), (0, false));
     }
 }
