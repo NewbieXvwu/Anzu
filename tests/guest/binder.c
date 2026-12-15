@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define AREA (128 * 1024)
@@ -28,6 +29,7 @@ struct got {
     int n;
     struct binder_transaction_data tr;
     binder_uintptr_t secctx;
+    binder_uintptr_t dead_cookie;
 };
 
 // One BINDER_WRITE_READ: writes `len` bytes of commands, then reads what
@@ -56,6 +58,8 @@ static int talk(int fd, const void *cmds, size_t len, struct got *got) {
             got->secctx = s.secctx;
         } else if (cmd == BR_TRANSACTION || cmd == BR_REPLY) {
             memcpy(&got->tr, rbuf + at, sizeof got->tr);
+        } else if (cmd == BR_DEAD_BINDER) {
+            memcpy(&got->dead_cookie, rbuf + at, sizeof got->dead_cookie);
         }
         at += _IOC_SIZE(cmd);
     }
@@ -183,6 +187,153 @@ int main(void) {
         return 1;
     release.buffer = g.tr.data.ptr.buffer;
     if (talk(sm, &release, sizeof release, NULL)) return 1;
+
+
+    // A forked service registers a binder node with sm, sm hands a handle to
+    // client, client requests a death notification, and the service exits.
+    int sent[2], die[2];
+    if (pipe(sent) != 0 || pipe(die) != 0) return 1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        close(sm);
+        close(client);
+        close(p[0]);
+        close(p[1]);
+        close(sent[0]);
+        close(die[1]);
+        int svc = open_binder();
+        if (svc < 0) _exit(2);
+        struct flat_binder_object obj = {
+            .hdr.type = BINDER_TYPE_BINDER,
+            .binder = 0x5000,
+            .cookie = 0x5008,
+        };
+        binder_size_t off = 0;
+        struct {
+            uint32_t cmd;
+            struct binder_transaction_data tr;
+        } __attribute__((packed)) reg = {
+            BC_TRANSACTION,
+            {.target.handle = 0,
+             .code = 10,
+             .flags = TF_ONE_WAY,
+             .data_size = sizeof obj,
+             .offsets_size = sizeof off,
+             .data.ptr = {(binder_uintptr_t)&obj, (binder_uintptr_t)&off}},
+        };
+        struct got sg;
+        if (talk(svc, &reg, sizeof reg, &sg) != 0 || !has(&sg, BR_TRANSACTION_COMPLETE)) _exit(3);
+        char c = 'r';
+        if (write(sent[1], &c, 1) != 1) _exit(4);
+        if (read(die[0], &c, 1) < 0) _exit(5);
+        _exit(0);
+    }
+    close(sent[1]);
+    close(die[0]);
+    char ready = 0;
+    int death_ok = 0, dead_reply_ok = 0;
+    if (read(sent[0], &ready, 1) == 1 && talk(sm, NULL, 0, &g) == 0 &&
+        has(&g, BR_TRANSACTION_SEC_CTX) && g.tr.code == 10 &&
+        g.tr.data_size >= sizeof(struct flat_binder_object)) {
+        struct flat_binder_object sm_obj;
+        memcpy(&sm_obj, (const void *)g.tr.data.ptr.buffer, sizeof sm_obj);
+        struct {
+            uint32_t acq_cmd;
+            uint32_t handle;
+            uint32_t free_cmd;
+            binder_uintptr_t buffer;
+        } __attribute__((packed)) keep = {
+            BC_ACQUIRE, sm_obj.handle, BC_FREE_BUFFER, g.tr.data.ptr.buffer};
+        if (talk(sm, &keep, sizeof keep, NULL) == 0) {
+            call.tr = (struct binder_transaction_data){.target.handle = 0, .code = 11};
+            if (talk(client, &call, sizeof call, &g) < 0 && errno == EAGAIN &&
+                talk(sm, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_SEC_CTX) && g.tr.code == 11) {
+                struct flat_binder_object fwd = {
+                    .hdr.type = BINDER_TYPE_HANDLE,
+                    .handle = sm_obj.handle,
+                };
+                binder_size_t fwd_off = 0;
+                struct {
+                    uint32_t free_cmd;
+                    binder_uintptr_t buffer;
+                    uint32_t reply_cmd;
+                    struct binder_transaction_data tr;
+                } __attribute__((packed)) give = {
+                    BC_FREE_BUFFER,
+                    g.tr.data.ptr.buffer,
+                    BC_REPLY,
+                    {.data_size = sizeof fwd,
+                     .offsets_size = sizeof fwd_off,
+                     .data.ptr = {(binder_uintptr_t)&fwd, (binder_uintptr_t)&fwd_off}},
+                };
+                if (talk(sm, &give, sizeof give, &g) == 0 && has(&g, BR_TRANSACTION_COMPLETE) &&
+                    talk(client, NULL, 0, &g) == 0 && has(&g, BR_REPLY) &&
+                    g.tr.data_size >= sizeof(struct flat_binder_object)) {
+                    struct flat_binder_object cl_obj;
+                    memcpy(&cl_obj, (const void *)g.tr.data.ptr.buffer, sizeof cl_obj);
+                    struct {
+                        uint32_t acq_cmd;
+                        uint32_t handle;
+                        uint32_t req_cmd;
+                        struct binder_handle_cookie hc;
+                        uint32_t free_cmd;
+                        binder_uintptr_t buffer;
+                    } __attribute__((packed)) watch = {
+                        BC_ACQUIRE,
+                        cl_obj.handle,
+                        BC_REQUEST_DEATH_NOTIFICATION,
+                        {.handle = cl_obj.handle, .cookie = 0xdeadbeefULL},
+                        BC_FREE_BUFFER,
+                        g.tr.data.ptr.buffer,
+                    };
+                    struct {
+                        uint32_t rel_cmd;
+                        uint32_t handle;
+                    } __attribute__((packed)) drop_sm = {BC_RELEASE, sm_obj.handle};
+                    if (talk(client, &watch, sizeof watch, NULL) == 0 &&
+                        talk(sm, &drop_sm, sizeof drop_sm, NULL) == 0) {
+                        close(die[1]);
+                        die[1] = -1;
+                        int status = 0;
+                        if (waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+                            WEXITSTATUS(status) == 0 && talk(client, NULL, 0, &g) == 0 &&
+                            has(&g, BR_DEAD_BINDER) && g.dead_cookie == 0xdeadbeefULL) {
+                            death_ok = 1;
+                            struct {
+                                uint32_t done_cmd;
+                                binder_uintptr_t cookie;
+                                uint32_t call_cmd;
+                                struct binder_transaction_data tr;
+                            } __attribute__((packed)) after = {
+                                BC_DEAD_BINDER_DONE,
+                                0xdeadbeefULL,
+                                BC_TRANSACTION,
+                                {.target.handle = cl_obj.handle, .code = 12},
+                            };
+                            if (talk(client, &after, sizeof after, &g) == 0 &&
+                                has(&g, BR_DEAD_REPLY)) {
+                                dead_reply_ok = 1;
+                            }
+                        }
+                        struct {
+                            uint32_t rel_cmd;
+                            uint32_t handle;
+                        } __attribute__((packed)) drop_cl = {BC_RELEASE, cl_obj.handle};
+                        (void)talk(client, &drop_cl, sizeof drop_cl, NULL);
+                    }
+                }
+            }
+        }
+    }
+    close(sent[0]);
+    if (die[1] >= 0) {
+        close(die[1]);
+        waitpid(pid, NULL, 0);
+    }
+    check("service death notification", death_ok);
+    check("dead handle reply", dead_reply_ok);
 
     check("unknown ioctl", ioctl(sm, _IO('b', 99)) < 0 && errno == EINVAL);
     check("close", close(client) == 0 && close(sm) == 0);

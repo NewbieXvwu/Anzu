@@ -13,5 +13,7 @@ security context: ok
 descriptor: ok
 reply sent: ok
 reply arrives: ok
+service death notification: ok
+dead handle reply: ok
 unknown ioctl: ok
 close: ok
