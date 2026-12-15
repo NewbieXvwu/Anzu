@@ -67,6 +67,7 @@ jobs:
             target/guest/efault
             target/guest/uffd
             target/guest/sysregs
+            target/guest/slotmap
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk
@@ -125,7 +126,8 @@ jobs:
           GUEST_ROOT=work/mini-root GUEST_COMMANDS=1 tests/guest/qemu.sh target/guest
 
   # The tests whose calls qemu-user does not emulate, on a real arm64
-  # Linux kernel.
+  # Linux kernel. Linux also refuses to open the running program for
+  # writing, which qemu-user allows; slotmap needs the native answer.
   linux:
     needs: build
     runs-on: ubuntu-24.04-arm
@@ -139,9 +141,9 @@ jobs:
       - name: Run natively
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/memory target/guest/faults target/guest/efault target/guest/uffd
+          chmod +x target/guest/memory target/guest/faults target/guest/efault target/guest/uffd target/guest/slotmap
           uname -r
-          GUEST_TESTS='memory:0 faults:0 efault:0 uffd:0' tests/guest/run.sh target/guest env
+          GUEST_TESTS='memory:0 faults:0 efault:0 uffd:0 slotmap:0' tests/guest/run.sh target/guest env
 
   macos:
     needs: [build, image, qemu]

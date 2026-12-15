@@ -1,0 +1,18 @@
+program opens: ok
+slot page located: ok
+file page 0, MAP_SHARED read view maps: ok
+file page 0, MAP_SHARED read view sees the file: ok
+program opens read-write: ok
+read-only fd, slot page MAP_SHARED read view maps: ok
+read-only fd, slot page MAP_SHARED read view sees the file: ok
+read-write fd, slot page MAP_SHARED read view maps: ok
+read-write fd, slot page MAP_SHARED read view sees the file: ok
+read-write fd, slot page MAP_SHARED write view maps: ok
+read-write fd, slot page MAP_SHARED write view sees the file: ok
+read-only fd, slot page MAP_SHARED write view is refused: ok
+read-only fd, slot page MAP_PRIVATE read view maps: ok
+private view over the slot page is populated: ok
+read-write fd, slot page MAP_PRIVATE write view maps: ok
+private write view is writable: ok
+file bytes and mode unchanged: ok
+0 failures

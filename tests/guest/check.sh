@@ -16,8 +16,19 @@ for name in hello hello-pie bionic files signals binder threads pthreads forks c
     codesign -s - -f "$dir/$name.anzu"
 done
 runner=$(mktemp)
-trap 'rm -f "$runner"' EXIT
+root=$(mktemp -d)
+tree=$(mktemp -d)
+trap 'rm -rf "$runner" "$root" "$tree"' EXIT
 printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --uid 0 "$p.anzu" "$@"\n' \
     "$anzu" "$here/root" > "$runner"
 chmod +x "$runner"
 GUEST_TESTS=${GUEST_TESTS:-$tests} "$here/run.sh" "$dir" "$runner"
+# The slot segment exists only in a translated ELF, so slotmap runs from a
+# small translated tree whose /proc/self/exe is the shadow ELF.
+cp "$dir/slotmap" "$root/slotmap"
+chmod +x "$root/slotmap"
+"$anzu" translate "$@" --tree "$root" -o "$tree"
+codesign -s - -f "$tree/image/slotmap.anzu"
+printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" /slotmap "$@"\n' \
+    "$anzu" "$root" "$tree" > "$runner"
+GUEST_TESTS=slotmap:0 "$here/run.sh" "$dir" "$runner"
