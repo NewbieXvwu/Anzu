@@ -89,10 +89,14 @@ jobs:
           path: work/gfx-downloads
           key: gfx-downloads-${{ hashFiles('gfx/sources.json') }}
           enableCrossOsArchive: true
-      - name: Check scripts
+      - name: Check scripts and unit tests
         run: |
-          python3 -m py_compile gfx/fetch.py
+          python3 -m py_compile gfx/fetch.py gfx/test_fetch.py
+          python3 -m unittest discover -s gfx -v
           bash -n gfx/build.sh
+          mkdir -p work
+          cc -std=c11 -Wall -Wextra -Werror -O2 gfx/smoke/test_smoke.c -o work/smoke-test
+          ./work/smoke-test
       - name: Fetch pinned sources and verify patches
         run: python3 gfx/fetch.py --out work/gfx-src --download-cache work/gfx-downloads
       - name: Check smoke.c compiles cleanly

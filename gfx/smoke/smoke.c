@@ -5,7 +5,8 @@
 // Loads the built gfxstream shared library via dlopen, initialises it with the
 // gfxstream_guest_angle flags (Vulkan decoder, surfaceless, no GLES), verifies
 // the Vulkan capset is non-zero, creates and destroys one Vulkan context,
-// prints the Vulkan physical device name MoltenVK selected, and tears down.
+// reports the Vulkan physical device selected by the renderer (or a single
+// unambiguous MoltenVK candidate), and tears down.
 //
 // Reference:
 // - gfxstream host/include/gfxstream/virtio-gpu-gfxstream-renderer.h (Apache-2.0)
@@ -23,8 +24,11 @@
 #include <gfxstream/virtio-gpu-gfxstream-renderer.h>
 #include <vulkan/vulkan.h>
 
+#include "device_select.h"
+
 /* From gfxstream host/virtgpu_gfxstream_protocol.h and virtio-gpu spec. */
 #define VIRTGPU_CAPSET_GFXSTREAM_VULKAN 3u
+#define SMOKE_MAX_CANDIDATES 16u
 
 typedef int (*pfn_stream_renderer_init)(struct stream_renderer_param *params,
                                         uint64_t num_params);
@@ -41,7 +45,7 @@ typedef int (*pfn_stream_renderer_context_create)(uint32_t ctx_id,
 typedef void (*pfn_stream_renderer_context_destroy)(uint32_t handle);
 
 struct smoke_state {
-    char selected_device[320];
+    char selected_device[SMOKE_DEVICE_NAME_MAX];
 };
 
 static void on_fence(void *user_data, struct stream_renderer_fence *fence) {
@@ -54,21 +58,10 @@ static void on_debug(void *user_data, struct stream_renderer_debug *debug) {
     if (!debug || !debug->message) {
         return;
     }
-
-    /* Capture gfxstream's "Selecting Vulkan device: <name>, Version: ..." log. */
-    const char *needle = "Selecting Vulkan device: ";
-    const char *found = strstr(debug->message, needle);
-    if (found && state) {
-        const char *start = found + strlen(needle);
-        const char *end = strstr(start, ", Version:");
-        size_t len = end ? (size_t)(end - start) : strcspn(start, "\r\n");
-        if (len >= sizeof(state->selected_device)) {
-            len = sizeof(state->selected_device) - 1;
-        }
-        memcpy(state->selected_device, start, len);
-        state->selected_device[len] = '\0';
+    if (state) {
+        smoke_parse_debug_device(debug->message, state->selected_device,
+                                 sizeof(state->selected_device));
     }
-
     if (debug->debug_type == STREAM_RENDERER_DEBUG_ERROR ||
         debug->debug_type == STREAM_RENDERER_DEBUG_WARN) {
         fprintf(stderr, "[gfxstream] %s\n", debug->message);
@@ -83,10 +76,13 @@ static void *load_sym(void *lib, const char *name) {
     return sym;
 }
 
-/* Cross-check MoltenVK directly to report the Vulkan physical device name even
- * if gfxstream's log level changes. */
-static int query_moltenvk_device(const char *mvk_path, char *out,
-                                 size_t out_len) {
+/* Enumerate all MoltenVK physical devices into `candidates` without guessing a
+ * default when multiple physical devices exist. */
+static int query_moltenvk_candidates(
+    const char *mvk_path,
+    char candidates[SMOKE_MAX_CANDIDATES][SMOKE_DEVICE_NAME_MAX],
+    uint32_t *out_count) {
+    *out_count = 0;
     void *vk = dlopen(mvk_path, RTLD_NOW | RTLD_LOCAL);
     if (!vk) {
         fprintf(stderr, "smoke: dlopen(%s) failed: %s\n", mvk_path, dlerror());
@@ -132,7 +128,8 @@ static int query_moltenvk_device(const char *mvk_path, char *out,
     uint32_t count = 0;
     res = enum_devs(inst, &count, NULL);
     if (res != VK_SUCCESS || count == 0) {
-        fprintf(stderr, "smoke: vkEnumeratePhysicalDevices failed (res=%d, count=%u)\n",
+        fprintf(stderr,
+                "smoke: vkEnumeratePhysicalDevices failed (res=%d, count=%u)\n",
                 (int)res, count);
         destroy_inst(inst, NULL);
         dlclose(vk);
@@ -155,13 +152,17 @@ static int query_moltenvk_device(const char *mvk_path, char *out,
         return -1;
     }
 
-    VkPhysicalDeviceProperties props;
-    memset(&props, 0, sizeof(props));
-    get_props(devs[0], &props);
-    snprintf(out, out_len, "%s (Vulkan %u.%u.%u)", props.deviceName,
-             VK_API_VERSION_MAJOR(props.apiVersion),
-             VK_API_VERSION_MINOR(props.apiVersion),
-             VK_API_VERSION_PATCH(props.apiVersion));
+    uint32_t stored = count < SMOKE_MAX_CANDIDATES ? count : SMOKE_MAX_CANDIDATES;
+    for (uint32_t i = 0; i < stored; i++) {
+        VkPhysicalDeviceProperties props;
+        memset(&props, 0, sizeof(props));
+        get_props(devs[i], &props);
+        snprintf(candidates[i], SMOKE_DEVICE_NAME_MAX, "%s (Vulkan %u.%u.%u)",
+                 props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
+                 VK_API_VERSION_MINOR(props.apiVersion),
+                 VK_API_VERSION_PATCH(props.apiVersion));
+    }
+    *out_count = count;
 
     free(devs);
     destroy_inst(inst, NULL);
@@ -179,7 +180,8 @@ int main(int argc, char **argv) {
     }
 
     const char *gfx_path = argv[1];
-    const char *mvk_path = argc >= 3 ? argv[2] : getenv("ANDROID_EMU_VK_LOADER_PATH");
+    const char *mvk_path =
+        argc >= 3 ? argv[2] : getenv("ANDROID_EMU_VK_LOADER_PATH");
     if (mvk_path && mvk_path[0] != '\0') {
         if (setenv("ANDROID_EMU_VK_LOADER_PATH", mvk_path, 1) != 0) {
             perror("setenv(ANDROID_EMU_VK_LOADER_PATH)");
@@ -187,10 +189,20 @@ int main(int argc, char **argv) {
         }
     }
 
-    char mvk_device[320] = {0};
+    char mvk_candidates[SMOKE_MAX_CANDIDATES][SMOKE_DEVICE_NAME_MAX];
+    const char *candidate_ptrs[SMOKE_MAX_CANDIDATES] = {0};
+    uint32_t candidate_count = 0;
+    memset(mvk_candidates, 0, sizeof(mvk_candidates));
     if (mvk_path && mvk_path[0] != '\0') {
-        if (query_moltenvk_device(mvk_path, mvk_device, sizeof(mvk_device)) != 0) {
+        if (query_moltenvk_candidates(mvk_path, mvk_candidates,
+                                      &candidate_count) != 0) {
             return 1;
+        }
+        uint32_t stored = candidate_count < SMOKE_MAX_CANDIDATES
+                              ? candidate_count
+                              : SMOKE_MAX_CANDIDATES;
+        for (uint32_t i = 0; i < stored; i++) {
+            candidate_ptrs[i] = mvk_candidates[i];
         }
     }
 
@@ -280,9 +292,20 @@ int main(int argc, char **argv) {
     }
     fn_ctx_destroy(1);
 
-    const char *device =
-        state.selected_device[0] != '\0' ? state.selected_device : mvk_device;
-    if (device[0] == '\0') {
+    char device[SMOKE_DEVICE_NAME_MAX] = {0};
+    int dev_status = smoke_resolve_device(state.selected_device, candidate_ptrs,
+                                          candidate_count, device,
+                                          sizeof(device));
+    if (dev_status == SMOKE_DEV_AMBIGUOUS) {
+        fprintf(stderr,
+                "smoke: ambiguous MoltenVK enumeration (%u devices) and "
+                "backend did not report selected device\n",
+                candidate_count);
+        fn_teardown();
+        dlclose(lib);
+        return 1;
+    }
+    if (dev_status != SMOKE_DEV_OK) {
         fprintf(stderr, "smoke: failed to determine Vulkan device name\n");
         fn_teardown();
         dlclose(lib);
@@ -290,8 +313,8 @@ int main(int argc, char **argv) {
     }
 
     printf("Vulkan device: %s\n", device);
-    if (mvk_device[0] != '\0' && state.selected_device[0] != '\0') {
-        printf("MoltenVK query: %s\n", mvk_device);
+    if (candidate_count == 1 && state.selected_device[0] != '\0') {
+        printf("MoltenVK query: %s\n", mvk_candidates[0]);
     }
     printf("gfxstream Vulkan capset: max_ver=%u max_size=%u bytes\n", max_ver,
            max_size);
