@@ -137,7 +137,7 @@ int main(void) {
     expect("breakpoint", SIGTRAP, TRAP_BRKPT, breakpoint);
 
     int fd = open("faults.tmp", O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (fd < 0 || unlink("faults.tmp") || ftruncate(fd, P)) return 1;
+    if (fd < 0 || unlink("faults.tmp") || pwrite(fd, "", 1, P - 1) != 1) return 1;
     char *file = mmap(NULL, 2 * P, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (file == MAP_FAILED) return 1;
