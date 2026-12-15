@@ -96,7 +96,7 @@ pub const DRM_IF_MAJOR: i32 = 1;
 pub const DRM_IF_MINOR: i32 = 4;
 
 /// Default unique bus identifier assigned to a DRM master on `DRM_IOCTL_SET_VERSION`
-/// (1.4+) and reported by `DRM_IOCTL_GET_UNIQUE` (`drivers/gpu/drm/drm_ioctl.c`,
+/// (1.1+) and reported by `DRM_IOCTL_GET_UNIQUE` (`drivers/gpu/drm/drm_ioctl.c`,
 /// `drm_set_busid` / `drm_getunique`).
 pub const DEVICE_UNIQUE: &str = "virtio:0";
 
@@ -104,6 +104,32 @@ pub const DEVICE_UNIQUE: &str = "virtio:0";
 /// `drm_client.uid` by `DRM_IOCTL_GET_CLIENT` (`drivers/gpu/drm/drm_ioctl.c`,
 /// `drm_getclient`).
 pub const OVERFLOW_UID: u64 = 65534;
+
+/// Default synthetic guest PID used by [`DrmFile::ioctl`] when no explicit
+/// [`DrmCaller`] is supplied.
+pub const DEFAULT_CALLER_PID: u32 = 1;
+
+/// Guest caller identity passed to [`DrmFile::ioctl_with_caller`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmCaller {
+    /// Guest process identifier reported in `drm_client.pid`.
+    pub pid: u32,
+}
+
+impl DrmCaller {
+    /// Creates a caller descriptor with guest `pid`.
+    pub const fn new(pid: u32) -> Self {
+        Self { pid }
+    }
+}
+
+impl Default for DrmCaller {
+    fn default() -> Self {
+        Self {
+            pid: DEFAULT_CALLER_PID,
+        }
+    }
+}
 
 // DRM ioctl permission bits (`include/drm/drm_ioctl.h`, `drivers/gpu/drm/drm_ioctl.c`).
 const DRM_PERM_NONE: u32 = 0;
@@ -181,7 +207,7 @@ fn page_align(size: u64) -> Option<u64> {
 /// `unique` bus-ID string (`drivers/gpu/drm/drm_ioctl.c`, initially empty until
 /// negotiated via `DRM_IOCTL_SET_VERSION`).
 struct DrmMaster {
-    /// Master bus-ID string, empty until `DRM_IOCTL_SET_VERSION` (1.4+).
+    /// Master bus-ID string, empty until `DRM_IOCTL_SET_VERSION` (1.1+).
     unique: String,
     /// Next 1-based `drm_magic_t` token (`master->magic_map` in `drm_auth.c`).
     next_magic: u32,
@@ -375,7 +401,6 @@ impl<B: Backend + 'static> DrmDevice<B> {
             stereo_allowed: false,
             universal_planes: false,
             atomic: false,
-            cursor_plane_hotspot: false,
             aspect_ratio_allowed: false,
             writeback_connectors: false,
             ctx_id,
@@ -415,7 +440,6 @@ pub struct DrmFile<B: Backend + 'static> {
     stereo_allowed: bool,
     universal_planes: bool,
     atomic: bool,
-    cursor_plane_hotspot: bool,
     aspect_ratio_allowed: bool,
     writeback_connectors: bool,
     ctx_id: Option<u32>,
@@ -469,12 +493,6 @@ impl<B: Backend + 'static> DrmFile<B> {
                 .authenticated_files
                 .contains(&self.file_id)
         })
-    }
-
-    /// Returns whether `DRM_CLIENT_CAP_ATOMIC` value 2 (cursor plane hotspot)
-    /// is enabled on this file.
-    pub fn cursor_plane_hotspot(&self) -> bool {
-        self.cursor_plane_hotspot
     }
 
     /// Returns whether `DRM_CLIENT_CAP_STEREO_3D` is enabled on this file.
@@ -606,6 +624,17 @@ impl<B: Backend + 'static> DrmFile<B> {
         arg: &mut [u8],
         mem: &mut (impl UserMemory + ?Sized),
     ) -> Result<(), i64> {
+        self.ioctl_with_caller(request, arg, mem, DrmCaller::default())
+    }
+
+    /// Dispatches a DRM or virtio-gpu `ioctl(2)` request on behalf of `caller`.
+    pub fn ioctl_with_caller(
+        &mut self,
+        request: u32,
+        arg: &mut [u8],
+        mem: &mut (impl UserMemory + ?Sized),
+        caller: DrmCaller,
+    ) -> Result<(), i64> {
         if ioc_type(request) != DRM_IOCTL_BASE {
             return Err(ENOTTY);
         }
@@ -698,7 +727,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             DRM_IOCTL_VERSION => self.ioctl_version(&mut kbuf[..drv_size], mem),
             DRM_IOCTL_GET_UNIQUE => self.ioctl_get_unique(&mut kbuf[..drv_size], mem),
             DRM_IOCTL_GET_MAGIC => self.ioctl_get_magic(&mut kbuf[..drv_size]),
-            DRM_IOCTL_GET_CLIENT => self.ioctl_get_client(&mut kbuf[..drv_size]),
+            DRM_IOCTL_GET_CLIENT => self.ioctl_get_client(&mut kbuf[..drv_size], caller),
             DRM_IOCTL_SET_VERSION => self.ioctl_set_version(&mut kbuf[..drv_size]),
             DRM_IOCTL_SET_CLIENT_CAP => self.ioctl_set_client_cap(&kbuf[..drv_size]),
             DRM_IOCTL_AUTH_MAGIC => self.ioctl_auth_magic(&kbuf[..drv_size]),
@@ -796,7 +825,7 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// `DRM_IOCTL_GET_UNIQUE` (`drivers/gpu/drm/drm_ioctl.c`, `drm_getunique`).
     ///
     /// Returns the master's bus-ID string (empty until negotiated via
-    /// `DRM_IOCTL_SET_VERSION` 1.4+). Unlike `DRM_IOCTL_VERSION`, `drm_getunique`
+    /// `DRM_IOCTL_SET_VERSION` 1.1+). Unlike `DRM_IOCTL_VERSION`, `drm_getunique`
     /// copies ONLY when the caller's buffer can hold the entire string
     /// (`u->unique_len >= master->unique_len`), leaving short buffers untouched
     /// and not dereferencing `u->unique` when capacity is insufficient.
@@ -859,13 +888,13 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// Linux v6.12 returns a single entry for `idx == 0` populated with the
     /// caller's authentication state, caller PID, and `overflowuid` (65534),
     /// and returns `-EINVAL` for any other index.
-    fn ioctl_get_client(&self, kbuf: &mut [u8]) -> Result<(), i64> {
+    fn ioctl_get_client(&self, kbuf: &mut [u8], caller: DrmCaller) -> Result<(), i64> {
         let idx = read_i32(kbuf, 0);
         if idx != 0 {
             return Err(EINVAL);
         }
         write_i32(kbuf, 4, i32::from(self.is_authenticated()));
-        write_u64(kbuf, 8, u64::from(std::process::id()));
+        write_u64(kbuf, 8, u64::from(caller.pid));
         write_u64(kbuf, 16, OVERFLOW_UID);
         write_u64(kbuf, 24, 0);
         write_u64(kbuf, 32, 0);
@@ -877,8 +906,8 @@ impl<B: Backend + 'static> DrmFile<B> {
     ///
     /// Validates requested DRM interface and driver versions (with `-1` as
     /// wildcard), sets the active master's unique bus-ID when interface version
-    /// 1.4+ is negotiated, and always writes back the current versions before
-    /// returning.
+    /// 1.1+ is negotiated (before driver-version validation), and always writes
+    /// back the current versions before returning.
     fn ioctl_set_version(&self, kbuf: &mut [u8]) -> Result<(), i64> {
         let di_major = read_i32(kbuf, 0);
         let di_minor = read_i32(kbuf, 4);
@@ -886,25 +915,23 @@ impl<B: Backend + 'static> DrmFile<B> {
         let dd_minor = read_i32(kbuf, 12);
 
         let mut res = Ok(());
-        if di_major != -1 && (di_major != DRM_IF_MAJOR || !(0..=DRM_IF_MINOR).contains(&di_minor)) {
-            res = Err(EINVAL);
+        if di_major != -1 {
+            if di_major != DRM_IF_MAJOR || !(0..=DRM_IF_MINOR).contains(&di_minor) {
+                res = Err(EINVAL);
+            } else if di_minor >= 1
+                && let Some(master) = &self.master
+            {
+                let mut m = master.lock().unwrap();
+                if m.unique.is_empty() {
+                    m.unique = DEVICE_UNIQUE.to_owned();
+                }
+            }
         }
         if res.is_ok()
             && dd_major != -1
             && (dd_major != DRIVER_MAJOR || !(0..=DRIVER_MINOR).contains(&dd_minor))
         {
             res = Err(EINVAL);
-        }
-
-        if res.is_ok()
-            && di_major == DRM_IF_MAJOR
-            && di_minor >= DRM_IF_MINOR
-            && let Some(master) = &self.master
-        {
-            let mut m = master.lock().unwrap();
-            if m.unique.is_empty() {
-                m.unique = DEVICE_UNIQUE.to_owned();
-            }
         }
 
         write_i32(kbuf, 0, DRM_IF_MAJOR);
@@ -947,8 +974,10 @@ impl<B: Backend + 'static> DrmFile<B> {
                 if !features.has_atomic {
                     return Err(EOPNOTSUPP);
                 }
-                // Linux v6.12 accepts 0, 1, and 2 (cursor plane hotspot) and
-                // updates universal_planes, atomic, and aspect_ratio_allowed.
+                // Linux v6.12 (`drivers/gpu/drm/drm_ioctl.c`, `drm_setclientcap`)
+                // accepts 0, 1, and 2 and updates universal_planes, atomic, and
+                // aspect_ratio_allowed (`DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` is
+                // a separate capability).
                 if value > 2 {
                     return Err(EINVAL);
                 }
@@ -956,7 +985,6 @@ impl<B: Backend + 'static> DrmFile<B> {
                 self.universal_planes = enabled;
                 self.atomic = enabled;
                 self.aspect_ratio_allowed = enabled;
-                self.cursor_plane_hotspot = value == 2;
                 Ok(())
             }
             c if c == u64::from(DRM_CLIENT_CAP_ASPECT_RATIO) => {

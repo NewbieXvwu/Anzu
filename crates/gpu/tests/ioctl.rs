@@ -27,10 +27,10 @@ use anzu_abi::drm::{
 };
 use anzu_abi::errno::{EACCES, EBUSY, EEXIST, EFAULT, EINVAL, ENOMEM, ENOSYS, ENOTTY, EOPNOTSUPP};
 use anzu_gpu::{
-    BackendFeatures, CapsetInfo, ContextInitParams, DEVICE_UNIQUE, DRIVER_DATE, DRIVER_DESC,
-    DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL, DRM_IF_MAJOR, DRM_IF_MINOR,
-    DrmDevice, DrmFile, DrmNodeKind, FakeBackend, GemObject, MAX_DEBUG_NAME_LEN, NoMemory,
-    OVERFLOW_UID, TestMemory,
+    BackendFeatures, CapsetInfo, ContextInitParams, DEFAULT_CALLER_PID, DEVICE_UNIQUE, DRIVER_DATE,
+    DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL, DRM_IF_MAJOR,
+    DRM_IF_MINOR, DrmCaller, DrmDevice, DrmFile, DrmNodeKind, FakeBackend, GemObject,
+    MAX_DEBUG_NAME_LEN, NoMemory, OVERFLOW_UID, TestMemory,
 };
 
 fn put_u32(buf: &mut [u8], offset: usize, val: u32) {
@@ -909,9 +909,9 @@ fn primary_node_get_unique_set_version_magic_auth_and_get_client() {
     assert_eq!(get_u64(&uniq, 0), 0);
     assert_eq!(mem.read_vec(sentinel, 4).unwrap(), [0xcc; 4]);
 
-    // `SET_VERSION`: non-master gets EACCES; invalid version returns EINVAL
-    // while still writing back current interface/driver versions and leaving
-    // master->unique unset.
+    // `SET_VERSION`: non-master gets EACCES; invalid interface version returns
+    // EINVAL while still writing back current interface/driver versions and
+    // leaving master->unique unset.
     let mut sv = encode_set_version(DRM_IF_MAJOR, DRM_IF_MINOR, -1, -1);
     assert_eq!(
         primary2.ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory),
@@ -927,14 +927,67 @@ fn primary_node_get_unique_set_version_magic_auth_and_get_client() {
     assert_eq!(get_i32(&bad_sv, 8), DRIVER_MAJOR);
     assert_eq!(get_i32(&bad_sv, 12), DRIVER_MINOR);
 
-    // Master unique is still empty after failed SET_VERSION.
+    // Master unique is still empty after failed interface SET_VERSION.
     let mut uniq_check = [0u8; 16];
     primary1
         .ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq_check, &mut mem)
         .unwrap();
     assert_eq!(get_u64(&uniq_check, 0), 0);
 
-    // Valid SET_VERSION(1, 4, -1, -1) populates master->unique.
+    // Fresh masters verify Linux 6.12 `drm_setversion` bus-ID threshold (1.1+):
+    // - 1.0 leaves master->unique empty.
+    let dev_v10 = DrmDevice::new(FakeBackend::new());
+    let mut m10 = dev_v10.open_primary();
+    let mut sv10 = encode_set_version(1, 0, -1, -1);
+    m10.ioctl(DRM_IOCTL_SET_VERSION, &mut sv10, &mut NoMemory)
+        .unwrap();
+    let mut u10 = [0u8; 16];
+    m10.ioctl(DRM_IOCTL_GET_UNIQUE, &mut u10, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u64(&u10, 0), 0);
+
+    // - 1.1 initializes master->unique.
+    let dev_v11 = DrmDevice::new(FakeBackend::new());
+    let mut m11 = dev_v11.open_primary();
+    let mut sv11 = encode_set_version(1, 1, -1, -1);
+    m11.ioctl(DRM_IOCTL_SET_VERSION, &mut sv11, &mut NoMemory)
+        .unwrap();
+    let mut u11 = [0u8; 16];
+    m11.ioctl(DRM_IOCTL_GET_UNIQUE, &mut u11, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u64(&u11, 0), DEVICE_UNIQUE.len() as u64);
+
+    // - 1.3 initializes master->unique.
+    let dev_v13 = DrmDevice::new(FakeBackend::new());
+    let mut m13 = dev_v13.open_primary();
+    let mut sv13 = encode_set_version(1, 3, -1, -1);
+    m13.ioctl(DRM_IOCTL_SET_VERSION, &mut sv13, &mut NoMemory)
+        .unwrap();
+    let mut u13 = [0u8; 16];
+    m13.ioctl(DRM_IOCTL_GET_UNIQUE, &mut u13, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u64(&u13, 0), DEVICE_UNIQUE.len() as u64);
+
+    // - Valid interface (1.1+) with invalid driver version sets master->unique
+    //   before failing `dd_major`/`dd_minor` validation (`drm_setversion`).
+    let dev_bad_dd = DrmDevice::new(FakeBackend::new());
+    let mut m_bad_dd = dev_bad_dd.open_primary();
+    let mut sv_bad_dd = encode_set_version(1, 1, 99, -1);
+    assert_eq!(
+        m_bad_dd.ioctl(DRM_IOCTL_SET_VERSION, &mut sv_bad_dd, &mut NoMemory),
+        Err(EINVAL)
+    );
+    assert_eq!(get_i32(&sv_bad_dd, 0), DRM_IF_MAJOR);
+    assert_eq!(get_i32(&sv_bad_dd, 4), DRM_IF_MINOR);
+    assert_eq!(get_i32(&sv_bad_dd, 8), DRIVER_MAJOR);
+    assert_eq!(get_i32(&sv_bad_dd, 12), DRIVER_MINOR);
+    let mut u_bad_dd = [0u8; 16];
+    m_bad_dd
+        .ioctl(DRM_IOCTL_GET_UNIQUE, &mut u_bad_dd, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u64(&u_bad_dd, 0), DEVICE_UNIQUE.len() as u64);
+
+    // Valid SET_VERSION(1, 4, -1, -1) populates master->unique on primary1.
     primary1
         .ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory)
         .unwrap();
@@ -993,18 +1046,42 @@ fn primary_node_get_unique_set_version_magic_auth_and_get_client() {
         [0xaa]
     );
 
-    // `GET_CLIENT` on primary reports auth, caller PID, and overflowuid (65534).
-    let expected_pid = u64::from(std::process::id());
+    // `GET_CLIENT` on primary reports auth, guest caller PID, and overflowuid (65534),
+    // distinguishing two different guest callers invoking the same DrmFile.
     let mut client = [0u8; 40];
+    put_i32(&mut client, 0, 0);
+    primary2
+        .ioctl_with_caller(
+            DRM_IOCTL_GET_CLIENT,
+            &mut client,
+            &mut NoMemory,
+            DrmCaller::new(1001),
+        )
+        .unwrap();
+    assert_eq!(get_i32(&client, 4), 0); // unauthenticated
+    assert_eq!(get_u64(&client, 8), 1001);
+    assert_eq!(get_u64(&client, 16), OVERFLOW_UID);
+    assert_eq!(get_u64(&client, 24), 0);
+    assert_eq!(get_u64(&client, 32), 0);
+
+    put_i32(&mut client, 0, 0);
+    primary2
+        .ioctl_with_caller(
+            DRM_IOCTL_GET_CLIENT,
+            &mut client,
+            &mut NoMemory,
+            DrmCaller::new(2002),
+        )
+        .unwrap();
+    assert_eq!(get_i32(&client, 4), 0);
+    assert_eq!(get_u64(&client, 8), 2002);
+    assert_eq!(get_u64(&client, 16), OVERFLOW_UID);
+
     put_i32(&mut client, 0, 0);
     primary2
         .ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory)
         .unwrap();
-    assert_eq!(get_i32(&client, 4), 0); // unauthenticated
-    assert_eq!(get_u64(&client, 8), expected_pid);
-    assert_eq!(get_u64(&client, 16), OVERFLOW_UID);
-    assert_eq!(get_u64(&client, 24), 0);
-    assert_eq!(get_u64(&client, 32), 0);
+    assert_eq!(get_u64(&client, 8), u64::from(DEFAULT_CALLER_PID));
 
     put_i32(&mut client, 0, 1);
     assert_eq!(
@@ -1058,10 +1135,15 @@ fn primary_node_get_unique_set_version_magic_auth_and_get_client() {
 
     put_i32(&mut client, 0, 0);
     primary2
-        .ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory)
+        .ioctl_with_caller(
+            DRM_IOCTL_GET_CLIENT,
+            &mut client,
+            &mut NoMemory,
+            DrmCaller::new(2002),
+        )
         .unwrap();
     assert_eq!(get_i32(&client, 4), 1);
-    assert_eq!(get_u64(&client, 8), expected_pid);
+    assert_eq!(get_u64(&client, 8), 2002);
     assert_eq!(get_u64(&client, 16), OVERFLOW_UID);
 }
 
@@ -1178,7 +1260,6 @@ fn set_client_cap_with_and_without_modesetting_and_validation() {
     assert!(!f_atomic.atomic());
     assert!(!f_atomic.universal_planes());
     assert!(!f_atomic.aspect_ratio_allowed());
-    assert!(!f_atomic.cursor_plane_hotspot());
 
     // Value 1 enables atomic, universal_planes, and aspect_ratio_allowed.
     let mut c_a1 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 1);
@@ -1188,7 +1269,6 @@ fn set_client_cap_with_and_without_modesetting_and_validation() {
     assert!(f_atomic.atomic());
     assert!(f_atomic.universal_planes());
     assert!(f_atomic.aspect_ratio_allowed());
-    assert!(!f_atomic.cursor_plane_hotspot());
 
     // Value 0 clears all three flags.
     let mut c_a0 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 0);
@@ -1198,9 +1278,9 @@ fn set_client_cap_with_and_without_modesetting_and_validation() {
     assert!(!f_atomic.atomic());
     assert!(!f_atomic.universal_planes());
     assert!(!f_atomic.aspect_ratio_allowed());
-    assert!(!f_atomic.cursor_plane_hotspot());
 
-    // Value 2 (cursor plane hotspot) is accepted and enables all three flags.
+    // Value 2 is accepted and enables the same three flags (cursor hotspot is
+    // controlled by DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, not ATOMIC).
     let mut c_a2 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 2);
     f_atomic
         .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_a2, &mut NoMemory)
@@ -1208,7 +1288,6 @@ fn set_client_cap_with_and_without_modesetting_and_validation() {
     assert!(f_atomic.atomic());
     assert!(f_atomic.universal_planes());
     assert!(f_atomic.aspect_ratio_allowed());
-    assert!(f_atomic.cursor_plane_hotspot());
 
     // Value 3 is rejected with EINVAL without disturbing state.
     let mut c_a3 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 3);
@@ -1217,7 +1296,8 @@ fn set_client_cap_with_and_without_modesetting_and_validation() {
         Err(EINVAL)
     );
     assert!(f_atomic.atomic());
-    assert!(f_atomic.cursor_plane_hotspot());
+    assert!(f_atomic.universal_planes());
+    assert!(f_atomic.aspect_ratio_allowed());
 
     // Other client caps on a fresh primary file.
     let mut f = dev.open_primary();
