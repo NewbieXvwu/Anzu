@@ -72,7 +72,7 @@ impl Root {
         if path.is_empty() {
             return Err(ENOENT);
         }
-        let trailing_slash = path.ends_with('/');
+        let mut must_be_dir = path.ends_with('/');
         // Components still to walk, last first, so links can push theirs.
         let mut todo: Vec<String> = Vec::new();
         push_components(&mut todo, path);
@@ -105,7 +105,7 @@ impl Root {
                 Err(_) if guest == "/dev" => continue,
                 Err(_) => return Err(ENOENT),
             };
-            if meta.file_type().is_symlink() && (!last || follow || trailing_slash) {
+            if meta.file_type().is_symlink() && (!last || follow || must_be_dir) {
                 links += 1;
                 if links > MAX_LINKS {
                     return Err(ELOOP);
@@ -116,10 +116,13 @@ impl Root {
                 if target.starts_with('/') {
                     done.clear();
                 }
+                // A slash on a terminal link target applies through any
+                // further expansions. A prefix already requires a directory.
+                must_be_dir |= last && target.ends_with('/');
                 push_components(&mut todo, &target);
                 continue;
             }
-            if (!last || trailing_slash) && !host.is_dir() {
+            if (!last || must_be_dir) && !host.is_dir() {
                 return Err(ENOTDIR);
             }
         }
