@@ -245,7 +245,8 @@ set(boot_image "${CMAKE_CURRENT_BINARY_DIR}/boot-image")
 add_test(NAME darwin-dex2oat-boot-image
   COMMAND "${Python3_EXECUTABLE}" "${DARWIN}/tests/make_boot_image.py"
     --dex2oat $<TARGET_FILE:dex2oat> --out "${boot_image}")
-set_tests_properties(darwin-dex2oat-boot-image PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77
+# Leave 30 seconds beyond each script's child timeouts for cleanup and logs.
+set_tests_properties(darwin-dex2oat-boot-image PROPERTIES TIMEOUT 930 SKIP_RETURN_CODE 77
   FIXTURES_SETUP boot_image)
 
 foreach(program Hello Opcodes)
@@ -264,7 +265,8 @@ foreach(program Hello Opcodes)
           --lib-dir $<TARGET_FILE_DIR:art_runtime> --interpreter ${interpreter}
           --source "${DARWIN}/tests/java/${program}.java"
           --work "${CMAKE_CURRENT_BINARY_DIR}/${test}" ${image_args})
-      set_tests_properties(${test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+      # javac, d8 and the reference JVM get 120 s each; dalvikvm gets 90 s.
+      set_tests_properties(${test} PROPERTIES TIMEOUT 480 SKIP_RETURN_CODE 77)
       if(start STREQUAL "image")
         set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED boot_image)
       endif()

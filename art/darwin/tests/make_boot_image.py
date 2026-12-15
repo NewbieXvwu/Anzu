@@ -10,11 +10,10 @@ import argparse
 import os
 import resource
 import shutil
-import subprocess
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from art_log import run_logged  # noqa: E402
 from run_dalvikvm import BOOT_JARS, skip  # noqa: E402
 
 
@@ -66,13 +65,8 @@ def main():
                "--avoid-storing-invocation", "-j4"]
     print(" ".join(command), flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    start = time.monotonic()
-    result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, timeout=900)
-    print(result.stdout)
-    print(f"dex2oat exited {result.returncode} after {time.monotonic() - start:.1f} s")
-    with open(os.path.join(args.out, "dex2oat.log"), "w") as log:
-        log.write(result.stdout)
+    result = run_logged(command, os.path.join(args.out, "dex2oat.log"),
+                        env=env, timeout=900)
     if result.returncode != 0:
         return 1
     for name in ("boot.art", "boot.oat", "boot.vdex"):
