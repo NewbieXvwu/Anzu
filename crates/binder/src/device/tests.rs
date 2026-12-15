@@ -1479,3 +1479,620 @@ fn spawn_waits_for_the_last_idle_looper_and_respects_registration() {
     );
     send(&mut svc, Return::SpawnLooper);
 }
+
+fn weak_binder(ptr: u64, flags: u32) -> Object {
+    Object::Binder {
+        weak: true,
+        flags,
+        ptr,
+        cookie: ptr + 8,
+    }
+}
+
+#[test]
+fn weak_and_strong_ref_transitions_and_done_acks() {
+    let World {
+        mut sm,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // 1. Weak-only binder object: owner receives BR_INCREFS only (no BR_ACQUIRE),
+    //    stays alive until BC_INCREFS_DONE, then receives BR_DECREFS when last ref goes.
+    let weak_ptr = 0x8100;
+    let weak_pc = PtrCookie {
+        ptr: weak_ptr,
+        cookie: weak_ptr + 8,
+    };
+    let send_weak = svc.call(
+        0,
+        ADD_SERVICE,
+        TF_ONE_WAY,
+        b"",
+        &[(0, weak_binder(weak_ptr, 0))],
+    );
+    let rs = svc.drain(&[send_weak]);
+    assert!(rs.contains(&Return::IncRefs(weak_pc)), "{rs:?}");
+    assert!(
+        !rs.iter()
+            .any(|r| matches!(r, Return::Acquire(pc) if *pc == weak_pc)),
+        "{rs:?}"
+    );
+
+    let rs = sm.drain(&[]);
+    let (_, got, _) = only_delivery(&mut sm, &rs);
+    let Object::Handle {
+        weak: true,
+        handle: wh,
+        ..
+    } = got.objects[0]
+    else {
+        panic!("expected weak handle, got {:?}", got.objects);
+    };
+    // Acquire on a weak-only handle is ignored; transacting to it fails with BR_FAILED_REPLY.
+    let bad_call = sm.call(wh, ECHO, 0, b"", &[]);
+    let rs = sm.drain(&[
+        Command::IncRefs(wh),
+        Command::Acquire(wh),
+        Command::FreeBuffer(got.tr.buffer),
+        bad_call,
+    ]);
+    assert!(rs.contains(&Return::FailedReply), "{rs:?}");
+
+    // Drop the weak handle before svc sends BC_INCREFS_DONE: BR_DECREFS must wait for done.
+    sm.drain(&[Command::DecRefs(wh), Command::DecRefs(wh)]); // second DecRefs is underflow, ignored
+    assert!(
+        !svc.drain(&[]).contains(&Return::DecRefs(weak_pc)),
+        "BR_DECREFS must not arrive before BC_INCREFS_DONE"
+    );
+    // Wrong cookie on BC_INCREFS_DONE is ignored.
+    let wrong_done = Command::IncRefsDone(PtrCookie {
+        ptr: weak_ptr,
+        cookie: weak_ptr + 99,
+    });
+    assert!(!svc.drain(&[wrong_done]).contains(&Return::DecRefs(weak_pc)));
+    // Matching BC_INCREFS_DONE lets the node release and emit BR_DECREFS.
+    let rs = svc.drain(&[Command::IncRefsDone(weak_pc)]);
+    assert!(rs.contains(&Return::DecRefs(weak_pc)), "{rs:?}");
+    assert!(
+        !rs.contains(&Return::Release(weak_pc)),
+        "weak-only node must not emit BR_RELEASE: {rs:?}"
+    );
+
+    // 2. Strong ref with multiple increments, strong->weak downgrade, and underflow decs.
+    let node_pc = PtrCookie {
+        ptr: NODE,
+        cookie: NODE + 8,
+    };
+    // Drop sm's strong ref so client is the sole strong holder.
+    sm.drain(&[Command::Release(1), Command::DecRefs(1)]);
+    assert!(!svc.drain(&[]).contains(&Return::Release(node_pc)));
+
+    // Client takes an extra strong ref and a weak ref.
+    client.drain(&[
+        Command::Acquire(client_handle),
+        Command::IncRefs(client_handle),
+    ]);
+    // First release still leaves one strong ref.
+    client.drain(&[Command::Release(client_handle)]);
+    assert!(!svc.drain(&[]).contains(&Return::Release(node_pc)));
+    // Second release drops the last strong ref while weak ref remains: BR_RELEASE only.
+    client.drain(&[
+        Command::Release(client_handle),
+        Command::Release(client_handle),
+    ]);
+    let rs = svc.drain(&[]);
+    assert!(rs.contains(&Return::Release(node_pc)), "{rs:?}");
+    assert!(
+        !rs.contains(&Return::DecRefs(node_pc)),
+        "weak ref still held: {rs:?}"
+    );
+    // Dropping the weak ref emits BR_DECREFS.
+    client.drain(&[
+        Command::DecRefs(client_handle),
+        Command::DecRefs(client_handle),
+    ]);
+    let rs = svc.drain(&[]);
+    assert!(rs.contains(&Return::DecRefs(node_pc)), "{rs:?}");
+}
+
+#[test]
+fn node_stays_alive_while_pending_transaction_remains() {
+    let World {
+        mut sm,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let node_pc = PtrCookie {
+        ptr: NODE,
+        cookie: NODE + 8,
+    };
+
+    // Queue a oneway call to svc before anyone drops references.
+    let call = client.call(client_handle, ECHO, TF_ONE_WAY, b"in-flight", &[]);
+    assert_eq!(client.drain(&[call]), [Return::TransactionComplete]);
+
+    // Both sm and client drop every reference to NODE while the transaction is still pending.
+    sm.drain(&[Command::Release(1), Command::DecRefs(1)]);
+    client.drain(&[
+        Command::Release(client_handle),
+        Command::DecRefs(client_handle),
+    ]);
+
+    // svc receives the pending transaction and must NOT see BR_RELEASE / BR_DECREFS yet.
+    let rs = svc.drain(&[]);
+    let (_, got, _) = only_delivery(&mut svc, &rs);
+    assert_eq!(got.data, b"in-flight");
+    assert!(
+        !rs.contains(&Return::Release(node_pc)) && !rs.contains(&Return::DecRefs(node_pc)),
+        "node released while transaction buffer was still live: {rs:?}"
+    );
+
+    // Once svc frees the transaction buffer, no refs or pending transactions remain.
+    let rs = svc.drain(&[Command::FreeBuffer(got.tr.buffer)]);
+    assert!(rs.contains(&Return::Release(node_pc)), "{rs:?}");
+    assert!(rs.contains(&Return::DecRefs(node_pc)), "{rs:?}");
+}
+
+#[test]
+fn handle_zero_context_manager_refs_and_node_info_permissions() {
+    let World {
+        dev,
+        mut sm,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Context manager can query BINDER_GET_NODE_INFO_FOR_REF on its strong handle 1.
+    let req = NodeInfoForRef {
+        handle: 1,
+        ..Default::default()
+    };
+    let (res, out) = sm.ioctl(BINDER_GET_NODE_INFO_FOR_REF, &req.to_vec());
+    assert_eq!(res, Ok(0));
+    let info = NodeInfoForRef::decode(&out);
+    assert!(info.strong_count >= 2, "{info:?}");
+
+    // Non-context-manager calling BINDER_GET_NODE_INFO_FOR_REF must get EPERM.
+    let req_client = NodeInfoForRef {
+        handle: client_handle,
+        ..Default::default()
+    };
+    let (res, _) = client.ioctl(BINDER_GET_NODE_INFO_FOR_REF, &req_client.to_vec());
+    assert_eq!(res, Err(Error::Permission));
+
+    // Client acquires handle 0 (context manager) and requests death notification on it.
+    client.drain(&[
+        Command::IncRefs(0),
+        Command::Acquire(0),
+        Command::RequestDeathNotification(HandleCookie {
+            handle: 0,
+            cookie: 0xc001,
+        }),
+    ]);
+
+    // When the context manager exits, client gets BR_DEAD_BINDER for handle 0,
+    // and calling handle 0 returns BR_DEAD_REPLY.
+    dev.close(sm.proc);
+    let rs = client.drain(&[]);
+    assert_eq!(rs, [Return::DeadBinder(0xc001)]);
+    let call0 = client.call(0, ECHO, 0, b"", &[]);
+    let rs = client.drain(&[Command::DeadBinderDone(0xc001), call0]);
+    assert!(rs.contains(&Return::DeadReply), "{rs:?}");
+
+    // Client releases handle 0 cleanly.
+    client.drain(&[Command::Release(0), Command::DecRefs(0)]);
+}
+
+#[test]
+fn released_and_weak_handles_do_not_report_frozen_reply() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Give client a second, weak-only handle to a second node on svc.
+    let weak_ptr = 0x8200;
+    let call = client.call(client_handle, ECHO, 0, b"", &[]);
+    assert_eq!(client.talk(&[call], true, true), Err(Error::Again));
+    let rs = svc.drain(&[]);
+    let (_, got, _) = only_delivery(&mut svc, &rs);
+    let reply = svc.reply(b"", &[(0, weak_binder(weak_ptr, 0))]);
+    let rs = svc.drain(&[Command::FreeBuffer(got.tr.buffer), reply]);
+    svc.drain(&acks(&rs));
+    let rs = client.drain(&[]);
+    let (_, rep, _) = only_delivery(&mut client, &rs);
+    let Object::Handle {
+        weak: true,
+        handle: weak_h,
+        ..
+    } = rep.objects[0]
+    else {
+        panic!("expected weak handle, got {:?}", rep.objects);
+    };
+    client.drain(&[Command::IncRefs(weak_h), Command::FreeBuffer(rep.tr.buffer)]);
+
+    // Release client_handle completely.
+    client.drain(&[
+        Command::Release(client_handle),
+        Command::DecRefs(client_handle),
+    ]);
+
+    // Freeze svc.
+    let freeze = FreezeInfo {
+        pid: 2,
+        enable: 1,
+        timeout_ms: 0,
+    };
+    assert_eq!(client.ioctl(BINDER_FREEZE, &freeze.to_vec()).0, Ok(0));
+
+    // Calling the released handle must fail with BR_FAILED_REPLY, not BR_FROZEN_REPLY.
+    let call_released = client.call(client_handle, ECHO, 0, b"", &[]);
+    assert_eq!(client.drain(&[call_released]), [Return::FailedReply]);
+
+    // Calling the weak-only handle must also fail with BR_FAILED_REPLY, not BR_FROZEN_REPLY.
+    let call_weak = client.call(weak_h, ECHO, 0, b"", &[]);
+    assert_eq!(client.drain(&[call_weak]), [Return::FailedReply]);
+
+    // Requesting a freeze notification on the released handle must return BR_ERROR(-EINVAL).
+    let watch = Command::RequestFreezeNotification(HandleCookie {
+        handle: client_handle,
+        cookie: 0x1234,
+    });
+    assert_eq!(
+        client.drain(&[watch]),
+        [Return::Error(-(anzu_abi::errno::EINVAL as i32))]
+    );
+}
+
+#[test]
+fn death_notification_after_death_and_multiple_clients_once_each() {
+    let World {
+        mem,
+        dev,
+        mut sm,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Register a second node on svc and pass both nodes to client, and pass NODE to client2.
+    let node2 = 0x5100;
+    let reg2 = svc.call(0, ADD_SERVICE, TF_ONE_WAY, b"", &[(0, binder(node2, 0))]);
+    let rs = svc.drain(&[reg2]);
+    svc.drain(&acks(&rs));
+    let rs = sm.drain(&[]);
+    let (_, got, _) = only_delivery(&mut sm, &rs);
+    let Object::Handle { handle: sm_h2, .. } = got.objects[0] else {
+        panic!()
+    };
+    sm.drain(&[Command::Acquire(sm_h2), Command::FreeBuffer(got.tr.buffer)]);
+
+    // Give client handle to node2.
+    let lookup2 = client.call(0, GET_SERVICE, 0, b"", &[]);
+    assert_eq!(client.talk(&[lookup2], true, true), Err(Error::Again));
+    let rs = sm.drain(&[]);
+    let (_, got, _) = only_delivery(&mut sm, &rs);
+    let rep = sm.reply(b"", &[(0, handle(sm_h2))]);
+    sm.drain(&[Command::FreeBuffer(got.tr.buffer), rep]);
+    let rs = client.drain(&[]);
+    let (_, got, _) = only_delivery(&mut client, &rs);
+    let Object::Handle {
+        handle: client_h2, ..
+    } = got.objects[0]
+    else {
+        panic!()
+    };
+    client.drain(&[
+        Command::Acquire(client_h2),
+        Command::FreeBuffer(got.tr.buffer),
+    ]);
+
+    // Create client2 and client3, both holding handles to NODE.
+    let mut client2 = P::new(&dev, &mem, 4);
+    let mut client3 = P::new(&dev, &mem, 5);
+    let mut give_node = |c: &mut P| -> u32 {
+        let req = c.call(0, GET_SERVICE, 0, b"", &[]);
+        assert_eq!(c.talk(&[req], true, true), Err(Error::Again));
+        let rs = sm.drain(&[]);
+        let (_, got, _) = only_delivery(&mut sm, &rs);
+        let rep = sm.reply(b"", &[(0, handle(1))]);
+        sm.drain(&[Command::FreeBuffer(got.tr.buffer), rep]);
+        let rs = c.drain(&[]);
+        let (_, got, _) = only_delivery(c, &rs);
+        let Object::Handle { handle: h, .. } = got.objects[0] else {
+            panic!()
+        };
+        c.drain(&[Command::Acquire(h), Command::FreeBuffer(got.tr.buffer)]);
+        h
+    };
+    let c2_h = give_node(&mut client2);
+    let c3_h = give_node(&mut client3);
+
+    // client requests death on both handles (duplicate request on client_handle ignored,
+    // invalid handle ignored). client2 requests death on c2_h. client3 waits until AFTER death.
+    client.drain(&[
+        Command::RequestDeathNotification(HandleCookie {
+            handle: client_handle,
+            cookie: 0x101,
+        }),
+        Command::RequestDeathNotification(HandleCookie {
+            handle: client_handle,
+            cookie: 0x999,
+        }),
+        Command::RequestDeathNotification(HandleCookie {
+            handle: client_h2,
+            cookie: 0x102,
+        }),
+        Command::RequestDeathNotification(HandleCookie {
+            handle: 99,
+            cookie: 0xbad,
+        }),
+    ]);
+    client2.drain(&[Command::RequestDeathNotification(HandleCookie {
+        handle: c2_h,
+        cookie: 0x201,
+    })]);
+
+    // svc exits: client receives one BR_DEAD_BINDER per read (two total), client2 receives one.
+    dev.close(svc.proc);
+    let first_read = client.talk(&[], true, true).unwrap();
+    let second_read = client.talk(&[], true, true).unwrap();
+    let d1: Vec<u64> = first_read
+        .iter()
+        .filter_map(|r| match *r {
+            Return::DeadBinder(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let d2: Vec<u64> = second_read
+        .iter()
+        .filter_map(|r| match *r {
+            Return::DeadBinder(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        d1.len(),
+        1,
+        "one death notification per read: {first_read:?}"
+    );
+    assert_eq!(
+        d2.len(),
+        1,
+        "one death notification per read: {second_read:?}"
+    );
+    let mut got_cookies = vec![d1[0], d2[0]];
+    got_cookies.sort_unstable();
+    assert_eq!(got_cookies, [0x101, 0x102]);
+    assert_eq!(client.drain(&[]), [], "each death delivered once");
+    client.drain(&[
+        Command::DeadBinderDone(0x101),
+        Command::DeadBinderDone(0x102),
+    ]);
+
+    assert_eq!(client2.drain(&[]), [Return::DeadBinder(0x201)]);
+    assert_eq!(client2.drain(&[Command::DeadBinderDone(0x201)]), []);
+
+    // client3 requests death notification AFTER svc already died -> receives BR_DEAD_BINDER immediately.
+    let req_late = Command::RequestDeathNotification(HandleCookie {
+        handle: c3_h,
+        cookie: 0x301,
+    });
+    assert_eq!(client3.drain(&[req_late]), [Return::DeadBinder(0x301)]);
+    assert_eq!(client3.drain(&[Command::DeadBinderDone(0x301)]), []);
+}
+
+#[test]
+fn clear_death_notification_normal_and_racing_death() {
+    let World {
+        mem,
+        dev,
+        mut sm,
+        svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+
+    // Second client (looper) and third client (non-looper) to test all clear paths.
+    let mut looper = P::new(&dev, &mem, 4);
+    looper.drain(&[Command::EnterLooper]);
+    let mut after_done = P::new(&dev, &mem, 5);
+    let mut give = |c: &mut P| -> u32 {
+        let req = c.call(0, GET_SERVICE, 0, b"", &[]);
+        assert_eq!(c.talk(&[req], true, true), Err(Error::Again));
+        let rs = sm.drain(&[]);
+        let (_, got, _) = only_delivery(&mut sm, &rs);
+        let rep = sm.reply(b"", &[(0, handle(1))]);
+        sm.drain(&[Command::FreeBuffer(got.tr.buffer), rep]);
+        let rs = c.drain(&[]);
+        let (_, got, _) = only_delivery(c, &rs);
+        let Object::Handle { handle: h, .. } = got.objects[0] else {
+            panic!()
+        };
+        c.drain(&[Command::Acquire(h), Command::FreeBuffer(got.tr.buffer)]);
+        h
+    };
+    let lh = give(&mut looper);
+    let ah = give(&mut after_done);
+
+    // 1. Normal clear on non-looper (client) and looper: wrong cookie ignored, right cookie confirmed.
+    client.drain(&[Command::RequestDeathNotification(HandleCookie {
+        handle: client_handle,
+        cookie: 0x11,
+    })]);
+    assert_eq!(
+        client.drain(&[Command::ClearDeathNotification(HandleCookie {
+            handle: client_handle,
+            cookie: 0x99,
+        })]),
+        []
+    );
+    assert_eq!(
+        client.drain(&[Command::ClearDeathNotification(HandleCookie {
+            handle: client_handle,
+            cookie: 0x11,
+        })]),
+        [Return::ClearDeathNotificationDone(0x11)]
+    );
+
+    // Re-register with a new cookie after clearing, then clear on looper while alive.
+    looper.drain(&[Command::RequestDeathNotification(HandleCookie {
+        handle: lh,
+        cookie: 0x21,
+    })]);
+    assert_eq!(
+        looper.drain(&[Command::ClearDeathNotification(HandleCookie {
+            handle: lh,
+            cookie: 0x21,
+        })]),
+        [Return::ClearDeathNotificationDone(0x21)]
+    );
+
+    // Arm three clients for death-race tests:
+    // - client: clear while death is QUEUED (unread)
+    // - looper: clear while death is DELIVERED (unacked)
+    // - after_done: clear AFTER BC_DEAD_BINDER_DONE
+    client.drain(&[Command::RequestDeathNotification(HandleCookie {
+        handle: client_handle,
+        cookie: 0x31,
+    })]);
+    looper.drain(&[Command::RequestDeathNotification(HandleCookie {
+        handle: lh,
+        cookie: 0x32,
+    })]);
+    after_done.drain(&[Command::RequestDeathNotification(HandleCookie {
+        handle: ah,
+        cookie: 0x33,
+    })]);
+
+    dev.close(svc.proc);
+
+    // Clear racing queued death: BR_DEAD_BINDER still arrives first, then
+    // BR_CLEAR_DEATH_NOTIFICATION_DONE after BC_DEAD_BINDER_DONE.
+    let rs = client.drain(&[Command::ClearDeathNotification(HandleCookie {
+        handle: client_handle,
+        cookie: 0x31,
+    })]);
+    assert_eq!(rs, [Return::DeadBinder(0x31)]);
+    let rs = client.drain(&[Command::DeadBinderDone(0x31)]);
+    assert_eq!(rs, [Return::ClearDeathNotificationDone(0x31)]);
+
+    // Clear racing delivered-but-unacked death: confirmed only after BC_DEAD_BINDER_DONE.
+    assert_eq!(looper.drain(&[]), [Return::DeadBinder(0x32)]);
+    assert_eq!(
+        looper.drain(&[Command::ClearDeathNotification(HandleCookie {
+            handle: lh,
+            cookie: 0x32,
+        })]),
+        []
+    );
+    assert_eq!(
+        looper.drain(&[Command::DeadBinderDone(0x32)]),
+        [Return::ClearDeathNotificationDone(0x32)]
+    );
+
+    // Clear after BC_DEAD_BINDER_DONE: confirmed immediately.
+    assert_eq!(after_done.drain(&[]), [Return::DeadBinder(0x33)]);
+    assert_eq!(after_done.drain(&[Command::DeadBinderDone(0x33)]), []);
+    assert_eq!(
+        after_done.drain(&[Command::ClearDeathNotification(HandleCookie {
+            handle: ah,
+            cookie: 0x33,
+        })]),
+        [Return::ClearDeathNotificationDone(0x33)]
+    );
+}
+
+#[test]
+fn process_exit_mid_transaction_and_sender_exit_preserves_queued_oneway() {
+    // 1. Server exits while a sync call is still queued (unread) -> caller gets BR_DEAD_REPLY.
+    let World {
+        dev,
+        svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let call = client.call(client_handle, ECHO, 0, b"queued", &[]);
+    assert_eq!(client.talk(&[call], true, true), Err(Error::Again));
+    dev.close(svc.proc);
+    assert!(client.drain(&[]).contains(&Return::DeadReply));
+
+    // 2. Server thread calls BINDER_THREAD_EXIT while handling a sync call -> caller gets BR_DEAD_REPLY.
+    let World {
+        dev,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let call = client.call(client_handle, ECHO, 0, b"mid", &[]);
+    assert_eq!(client.talk(&[call], true, true), Err(Error::Again));
+    let rs = svc.drain(&[]);
+    let (_, got, _) = only_delivery(&mut svc, &rs);
+    assert_eq!(got.data, b"mid");
+    dev.thread_exit(svc.thread);
+    assert!(client.drain(&[]).contains(&Return::DeadReply));
+
+    // 3. Client holding the last remote ref exits without BC_RELEASE -> owner gets BR_RELEASE + BR_DECREFS.
+    let World {
+        dev,
+        mut sm,
+        mut svc,
+        client,
+        ..
+    } = world();
+    let node_pc = PtrCookie {
+        ptr: NODE,
+        cookie: NODE + 8,
+    };
+    sm.drain(&[Command::Release(1), Command::DecRefs(1)]);
+    assert!(!svc.drain(&[]).contains(&Return::Release(node_pc)));
+    dev.close(client.proc);
+    let rs = svc.drain(&[]);
+    assert!(rs.contains(&Return::Release(node_pc)), "{rs:?}");
+    assert!(rs.contains(&Return::DecRefs(node_pc)), "{rs:?}");
+
+    // 4. Sender queues a oneway SG transaction and exits before target reads it:
+    //    the queued oneway transaction must still arrive with its SG payload intact.
+    let World {
+        dev,
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let payload = b"from-exiting-client";
+    let payload_addr = client.put(payload);
+    let sg_obj = Object::Buffer {
+        flags: 0,
+        buffer: payload_addr,
+        length: payload.len() as u64,
+        parent: 0,
+        parent_offset: 0,
+    };
+    let tr = client.tr(client_handle, ECHO, TF_ONE_WAY, b"", &[(0, sg_obj)]);
+    let sg_cmd = Command::TransactionSg(TransactionDataSg {
+        transaction_data: tr,
+        buffers_size: (payload.len().next_multiple_of(8)) as u64,
+    });
+    assert_eq!(client.drain(&[sg_cmd]), [Return::TransactionComplete]);
+    dev.close(client.proc);
+    let rs = svc.drain(&[]);
+    let (_, got, _) = only_delivery(&mut svc, &rs);
+    let Object::Buffer { buffer, length, .. } = got.objects[0] else {
+        panic!("expected SG buffer object, got {:?}", got.objects);
+    };
+    assert_eq!(length as usize, payload.len());
+    assert_eq!(svc.get(buffer, payload.len()), payload);
+}
