@@ -288,6 +288,45 @@ static void test_timeout(enum call c) {
     check(name, ok);
 }
 
+// ppoll and pselect6 with no descriptors, the sleep idiom: a signal ends
+// the wait with EINTR, a timeout with 0, and the thread sleeps meanwhile
+// instead of spinning.
+static int64_t cpu_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static long sleep_call(enum call c, int timeout_ms) {
+    struct timespec ts = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000L};
+    struct timespec *tp = timeout_ms < 0 ? NULL : &ts;
+    if (c == PPOLL) return syscall(SYS_ppoll, NULL, 0, tp, NULL, 8);
+    return syscall(SYS_pselect6, 0, NULL, NULL, NULL, tp, NULL);
+}
+
+static void test_sleep(enum call c) {
+    int ok = 1;
+    for (int i = 0; i < 8; i++) {
+        // Nothing to wake: a call that missed its signal ends at the
+        // sender's two-second limit.
+        pthread_t sender = start(i, WRITE, -1, 5000);
+        long r = sleep_call(c, -1);
+        ok &= r == -1 && errno == EINTR;
+        stop(sender);
+        ok &= hits == 1;
+    }
+    int64_t before = now_ns(), cpu = cpu_ns();
+    long r = sleep_call(c, 100);
+    int64_t elapsed = now_ns() - before;
+    cpu = cpu_ns() - cpu;
+    ok &= r == 0 && elapsed >= 100000000 && elapsed < 250000000 && cpu < 50000000;
+    if (!ok) fprintf(stderr, "%s sleep: returned %ld after %lld ms, %lld ms of CPU\n",
+                     call_names[c], r, (long long)(elapsed / 1000000), (long long)(cpu / 1000000));
+    char name[80];
+    snprintf(name, sizeof name, "%s without descriptors", call_names[c]);
+    check(name, ok);
+}
+
 // A blocking read on an empty pipe or eventfd, or of an unexpired
 // timerfd: EINTR without SA_RESTART, a restart with it.
 enum object { PIPE, EVENTFD, TIMERFD };
@@ -388,6 +427,8 @@ int main(void) {
             }
             test_ready(c);
         }
+        test_sleep(PPOLL);
+        test_sleep(PSELECT6);
         test_read(PIPE, restart);
         test_read(EVENTFD, restart);
         test_read(TIMERFD, restart);

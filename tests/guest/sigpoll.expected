@@ -15,6 +15,8 @@ pselect6 on an eventfd with a mask: ok
 pselect6 on a pipe: ok
 pselect6 on a pipe with a mask: ok
 pselect6 keeps readiness that comes with a signal: ok
+ppoll without descriptors: ok
+pselect6 without descriptors: ok
 pipe read: ok
 eventfd read: ok
 timerfd read: ok
@@ -37,6 +39,8 @@ pselect6 on an eventfd with a mask: ok
 pselect6 on a pipe: ok
 pselect6 on a pipe with a mask: ok
 pselect6 keeps readiness that comes with a signal: ok
+ppoll without descriptors: ok
+pselect6 without descriptors: ok
 pipe read: ok
 eventfd read: ok
 timerfd read: ok
