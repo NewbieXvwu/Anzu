@@ -588,9 +588,9 @@ fn decode_branch_sys(pc: u64, instr: u32) -> (DecodedOp, bool) {
                 )
             }
         }
-        // B.cond (bit 4 = 1 is FEAT_HBC's BC.cond, not yet in the base set).
+        // B.cond (bit 4 = 0) and FEAT_HBC BC.cond (bit 4 = 1).
         0b010 => {
-            if (instr >> 24) & 3 != 0 || (instr >> 4) & 1 != 0 {
+            if (instr >> 24) & 3 != 0 {
                 (DecodedOp::Illegal(instr), true)
             } else {
                 let off = sign_extend(u64::from((instr >> 5) & 0x7ffff), 19) << 2;

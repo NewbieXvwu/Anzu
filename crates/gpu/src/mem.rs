@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Guest user-space memory abstraction for indirect pointers in DRM ioctls.
+//!
+//! Several DRM and virtio-gpu ioctl structures embed guest virtual addresses
+//! (`drm_version::{name,date,desc}`, `drm_virtgpu_getparam::value`,
+//! `drm_virtgpu_get_caps::addr`, `drm_virtgpu_context_init::ctx_set_params`,
+//! and `VIRTGPU_CONTEXT_PARAM_DEBUG_NAME`). Modeling indirect accesses through
+//! [`UserMemory`] keeps `anzu-gpu` host-neutral and safe while allowing unit
+//! tests to exercise `EFAULT` paths deterministically.
+
+use anzu_abi::errno::EFAULT;
+
+/// Guest user-space memory accessor used by [`crate::DrmFile::ioctl`].
+pub trait UserMemory {
+    /// Copies `buf.len()` bytes starting at guest address `addr` into `buf`.
+    ///
+    /// Must return `Err(EFAULT)` if `addr` is null, unmapped, or unreadable.
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), i64>;
+
+    /// Copies `buf` to guest address `addr`.
+    ///
+    /// Must return `Err(EFAULT)` if `addr` is null, unmapped, or read-only.
+    fn write(&mut self, addr: u64, buf: &[u8]) -> Result<(), i64>;
+
+    /// Reads a NUL-terminated string up to `max_len` bytes (excluding NUL)
+    /// from guest address `addr`, matching `strncpy_from_user(..., max_len)`
+    /// in `drivers/gpu/drm/virtio/virtgpu_ioctl.c`.
+    ///
+    /// Returns `Err(EFAULT)` if `addr` is null or any byte before the NUL
+    /// terminator (within `max_len` bytes) is unreadable.
+    fn read_c_string(&self, addr: u64, max_len: usize) -> Result<String, i64> {
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        let mut bytes = Vec::new();
+        for offset in 0..max_len {
+            let mut b = [0u8; 1];
+            let byte_addr = addr.checked_add(offset as u64).ok_or(EFAULT)?;
+            self.read(byte_addr, &mut b)?;
+            if b[0] == 0 {
+                break;
+            }
+            bytes.push(b[0]);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// A [`UserMemory`] implementation with no mapped addresses.
+///
+/// Every read or write returns `Err(EFAULT)`. Useful for ioctls that take no
+/// indirect pointers (`DRM_IOCTL_GET_CAP`, `DRM_IOCTL_GEM_CLOSE`) or for
+/// verifying `EFAULT` handling.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoMemory;
+
+impl UserMemory for NoMemory {
+    fn read(&self, _addr: u64, _buf: &mut [u8]) -> Result<(), i64> {
+        Err(EFAULT)
+    }
+
+    fn write(&mut self, _addr: u64, _buf: &[u8]) -> Result<(), i64> {
+        Err(EFAULT)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Region {
+    base: u64,
+    data: Vec<u8>,
+    writable: bool,
+}
+
+/// Safe in-memory guest address space for unit tests.
+///
+/// Regions are allocated at page-aligned non-zero addresses so that address 0
+/// and out-of-bounds accesses reliably return `Err(EFAULT)`.
+#[derive(Clone, Debug)]
+pub struct TestMemory {
+    next_addr: u64,
+    regions: Vec<Region>,
+}
+
+impl Default for TestMemory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestMemory {
+    /// Creates an empty guest address space.
+    pub fn new() -> Self {
+        Self {
+            next_addr: 0x10000,
+            regions: Vec::new(),
+        }
+    }
+
+    /// Allocates a zero-filled writable region of `len` bytes and returns its
+    /// guest address.
+    pub fn alloc(&mut self, len: usize) -> u64 {
+        self.alloc_bytes(&vec![0u8; len])
+    }
+
+    /// Allocates a writable region initialized with `bytes` and returns its
+    /// guest address.
+    pub fn alloc_bytes(&mut self, bytes: &[u8]) -> u64 {
+        self.alloc_region(bytes, true)
+    }
+
+    /// Allocates a read-only region initialized with `bytes` and returns its
+    /// guest address. Writes to this region fail with `EFAULT`.
+    pub fn alloc_readonly(&mut self, bytes: &[u8]) -> u64 {
+        self.alloc_region(bytes, false)
+    }
+
+    fn alloc_region(&mut self, bytes: &[u8], writable: bool) -> u64 {
+        let base = self.next_addr;
+        let advance = (bytes.len() as u64).max(1).div_ceil(0x1000) * 0x1000 + 0x1000;
+        self.next_addr += advance;
+        self.regions.push(Region {
+            base,
+            data: bytes.to_vec(),
+            writable,
+        });
+        base
+    }
+
+    /// Reads `len` bytes from guest address `addr` for test assertions.
+    pub fn read_vec(&self, addr: u64, len: usize) -> Result<Vec<u8>, i64> {
+        let mut out = vec![0u8; len];
+        self.read(addr, &mut out)?;
+        Ok(out)
+    }
+
+    fn find_region(&self, addr: u64, len: usize) -> Result<(&Region, usize), i64> {
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        let end = addr.checked_add(len as u64).ok_or(EFAULT)?;
+        for r in &self.regions {
+            let r_end = r.base + r.data.len() as u64;
+            if addr >= r.base && end <= r_end {
+                let offset = (addr - r.base) as usize;
+                return Ok((r, offset));
+            }
+        }
+        Err(EFAULT)
+    }
+
+    fn find_region_mut(&mut self, addr: u64, len: usize) -> Result<(&mut Region, usize), i64> {
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        let end = addr.checked_add(len as u64).ok_or(EFAULT)?;
+        for r in &mut self.regions {
+            let r_end = r.base + r.data.len() as u64;
+            if addr >= r.base && end <= r_end {
+                let offset = (addr - r.base) as usize;
+                return Ok((r, offset));
+            }
+        }
+        Err(EFAULT)
+    }
+}
+
+impl UserMemory for TestMemory {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), i64> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let (region, offset) = self.find_region(addr, buf.len())?;
+        buf.copy_from_slice(&region.data[offset..offset + buf.len()]);
+        Ok(())
+    }
+
+    fn write(&mut self, addr: u64, buf: &[u8]) -> Result<(), i64> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let (region, offset) = self.find_region_mut(addr, buf.len())?;
+        if !region.writable {
+            return Err(EFAULT);
+        }
+        region.data[offset..offset + buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+}
