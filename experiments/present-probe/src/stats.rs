@@ -67,6 +67,33 @@ pub struct Summary {
     pub max_us: u64,
 }
 
+/// Verifies that a frame's `MTLCommandBuffer` completed without GPU errors.
+pub fn check_command_buffer_completion(
+    frame: u32,
+    completed: bool,
+    status_raw: isize,
+    error: Option<&str>,
+) -> Result<(), String> {
+    if completed && error.is_none() {
+        return Ok(());
+    }
+    let detail = error.unwrap_or("none");
+    Err(format!(
+        "MTLCommandBuffer failed on frame {frame}: status={status_raw}, error={detail}"
+    ))
+}
+
+/// Formats each per-frame sample with its 0-based frame index outside the
+/// timed loop.
+pub fn format_frame_samples_us(samples_us: &[u64]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (idx, us) in samples_us.iter().enumerate() {
+        let _ = writeln!(out, "  - frame {idx:03}: {us} us");
+    }
+    out
+}
+
 /// Computes min, median, p95, p99, and max over `samples_us`.
 pub fn summarize_us(samples_us: &[u64]) -> Summary {
     assert!(!samples_us.is_empty());
@@ -115,5 +142,30 @@ mod tests {
         assert_eq!(s.p95_us, 114);
         assert_eq!(s.p99_us, 119);
         assert_eq!(s.max_us, 120);
+    }
+
+    #[test]
+    fn command_buffer_status_checks_report_frame_and_error() {
+        assert_eq!(check_command_buffer_completion(42, true, 4, None), Ok(()));
+        let err_status = check_command_buffer_completion(17, false, 5, None).unwrap_err();
+        assert!(err_status.contains("frame 17"));
+        assert!(err_status.contains("status=5"));
+        let err_msg = check_command_buffer_completion(63, true, 4, Some("GPU Hang")).unwrap_err();
+        assert!(err_msg.contains("frame 63"));
+        assert!(err_msg.contains("GPU Hang"));
+    }
+
+    #[test]
+    fn frame_samples_format_all_indexed_entries() {
+        let out = format_frame_samples_us(&[100, 250, 375]);
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "  - frame 000: 100 us",
+                "  - frame 001: 250 us",
+                "  - frame 002: 375 us",
+            ]
+        );
     }
 }

@@ -17,16 +17,16 @@ use objc2_io_surface::{
     kIOSurfaceBytesPerRow, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
 };
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary,
-    MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource, MTLSize, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLGPUFamily, MTLLibrary, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource, MTLSize,
+    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::stats::{
-    BYTES_PER_PIXEL, BYTES_PER_ROW, FRAME_BYTES, HEIGHT, NUM_FRAMES, WIDTH, summarize_us,
-    verify_frame,
+    BYTES_PER_PIXEL, BYTES_PER_ROW, FRAME_BYTES, HEIGHT, NUM_FRAMES, WIDTH,
+    check_command_buffer_completion, format_frame_samples_us, summarize_us, verify_frame,
 };
 
 /// `kCVPixelFormatType_32BGRA` (`'BGRA'`).
@@ -286,6 +286,16 @@ pub fn run() {
             cmd.commit();
             cmd.waitUntilCompleted();
             let elapsed_us = t0.elapsed().as_micros() as u64;
+            let status = cmd.status();
+            let error = cmd.error().map(|e| e.localizedDescription().to_string());
+            if let Err(msg) = check_command_buffer_completion(
+                frame,
+                status == MTLCommandBufferStatus::Completed,
+                status.0 as isize,
+                error.as_deref(),
+            ) {
+                panic!("{msg}");
+            }
             times_us.push(elapsed_us);
 
             if verify_this {
@@ -324,4 +334,6 @@ pub fn run() {
         stats.p99_us as f64 / 1000.0,
         stats.max_us,
     );
+    println!("- **Per-frame timings ({NUM_FRAMES} frames)**:");
+    print!("{}", format_frame_samples_us(&times_us));
 }
