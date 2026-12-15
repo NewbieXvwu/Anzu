@@ -2209,7 +2209,7 @@ fn id_registers_match_advertised_features() {
     assert_eq!(mrs(0xD538_0400), 0x0001_0000_0011_0011); // id_aa64pfr0_el1
     assert_eq!(mrs(0xD538_0740), 1 << 32); // id_aa64mmfr2_el1: AT (LSE2)
     assert_eq!(mrs(0xD538_0000), 0x410F_D0C0); // midr_el1
-    assert_eq!(mrs(0xD538_0700), 0xFF00_0000); // id_aa64mmfr0_el1
+    assert_eq!(mrs(0xD538_0700), 0x1000_0000_FF00_0000); // id_aa64mmfr0_el1: ECV
     assert_eq!(mrs(0xD53B_00E0), 4); // dczid_el0: 64-byte DC ZVA
 }
 

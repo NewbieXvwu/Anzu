@@ -379,6 +379,9 @@ fn default_counter_is_deterministic() {
     assert_eq!(cpu.x()[0], 1);
     assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut sysregs), None);
     assert_eq!(cpu.x()[0], 2);
+    // The default CPU model has FEAT_ECV, so CNTVCTSS_EL0 shares the counter.
+    assert_eq!(cpu.step_insn(MRS_X2_CNTVCTSS, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[2], 3);
 }
 
 /// `CNTFRQ_EL0` and `CNTVCT_EL0` come from the handler's `CounterSource`,
@@ -522,6 +525,7 @@ fn exported_features_and_id_regs_agree() {
     assert!(INTERP_FEATURES.contains(Features::USCAT));
     assert!(INTERP_FEATURES.contains(Features::I8MM));
     assert!(INTERP_FEATURES.contains(Features::BF16));
+    assert!(INTERP_FEATURES.contains(Features::ECV));
 
     let mut sysregs = DefaultSysRegs::default();
     assert_eq!(sysregs.read(MIDR_EL1), Some(INTERP_ID_REGS.midr_el1));
@@ -541,6 +545,12 @@ fn exported_features_and_id_regs_agree() {
         sysregs.read(ID_AA64MMFR2_EL1),
         Some(INTERP_ID_REGS.id_aa64mmfr2_el1)
     );
+    // ECV (bits 63:60) = 1: CNTVCTSS_EL0.
+    assert_eq!(
+        sysregs.read(ID_AA64MMFR0_EL1),
+        Some(INTERP_ID_REGS.id_aa64mmfr0_el1)
+    );
+    assert_eq!(INTERP_ID_REGS.id_aa64mmfr0_el1 >> 60, 1);
 }
 
 struct BufMem {
