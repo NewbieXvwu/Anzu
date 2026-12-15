@@ -822,6 +822,10 @@ pub const IFA_F_MANAGETEMPADDR: u32 = 256;
 pub const IFA_F_NOPREFIXROUTE: u32 = 512;
 pub const IFA_F_MCAUTOJOIN: u32 = 1024;
 pub const IFA_F_STABLE_PRIVACY: u32 = 2048;
+pub const IFAPROT_UNSPEC: u32 = 0;
+pub const IFAPROT_KERNEL_LO: u32 = 1;
+pub const IFAPROT_KERNEL_RA: u32 = 2;
+pub const IFAPROT_KERNEL_LL: u32 = 3;
 pub const RTA_ALIGNTO: u32 = 4;
 pub const RTPROT_UNSPEC: u32 = 0;
 pub const RTPROT_REDIRECT: u32 = 1;
@@ -858,6 +862,21 @@ pub const RTM_F_TRAP: u32 = 32768;
 pub const RTM_F_OFFLOAD_FAILED: u32 = 536870912;
 pub const TCM_IFINDEX_MAGIC_BLOCK: u32 = 4294967295;
 pub const TCA_DUMP_FLAGS_TERSE: u32 = 1;
+pub const RTMGRP_LINK: u32 = 1;
+pub const RTMGRP_NOTIFY: u32 = 2;
+pub const RTMGRP_NEIGH: u32 = 4;
+pub const RTMGRP_TC: u32 = 8;
+pub const RTMGRP_IPV4_IFADDR: u32 = 16;
+pub const RTMGRP_IPV4_MROUTE: u32 = 32;
+pub const RTMGRP_IPV4_ROUTE: u32 = 64;
+pub const RTMGRP_IPV4_RULE: u32 = 128;
+pub const RTMGRP_IPV6_IFADDR: u32 = 256;
+pub const RTMGRP_IPV6_MROUTE: u32 = 512;
+pub const RTMGRP_IPV6_ROUTE: u32 = 1024;
+pub const RTMGRP_IPV6_IFINFO: u32 = 2048;
+pub const RTMGRP_DECnet_IFADDR: u32 = 4096;
+pub const RTMGRP_DECnet_ROUTE: u32 = 16384;
+pub const RTMGRP_IPV6_PREFIX: u32 = 131072;
 pub const TCA_FLAG_LARGE_DUMP_ON: u32 = 1;
 pub const TCA_ACT_FLAG_LARGE_DUMP_ON: u32 = 1;
 pub const TCA_ACT_FLAG_TERSE_DUMP: u32 = 2;
@@ -2856,6 +2875,171 @@ const _: () = {
     ["Offset of field: nlattr::nla_len"][::core::mem::offset_of!(nlattr, nla_len) - 0usize];
     ["Offset of field: nlattr::nla_type"][::core::mem::offset_of!(nlattr, nla_type) - 2usize];
 };
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct rtnl_link_stats {
+    pub rx_packets: __u32,
+    pub tx_packets: __u32,
+    pub rx_bytes: __u32,
+    pub tx_bytes: __u32,
+    pub rx_errors: __u32,
+    pub tx_errors: __u32,
+    pub rx_dropped: __u32,
+    pub tx_dropped: __u32,
+    pub multicast: __u32,
+    pub collisions: __u32,
+    pub rx_length_errors: __u32,
+    pub rx_over_errors: __u32,
+    pub rx_crc_errors: __u32,
+    pub rx_frame_errors: __u32,
+    pub rx_fifo_errors: __u32,
+    pub rx_missed_errors: __u32,
+    pub tx_aborted_errors: __u32,
+    pub tx_carrier_errors: __u32,
+    pub tx_fifo_errors: __u32,
+    pub tx_heartbeat_errors: __u32,
+    pub tx_window_errors: __u32,
+    pub rx_compressed: __u32,
+    pub tx_compressed: __u32,
+    pub rx_nohandler: __u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of rtnl_link_stats"][::core::mem::size_of::<rtnl_link_stats>() - 96usize];
+    ["Alignment of rtnl_link_stats"][::core::mem::align_of::<rtnl_link_stats>() - 4usize];
+    ["Offset of field: rtnl_link_stats::rx_packets"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_packets) - 0usize];
+    ["Offset of field: rtnl_link_stats::tx_packets"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_packets) - 4usize];
+    ["Offset of field: rtnl_link_stats::rx_bytes"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_bytes) - 8usize];
+    ["Offset of field: rtnl_link_stats::tx_bytes"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_bytes) - 12usize];
+    ["Offset of field: rtnl_link_stats::rx_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_errors) - 16usize];
+    ["Offset of field: rtnl_link_stats::tx_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_errors) - 20usize];
+    ["Offset of field: rtnl_link_stats::rx_dropped"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_dropped) - 24usize];
+    ["Offset of field: rtnl_link_stats::tx_dropped"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_dropped) - 28usize];
+    ["Offset of field: rtnl_link_stats::multicast"]
+        [::core::mem::offset_of!(rtnl_link_stats, multicast) - 32usize];
+    ["Offset of field: rtnl_link_stats::collisions"]
+        [::core::mem::offset_of!(rtnl_link_stats, collisions) - 36usize];
+    ["Offset of field: rtnl_link_stats::rx_length_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_length_errors) - 40usize];
+    ["Offset of field: rtnl_link_stats::rx_over_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_over_errors) - 44usize];
+    ["Offset of field: rtnl_link_stats::rx_crc_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_crc_errors) - 48usize];
+    ["Offset of field: rtnl_link_stats::rx_frame_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_frame_errors) - 52usize];
+    ["Offset of field: rtnl_link_stats::rx_fifo_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_fifo_errors) - 56usize];
+    ["Offset of field: rtnl_link_stats::rx_missed_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_missed_errors) - 60usize];
+    ["Offset of field: rtnl_link_stats::tx_aborted_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_aborted_errors) - 64usize];
+    ["Offset of field: rtnl_link_stats::tx_carrier_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_carrier_errors) - 68usize];
+    ["Offset of field: rtnl_link_stats::tx_fifo_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_fifo_errors) - 72usize];
+    ["Offset of field: rtnl_link_stats::tx_heartbeat_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_heartbeat_errors) - 76usize];
+    ["Offset of field: rtnl_link_stats::tx_window_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_window_errors) - 80usize];
+    ["Offset of field: rtnl_link_stats::rx_compressed"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_compressed) - 84usize];
+    ["Offset of field: rtnl_link_stats::tx_compressed"]
+        [::core::mem::offset_of!(rtnl_link_stats, tx_compressed) - 88usize];
+    ["Offset of field: rtnl_link_stats::rx_nohandler"]
+        [::core::mem::offset_of!(rtnl_link_stats, rx_nohandler) - 92usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct rtnl_link_stats64 {
+    pub rx_packets: __u64,
+    pub tx_packets: __u64,
+    pub rx_bytes: __u64,
+    pub tx_bytes: __u64,
+    pub rx_errors: __u64,
+    pub tx_errors: __u64,
+    pub rx_dropped: __u64,
+    pub tx_dropped: __u64,
+    pub multicast: __u64,
+    pub collisions: __u64,
+    pub rx_length_errors: __u64,
+    pub rx_over_errors: __u64,
+    pub rx_crc_errors: __u64,
+    pub rx_frame_errors: __u64,
+    pub rx_fifo_errors: __u64,
+    pub rx_missed_errors: __u64,
+    pub tx_aborted_errors: __u64,
+    pub tx_carrier_errors: __u64,
+    pub tx_fifo_errors: __u64,
+    pub tx_heartbeat_errors: __u64,
+    pub tx_window_errors: __u64,
+    pub rx_compressed: __u64,
+    pub tx_compressed: __u64,
+    pub rx_nohandler: __u64,
+    pub rx_otherhost_dropped: __u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of rtnl_link_stats64"][::core::mem::size_of::<rtnl_link_stats64>() - 200usize];
+    ["Alignment of rtnl_link_stats64"][::core::mem::align_of::<rtnl_link_stats64>() - 8usize];
+    ["Offset of field: rtnl_link_stats64::rx_packets"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_packets) - 0usize];
+    ["Offset of field: rtnl_link_stats64::tx_packets"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_packets) - 8usize];
+    ["Offset of field: rtnl_link_stats64::rx_bytes"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_bytes) - 16usize];
+    ["Offset of field: rtnl_link_stats64::tx_bytes"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_bytes) - 24usize];
+    ["Offset of field: rtnl_link_stats64::rx_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_errors) - 32usize];
+    ["Offset of field: rtnl_link_stats64::tx_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_errors) - 40usize];
+    ["Offset of field: rtnl_link_stats64::rx_dropped"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_dropped) - 48usize];
+    ["Offset of field: rtnl_link_stats64::tx_dropped"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_dropped) - 56usize];
+    ["Offset of field: rtnl_link_stats64::multicast"]
+        [::core::mem::offset_of!(rtnl_link_stats64, multicast) - 64usize];
+    ["Offset of field: rtnl_link_stats64::collisions"]
+        [::core::mem::offset_of!(rtnl_link_stats64, collisions) - 72usize];
+    ["Offset of field: rtnl_link_stats64::rx_length_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_length_errors) - 80usize];
+    ["Offset of field: rtnl_link_stats64::rx_over_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_over_errors) - 88usize];
+    ["Offset of field: rtnl_link_stats64::rx_crc_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_crc_errors) - 96usize];
+    ["Offset of field: rtnl_link_stats64::rx_frame_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_frame_errors) - 104usize];
+    ["Offset of field: rtnl_link_stats64::rx_fifo_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_fifo_errors) - 112usize];
+    ["Offset of field: rtnl_link_stats64::rx_missed_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_missed_errors) - 120usize];
+    ["Offset of field: rtnl_link_stats64::tx_aborted_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_aborted_errors) - 128usize];
+    ["Offset of field: rtnl_link_stats64::tx_carrier_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_carrier_errors) - 136usize];
+    ["Offset of field: rtnl_link_stats64::tx_fifo_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_fifo_errors) - 144usize];
+    ["Offset of field: rtnl_link_stats64::tx_heartbeat_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_heartbeat_errors) - 152usize];
+    ["Offset of field: rtnl_link_stats64::tx_window_errors"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_window_errors) - 160usize];
+    ["Offset of field: rtnl_link_stats64::rx_compressed"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_compressed) - 168usize];
+    ["Offset of field: rtnl_link_stats64::tx_compressed"]
+        [::core::mem::offset_of!(rtnl_link_stats64, tx_compressed) - 176usize];
+    ["Offset of field: rtnl_link_stats64::rx_nohandler"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_nohandler) - 184usize];
+    ["Offset of field: rtnl_link_stats64::rx_otherhost_dropped"]
+        [::core::mem::offset_of!(rtnl_link_stats64, rx_otherhost_dropped) - 192usize];
+};
 pub const IFLA_UNSPEC: _bindgen_ty_11 = 0;
 pub const IFLA_ADDRESS: _bindgen_ty_11 = 1;
 pub const IFLA_BROADCAST: _bindgen_ty_11 = 2;
@@ -3606,6 +3790,98 @@ pub const RTN_NAT: _bindgen_ty_72 = 10;
 pub const RTN_XRESOLVE: _bindgen_ty_72 = 11;
 pub const __RTN_MAX: _bindgen_ty_72 = 12;
 pub type _bindgen_ty_72 = ::core::ffi::c_uint;
+pub const RT_SCOPE_UNIVERSE: rt_scope_t = 0;
+pub const RT_SCOPE_SITE: rt_scope_t = 200;
+pub const RT_SCOPE_LINK: rt_scope_t = 253;
+pub const RT_SCOPE_HOST: rt_scope_t = 254;
+pub const RT_SCOPE_NOWHERE: rt_scope_t = 255;
+pub type rt_scope_t = ::core::ffi::c_uint;
+pub const RT_TABLE_UNSPEC: rt_class_t = 0;
+pub const RT_TABLE_COMPAT: rt_class_t = 252;
+pub const RT_TABLE_DEFAULT: rt_class_t = 253;
+pub const RT_TABLE_MAIN: rt_class_t = 254;
+pub const RT_TABLE_LOCAL: rt_class_t = 255;
+pub const RT_TABLE_MAX: rt_class_t = 4294967295;
+pub type rt_class_t = ::core::ffi::c_uint;
+pub const RTA_UNSPEC: rtattr_type_t = 0;
+pub const RTA_DST: rtattr_type_t = 1;
+pub const RTA_SRC: rtattr_type_t = 2;
+pub const RTA_IIF: rtattr_type_t = 3;
+pub const RTA_OIF: rtattr_type_t = 4;
+pub const RTA_GATEWAY: rtattr_type_t = 5;
+pub const RTA_PRIORITY: rtattr_type_t = 6;
+pub const RTA_PREFSRC: rtattr_type_t = 7;
+pub const RTA_METRICS: rtattr_type_t = 8;
+pub const RTA_MULTIPATH: rtattr_type_t = 9;
+pub const RTA_PROTOINFO: rtattr_type_t = 10;
+pub const RTA_FLOW: rtattr_type_t = 11;
+pub const RTA_CACHEINFO: rtattr_type_t = 12;
+pub const RTA_SESSION: rtattr_type_t = 13;
+pub const RTA_MP_ALGO: rtattr_type_t = 14;
+pub const RTA_TABLE: rtattr_type_t = 15;
+pub const RTA_MARK: rtattr_type_t = 16;
+pub const RTA_MFC_STATS: rtattr_type_t = 17;
+pub const RTA_VIA: rtattr_type_t = 18;
+pub const RTA_NEWDST: rtattr_type_t = 19;
+pub const RTA_PREF: rtattr_type_t = 20;
+pub const RTA_ENCAP_TYPE: rtattr_type_t = 21;
+pub const RTA_ENCAP: rtattr_type_t = 22;
+pub const RTA_EXPIRES: rtattr_type_t = 23;
+pub const RTA_PAD: rtattr_type_t = 24;
+pub const RTA_UID: rtattr_type_t = 25;
+pub const RTA_TTL_PROPAGATE: rtattr_type_t = 26;
+pub const RTA_IP_PROTO: rtattr_type_t = 27;
+pub const RTA_SPORT: rtattr_type_t = 28;
+pub const RTA_DPORT: rtattr_type_t = 29;
+pub const RTA_NH_ID: rtattr_type_t = 30;
+pub const RTA_FLOWLABEL: rtattr_type_t = 31;
+pub const __RTA_MAX: rtattr_type_t = 32;
+pub type rtattr_type_t = ::core::ffi::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct rta_cacheinfo {
+    pub rta_clntref: __u32,
+    pub rta_lastuse: __u32,
+    pub rta_expires: __s32,
+    pub rta_error: __u32,
+    pub rta_used: __u32,
+    pub rta_id: __u32,
+    pub rta_ts: __u32,
+    pub rta_tsage: __u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of rta_cacheinfo"][::core::mem::size_of::<rta_cacheinfo>() - 32usize];
+    ["Alignment of rta_cacheinfo"][::core::mem::align_of::<rta_cacheinfo>() - 4usize];
+    ["Offset of field: rta_cacheinfo::rta_clntref"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_clntref) - 0usize];
+    ["Offset of field: rta_cacheinfo::rta_lastuse"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_lastuse) - 4usize];
+    ["Offset of field: rta_cacheinfo::rta_expires"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_expires) - 8usize];
+    ["Offset of field: rta_cacheinfo::rta_error"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_error) - 12usize];
+    ["Offset of field: rta_cacheinfo::rta_used"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_used) - 16usize];
+    ["Offset of field: rta_cacheinfo::rta_id"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_id) - 20usize];
+    ["Offset of field: rta_cacheinfo::rta_ts"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_ts) - 24usize];
+    ["Offset of field: rta_cacheinfo::rta_tsage"]
+        [::core::mem::offset_of!(rta_cacheinfo, rta_tsage) - 28usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct rtgenmsg {
+    pub rtgen_family: ::core::ffi::c_uchar,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of rtgenmsg"][::core::mem::size_of::<rtgenmsg>() - 1usize];
+    ["Alignment of rtgenmsg"][::core::mem::align_of::<rtgenmsg>() - 1usize];
+    ["Offset of field: rtgenmsg::rtgen_family"]
+        [::core::mem::offset_of!(rtgenmsg, rtgen_family) - 0usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct ifinfomsg {
@@ -3651,6 +3927,48 @@ pub const TCA_DUMP_FLAGS: _bindgen_ty_75 = 15;
 pub const TCA_EXT_WARN_MSG: _bindgen_ty_75 = 16;
 pub const __TCA_MAX: _bindgen_ty_75 = 17;
 pub type _bindgen_ty_75 = ::core::ffi::c_uint;
+pub const RTNLGRP_NONE: rtnetlink_groups = 0;
+pub const RTNLGRP_LINK: rtnetlink_groups = 1;
+pub const RTNLGRP_NOTIFY: rtnetlink_groups = 2;
+pub const RTNLGRP_NEIGH: rtnetlink_groups = 3;
+pub const RTNLGRP_TC: rtnetlink_groups = 4;
+pub const RTNLGRP_IPV4_IFADDR: rtnetlink_groups = 5;
+pub const RTNLGRP_IPV4_MROUTE: rtnetlink_groups = 6;
+pub const RTNLGRP_IPV4_ROUTE: rtnetlink_groups = 7;
+pub const RTNLGRP_IPV4_RULE: rtnetlink_groups = 8;
+pub const RTNLGRP_IPV6_IFADDR: rtnetlink_groups = 9;
+pub const RTNLGRP_IPV6_MROUTE: rtnetlink_groups = 10;
+pub const RTNLGRP_IPV6_ROUTE: rtnetlink_groups = 11;
+pub const RTNLGRP_IPV6_IFINFO: rtnetlink_groups = 12;
+pub const RTNLGRP_DECnet_IFADDR: rtnetlink_groups = 13;
+pub const RTNLGRP_NOP2: rtnetlink_groups = 14;
+pub const RTNLGRP_DECnet_ROUTE: rtnetlink_groups = 15;
+pub const RTNLGRP_DECnet_RULE: rtnetlink_groups = 16;
+pub const RTNLGRP_NOP4: rtnetlink_groups = 17;
+pub const RTNLGRP_IPV6_PREFIX: rtnetlink_groups = 18;
+pub const RTNLGRP_IPV6_RULE: rtnetlink_groups = 19;
+pub const RTNLGRP_ND_USEROPT: rtnetlink_groups = 20;
+pub const RTNLGRP_PHONET_IFADDR: rtnetlink_groups = 21;
+pub const RTNLGRP_PHONET_ROUTE: rtnetlink_groups = 22;
+pub const RTNLGRP_DCB: rtnetlink_groups = 23;
+pub const RTNLGRP_IPV4_NETCONF: rtnetlink_groups = 24;
+pub const RTNLGRP_IPV6_NETCONF: rtnetlink_groups = 25;
+pub const RTNLGRP_MDB: rtnetlink_groups = 26;
+pub const RTNLGRP_MPLS_ROUTE: rtnetlink_groups = 27;
+pub const RTNLGRP_NSID: rtnetlink_groups = 28;
+pub const RTNLGRP_MPLS_NETCONF: rtnetlink_groups = 29;
+pub const RTNLGRP_IPV4_MROUTE_R: rtnetlink_groups = 30;
+pub const RTNLGRP_IPV6_MROUTE_R: rtnetlink_groups = 31;
+pub const RTNLGRP_NEXTHOP: rtnetlink_groups = 32;
+pub const RTNLGRP_BRVLAN: rtnetlink_groups = 33;
+pub const RTNLGRP_MCTP_IFADDR: rtnetlink_groups = 34;
+pub const RTNLGRP_TUNNEL: rtnetlink_groups = 35;
+pub const RTNLGRP_STATS: rtnetlink_groups = 36;
+pub const RTNLGRP_IPV4_MCADDR: rtnetlink_groups = 37;
+pub const RTNLGRP_IPV6_MCADDR: rtnetlink_groups = 38;
+pub const RTNLGRP_IPV6_ACADDR: rtnetlink_groups = 39;
+pub const __RTNLGRP_MAX: rtnetlink_groups = 40;
+pub type rtnetlink_groups = ::core::ffi::c_uint;
 pub const TCA_ROOT_UNSPEC: _bindgen_ty_77 = 0;
 pub const TCA_ROOT_TAB: _bindgen_ty_77 = 1;
 pub const TCA_ROOT_FLAGS: _bindgen_ty_77 = 2;
@@ -3679,6 +3997,18 @@ pub const IFF_LOWER_UP: net_device_flags = 65536;
 pub const IFF_DORMANT: net_device_flags = 131072;
 pub const IFF_ECHO: net_device_flags = 262144;
 pub type net_device_flags = ::core::ffi::c_uint;
+pub const IF_OPER_UNKNOWN: _bindgen_ty_78 = 0;
+pub const IF_OPER_NOTPRESENT: _bindgen_ty_78 = 1;
+pub const IF_OPER_DOWN: _bindgen_ty_78 = 2;
+pub const IF_OPER_LOWERLAYERDOWN: _bindgen_ty_78 = 3;
+pub const IF_OPER_TESTING: _bindgen_ty_78 = 4;
+pub const IF_OPER_DORMANT: _bindgen_ty_78 = 5;
+pub const IF_OPER_UP: _bindgen_ty_78 = 6;
+pub type _bindgen_ty_78 = ::core::ffi::c_uint;
+pub const IF_LINK_MODE_DEFAULT: _bindgen_ty_79 = 0;
+pub const IF_LINK_MODE_DORMANT: _bindgen_ty_79 = 1;
+pub const IF_LINK_MODE_TESTING: _bindgen_ty_79 = 2;
+pub type _bindgen_ty_79 = ::core::ffi::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct mount_attr {
