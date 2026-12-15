@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Runs the image's dalvikvm64 or app_process64 on a guest root made by
 # mini-root.sh and art-root.py, with DEX's Hello (or --app-process MAIN)
-# class, the switch interpreter and no boot image, and checks what it prints.
-#   tests/guest/check-art.sh [--libs DIR] [--app-process MAIN] [--anzu BIN] ANZU DEX ROOT
-#   tests/guest/check-art.sh [--libs DIR] [--app-process MAIN] [--anzu BIN] --native DEX ROOT
+# class, the switch interpreter and no boot image (or --image DIR), and checks
+# what it prints.
+#   tests/guest/check-art.sh [--libs DIR] [--image DIR] [--app-process MAIN] [--anzu BIN] ANZU DEX ROOT
+#   tests/guest/check-art.sh [--libs DIR] [--image DIR] [--app-process MAIN] [--anzu BIN] --native DEX ROOT
 # --libs copies DIR's libraries over the ART APEX's own, as for the bionic
 # build of art/bionic. --app-process runs /system/bin/app_process64 /system/bin
 # MAIN with BOOTCLASSPATH from bootclasspath.pb and VM options via
@@ -14,12 +15,19 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 libs_dir=
+boot_dir=
+image=/data/none/boot.art
 app_process=
 anzu_bin=
 while [ $# -gt 0 ]; do
     case "$1" in
         --libs)
             libs_dir=$(cd "$2" && pwd)
+            shift 2
+            ;;
+        --image)
+            boot_dir=$(cd "$2" && pwd)
+            image=/data/boot/boot.art
             shift 2
             ;;
         --app-process)
@@ -54,6 +62,12 @@ fi
 dex=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 root=$(cd "$3" && pwd)
 dir=$(dirname "$dex")
+if [ -n "$boot_dir" ]; then
+    mkdir -p "$root/data/boot/arm64"
+    for ext in art oat vdex; do
+        cp "$boot_dir/boot.$ext" "$root/data/boot/arm64/"
+    done
+fi
 dex_name=$(basename "$dex")
 cp "$dex" "$root/data/local/tmp/$dex_name"
 if [ -n "$libs_dir" ]; then
@@ -114,13 +128,12 @@ else
     jars=$a/core-oj.jar:$a/core-libart.jar:$a/okhttp.jar:$a/bouncycastle.jar:$a/apache-xml.jar
     jars=$jars:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar
     script="$script; exec /apex/com.android.art/bin/dalvikvm64 -Xbootclasspath:$jars"
-    script="$script -Ximage:/data/none/boot.art -Xnoimage-dex2oat -Xint -Xusejit:false"
+    script="$script -Ximage:$image -Xnoimage-dex2oat -Xint -Xusejit:false"
     script="$script -Xms16m -Xmx128m -cp /data/local/tmp/$dex_name Hello"
     out_prefix=$dir/art
     bin_name=dalvikvm64
     expected="Hello from ART on Linux: 2 3 5 7 11 13 17 19 23 29"
 fi
-
 status=0
 if [ -n "$anzu" ]; then
     out=$dir/art-translated
@@ -167,5 +180,9 @@ if [ -n "$anzu" ]; then
 elif [ -f "$out_prefix.strace" ]; then
     echo "system calls: $(wc -l < "$out_prefix.strace")"
     tail -n 60 "$out_prefix.strace"
+fi
+if [ -z "$app_process" ] && [ -n "$boot_dir" ] && grep -Eq 'Attempting to fall back to imageless|Could not create image space' "$out_prefix.err"; then
+    echo "ART rejected $image" >&2
+    exit 1
 fi
 [ "$status" = 0 ] && [ "$(cat "$out_prefix.out")" = "$expected" ]

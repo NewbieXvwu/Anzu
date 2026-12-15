@@ -3,10 +3,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -48,7 +50,30 @@ int main(void) {
     check("getcwd output", FAULT(syscall(SYS_getcwd, bad, 4096)));
     check("fstatfs output", FAULT(syscall(SYS_fstatfs, fd, bad)));
     check("pipe2 output", FAULT(syscall(SYS_pipe2, bad, 0)));
+    struct stat cwd, st;
+    struct statx sx;
+    if (syscall(SYS_newfstatat, AT_FDCWD, ".", &cwd, 0)) return 2;
+    check("newfstatat cwd empty", syscall(SYS_newfstatat, AT_FDCWD, "", &st, AT_EMPTY_PATH) == 0 &&
+          st.st_ino == cwd.st_ino);
+    check("statx cwd empty", syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, STATX_INO, &sx) == 0 &&
+          sx.stx_ino == cwd.st_ino);
+    check("newfstatat fd empty", syscall(SYS_newfstatat, fd, "", &st, AT_EMPTY_PATH) == 0 &&
+          st.st_ino == cwd.st_ino);
+    check("statx fd empty", syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_INO, &sx) == 0 &&
+          sx.stx_ino == cwd.st_ino);
+    check("newfstatat missing empty flag", syscall(SYS_newfstatat, AT_FDCWD, "", &st, 0) == -1 &&
+          errno == ENOENT);
+    check("statx missing empty flag", syscall(SYS_statx, AT_FDCWD, "", 0, STATX_INO, &sx) == -1 &&
+          errno == ENOENT);
+    check("newfstatat bad flags", syscall(SYS_newfstatat, AT_FDCWD, ".", &st, 0x400000) == -1 &&
+          errno == EINVAL);
+    check("statx conflicting sync flags", syscall(SYS_statx, fd, ".", 0x6000, STATX_INO, &sx) == -1 &&
+          errno == EINVAL);
     close(fd);
+    check("newfstatat closed fd", syscall(SYS_newfstatat, fd, "", &st, AT_EMPTY_PATH) == -1 &&
+          errno == EBADF);
+    check("statx closed fd", syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_INO, &sx) == -1 &&
+          errno == EBADF);
     fd = open("efault.tmp", O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) return 2;
     if (unlink("efault.tmp")) return 2;
