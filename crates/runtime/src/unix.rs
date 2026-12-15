@@ -33,7 +33,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anzu_abi::errno::{
@@ -321,7 +321,12 @@ struct InflightFile<F: UnixFile> {
 impl<F: UnixFile> InflightFile<F> {
     fn new(file: F) -> Self {
         if let Some(sock) = file.as_unix_socket() {
+            let bucket = gc_bucket::<F>();
+            bucket.inflight_mutating.fetch_add(1, Ordering::SeqCst);
+            bucket.inflight_seq.fetch_add(1, Ordering::SeqCst);
             sock.inner.inflight.fetch_add(1, Ordering::SeqCst);
+            bucket.inflight_seq.fetch_add(1, Ordering::SeqCst);
+            bucket.inflight_mutating.fetch_sub(1, Ordering::SeqCst);
             register_inflight(sock);
         }
         Self { file: Some(file) }
@@ -334,7 +339,12 @@ impl<F: UnixFile> InflightFile<F> {
     fn into_inner(mut self) -> F {
         let f = self.file.take().unwrap();
         if let Some(sock) = f.as_unix_socket() {
+            let bucket = gc_bucket::<F>();
+            bucket.inflight_mutating.fetch_add(1, Ordering::SeqCst);
+            bucket.inflight_seq.fetch_add(1, Ordering::SeqCst);
             sock.inner.inflight.fetch_sub(1, Ordering::SeqCst);
+            bucket.inflight_seq.fetch_add(1, Ordering::SeqCst);
+            bucket.inflight_mutating.fetch_sub(1, Ordering::SeqCst);
         }
         f
     }
@@ -344,9 +354,20 @@ impl<F: UnixFile> Drop for InflightFile<F> {
     fn drop(&mut self) {
         if let Some(f) = self.file.take() {
             if let Some(sock) = f.as_unix_socket() {
-                sock.inner.inflight.fetch_sub(1, Ordering::SeqCst);
+                let bucket = gc_bucket::<F>();
+                let inner = Arc::clone(&sock.inner);
+                bucket.inflight_dropping.fetch_add(1, Ordering::SeqCst);
+                bucket.inflight_seq.fetch_add(1, Ordering::SeqCst);
+                inner.inflight.fetch_sub(1, Ordering::SeqCst);
+                drop(f);
+                bucket.inflight_seq.fetch_add(1, Ordering::SeqCst);
+                bucket.inflight_dropping.fetch_sub(1, Ordering::SeqCst);
+                if bucket.gc_retry.swap(false, Ordering::SeqCst) {
+                    collect_garbage::<F>();
+                }
+            } else {
+                drop(f);
             }
-            drop(f);
         }
     }
 }
@@ -359,6 +380,19 @@ struct GcState {
 struct InflightBucket<F: UnixFile> {
     entries: Mutex<HashMap<PollableId, Weak<UnixSocket<F>>>>,
     gc_state: Mutex<GcState>,
+    /// Monotonic counter bumped before and after every `InflightFile`
+    /// creation, dequeue (`into_inner`), and drop so a GC pass can detect
+    /// concurrent inflight count / `Arc::strong_count` transitions.
+    inflight_seq: AtomicU64,
+    /// Number of short atomic `InflightFile::new` / `into_inner` updates in
+    /// progress.
+    inflight_mutating: AtomicUsize,
+    /// Number of `InflightFile::drop` transitions in progress (which drop the
+    /// carried `F` and may re-enter `collect_garbage`).
+    inflight_dropping: AtomicUsize,
+    /// Set when a GC pass defers because an `InflightFile::drop` is active,
+    /// asking the finishing drop to trigger a follow-up pass.
+    gc_retry: AtomicBool,
 }
 
 impl<F: UnixFile> InflightBucket<F> {
@@ -369,6 +403,10 @@ impl<F: UnixFile> InflightBucket<F> {
                 running: false,
                 pending: false,
             }),
+            inflight_seq: AtomicU64::new(0),
+            inflight_mutating: AtomicUsize::new(0),
+            inflight_dropping: AtomicUsize::new(0),
+            gc_retry: AtomicBool::new(false),
         }
     }
 }
@@ -428,7 +466,12 @@ pub fn collect_garbage<F: UnixFile>() -> usize {
 
     let mut total_collected = 0usize;
     loop {
-        total_collected += run_gc_pass(&bucket);
+        let (collected, retry) = run_gc_pass(&bucket);
+        total_collected += collected;
+        if retry {
+            std::thread::yield_now();
+            continue;
+        }
 
         let mut st = bucket.gc_state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.pending {
@@ -440,7 +483,45 @@ pub fn collect_garbage<F: UnixFile>() -> usize {
     }
 }
 
-fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
+#[cfg(test)]
+type GcClassifyHook = Box<dyn FnMut(PollableId)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static GC_CLASSIFY_HOOK: std::cell::RefCell<Option<GcClassifyHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_gc_classify_hook(id: PollableId) {
+    let hook = GC_CLASSIFY_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f(id);
+    }
+}
+
+fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> (usize, bool) {
+    // Wait out any brief `InflightFile::new`/`into_inner` atomic transition,
+    // and defer to the finishing `InflightFile::drop` when one is active (which
+    // may be running on this very thread via a reentrant `Drop` impl).
+    let seq_start = loop {
+        if bucket.inflight_dropping.load(Ordering::SeqCst) != 0 {
+            bucket.gc_retry.store(true, Ordering::SeqCst);
+            if bucket.inflight_dropping.load(Ordering::SeqCst) != 0 {
+                return (0, false);
+            }
+            bucket.gc_retry.store(false, Ordering::SeqCst);
+        }
+        let s = bucket.inflight_seq.load(Ordering::SeqCst);
+        if bucket.inflight_mutating.load(Ordering::SeqCst) == 0
+            && bucket.inflight_dropping.load(Ordering::SeqCst) == 0
+            && bucket.inflight_seq.load(Ordering::SeqCst) == s
+        {
+            break s;
+        }
+        std::hint::spin_loop();
+    };
+
     // Snapshot all tracked inflight sockets without calling `Weak::upgrade`
     // while holding `bucket.entries`, so dropping a temporary `Arc` can never
     // re-enter `close()` with `bucket.entries` locked.
@@ -448,7 +529,7 @@ fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
         let mut entries = bucket.entries.lock().unwrap();
         entries.retain(|_, w| w.strong_count() > 0);
         if entries.is_empty() {
-            return 0;
+            return (0, false);
         }
         entries
             .iter()
@@ -458,7 +539,9 @@ fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
 
     // Upgrade each tracked socket and classify external roots. Because GC
     // passes on `bucket` are serialized, no other pass holds temporary strong
-    // references to these sockets.
+    // references to these sockets. Revalidating `inflight_seq` after BFS
+    // ensures no concurrent `InflightFile` creation, dequeue, or drop could
+    // tear `(inflight, strong_count)` or move a right out of a reachable queue.
     let mut all_live: HashMap<PollableId, Arc<UnixSocket<F>>> = HashMap::new();
     let mut zero_inflight: Vec<(PollableId, Arc<UnixSocket<F>>)> = Vec::new();
     let mut reachable: HashSet<PollableId> = HashSet::new();
@@ -473,10 +556,8 @@ fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
             zero_inflight.push((*id, arc));
             continue;
         }
-        // `arc` itself contributes +1 to `strong_count`. Reading `inflight`
-        // before `Arc::strong_count` is conservative against a concurrent
-        // `InflightFile::new` (which already holds an `Arc` before bumping
-        // `inflight`).
+        #[cfg(test)]
+        run_gc_classify_hook(*id);
         let other_strong = Arc::strong_count(&arc).saturating_sub(1);
         if other_strong > inflight {
             reachable.insert(*id);
@@ -485,10 +566,6 @@ fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
         all_live.insert(*id, arc);
     }
 
-    // Also inspect any tracked socket whose peer is externally alive and could
-    // not be drained? No: a peer can only send to a socket, never receive from
-    // its recv_q. Only handles to the socket itself (or sockets whose recv_q
-    // contains a handle to it) can ever dequeue its messages.
     // BFS from all external roots through queued SCM_RIGHTS sockets.
     while let Some(id) = queue.pop_front() {
         let Some(sock) = all_live.get(&id) else {
@@ -505,6 +582,24 @@ fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
                 }
             }
         }
+    }
+
+    // Revalidate that no inflight handle was created, dequeued, or dropped
+    // during classification and traversal before draining any receive queue.
+    if bucket.inflight_mutating.load(Ordering::SeqCst) != 0
+        || bucket.inflight_dropping.load(Ordering::SeqCst) != 0
+        || bucket.inflight_seq.load(Ordering::SeqCst) != seq_start
+    {
+        drop(all_live);
+        drop(zero_inflight);
+        if bucket.inflight_dropping.load(Ordering::SeqCst) != 0 {
+            bucket.gc_retry.store(true, Ordering::SeqCst);
+            if bucket.inflight_dropping.load(Ordering::SeqCst) != 0 {
+                return (0, false);
+            }
+            bucket.gc_retry.store(false, Ordering::SeqCst);
+        }
+        return (0, true);
     }
 
     // Drain recv_q of every unreachable tracked socket to break the cycle.
@@ -540,7 +635,7 @@ fn run_gc_pass<F: UnixFile>(bucket: &InflightBucket<F>) -> usize {
     }
     drop(zero_inflight);
 
-    collected
+    (collected, false)
 }
 
 /// Error returned by `send` / `sendto` / `sendmsg`.
@@ -3207,6 +3302,7 @@ mod tests {
     #[derive(Clone)]
     enum TestFile {
         Regular(Arc<DropTag>),
+        #[expect(dead_code)]
         Socket(Arc<UnixSocket<TestFile>>),
     }
 
@@ -3862,8 +3958,96 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_inflight_drop_between_reads_preserves_live_payload() {
+        use std::sync::Barrier;
+
+        #[derive(Clone)]
+        enum InterleaveFile {
+            Socket(Arc<UnixSocket<InterleaveFile>>),
+        }
+
+        impl UnixFile for InterleaveFile {
+            fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+                let Self::Socket(s) = self;
+                Some(s)
+            }
+        }
+
+        let caller = CallerCreds::new(77, 0, 0);
+        // `live_rx` holds a live external handle and a queued payload, plus one
+        // in-flight reference sitting in `carrier_rx`'s receive queue.
+        let (live_rx, live_tx, _) =
+            UnixSocket::<InterleaveFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        live_tx.send(b"precious", 0, None).unwrap();
+
+        let (carrier_rx, carrier_tx, _) =
+            UnixSocket::<InterleaveFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let mut rights = [Some(InterleaveFile::Socket(Arc::clone(&live_rx)))];
+        carrier_tx
+            .sendmsg(
+                b"carry",
+                &encode_rights(&[0]),
+                0,
+                None,
+                &caller,
+                |_| rights[0].take().ok_or(EBADF),
+                None,
+            )
+            .unwrap();
+        drop(carrier_tx);
+
+        let start_drop = Arc::new(Barrier::new(2));
+        let drop_done = Arc::new(Barrier::new(2));
+        let start_drop_t = Arc::clone(&start_drop);
+        let drop_done_t = Arc::clone(&drop_done);
+        let dropper = std::thread::spawn(move || {
+            start_drop_t.wait();
+            drop(carrier_rx);
+            drop_done_t.wait();
+        });
+
+        let target_id = live_rx.inner.id;
+        let triggered = Arc::new(AtomicBool::new(false));
+        let triggered_hook = Arc::clone(&triggered);
+        GC_CLASSIFY_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |id| {
+                assert_eq!(id, target_id);
+                triggered_hook.store(true, Ordering::SeqCst);
+                start_drop.wait();
+                drop_done.wait();
+            }));
+        });
+
+        let drained = collect_garbage::<InterleaveFile>();
+        dropper.join().unwrap();
+        assert!(triggered.load(Ordering::SeqCst));
+        assert_eq!(drained, 0);
+
+        let mut buf = [0u8; 16];
+        let res = live_rx.recv(&mut buf, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(&buf[..res.len], b"precious");
+        drop(live_tx);
+        drop(live_rx);
+    }
+
+    #[test]
     fn concurrent_cycle_drops_collect_every_socket() {
         use std::sync::Barrier;
+
+        #[derive(Clone)]
+        enum StressFile {
+            Regular(#[expect(dead_code)] Arc<DropTag>),
+            Socket(Arc<UnixSocket<StressFile>>),
+        }
+
+        impl UnixFile for StressFile {
+            fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+                match self {
+                    Self::Socket(s) => Some(s),
+                    Self::Regular(_) => None,
+                }
+            }
+        }
 
         const THREADS: usize = 8;
         const ROUNDS: usize = 32;
@@ -3873,13 +4057,13 @@ mod tests {
         // never falsely drain live sockets.
         let caller = CallerCreds::new(42, 0, 0);
         let (live_rx, live_tx, _) =
-            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+            UnixSocket::<StressFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
         let (carried, carried_peer, _) =
-            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+            UnixSocket::<StressFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
         let live_drops = Arc::new(AtomicUsize::new(0));
         let mut live_send = [
-            Some(TestFile::Socket(Arc::clone(&carried))),
-            Some(TestFile::Regular(Arc::new(DropTag {
+            Some(StressFile::Socket(Arc::clone(&carried))),
+            Some(StressFile::Regular(Arc::new(DropTag {
                 id: 99,
                 drops: Arc::clone(&live_drops),
             }))),
@@ -3906,18 +4090,18 @@ mod tests {
             let total_drops = Arc::clone(&total_drops);
             handles.push(std::thread::spawn(move || {
                 let caller = CallerCreds::new(100 + tid as i32, 0, 0);
-                let mut weaks: Vec<Weak<UnixSocket<TestFile>>> = Vec::new();
+                let mut weaks: Vec<Weak<UnixSocket<StressFile>>> = Vec::new();
                 for round in 0..ROUNDS {
                     if round % 2 == 0 {
                         // Self-sent cycle broken automatically by `drop(b)`.
                         let (a, b, _) =
-                            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+                            UnixSocket::<StressFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
                         weaks.push(Arc::downgrade(&a));
-                        let tag = TestFile::Regular(Arc::new(DropTag {
+                        let tag = StressFile::Regular(Arc::new(DropTag {
                             id: round as u32,
                             drops: Arc::clone(&total_drops),
                         }));
-                        let mut files = [Some(TestFile::Socket(Arc::clone(&a))), Some(tag)];
+                        let mut files = [Some(StressFile::Socket(Arc::clone(&a))), Some(tag)];
                         b.sendmsg(
                             b"self",
                             &encode_rights(&[0, 1]),
@@ -3936,16 +4120,16 @@ mod tests {
                         // Two-socket cycle broken by dropping a peer after both
                         // cycle members drop, exercising concurrent `collect_garbage`.
                         let (p1, q1, _) =
-                            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+                            UnixSocket::<StressFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
                         let (p2, q2, _) =
-                            UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+                            UnixSocket::<StressFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
                         weaks.push(Arc::downgrade(&p1));
                         weaks.push(Arc::downgrade(&p2));
-                        let tag = TestFile::Regular(Arc::new(DropTag {
+                        let tag = StressFile::Regular(Arc::new(DropTag {
                             id: round as u32,
                             drops: Arc::clone(&total_drops),
                         }));
-                        let mut f1 = [Some(TestFile::Socket(Arc::clone(&p2))), Some(tag)];
+                        let mut f1 = [Some(StressFile::Socket(Arc::clone(&p2))), Some(tag)];
                         q1.sendmsg(
                             b"1",
                             &encode_rights(&[0, 1]),
@@ -3956,7 +4140,7 @@ mod tests {
                             None,
                         )
                         .unwrap();
-                        let mut f2 = [Some(TestFile::Socket(Arc::clone(&p1)))];
+                        let mut f2 = [Some(StressFile::Socket(Arc::clone(&p1)))];
                         q2.sendmsg(
                             b"2",
                             &encode_rights(&[0]),
