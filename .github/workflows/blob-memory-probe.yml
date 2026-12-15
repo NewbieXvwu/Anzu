@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Runs experiments/blob-memory-probe on both GitHub's macos-26 runner and the
+# self-hosted Apple Silicon runner (same-repository pull requests only, per
+# docs/ci.md), uploading both Markdown reports as artifacts and step summaries.
+
+name: blob memory probe
+
+on:
+  pull_request:
+    paths:
+      - experiments/blob-memory-probe/**
+      - .github/workflows/blob-memory-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  github:
+    name: blob-memory-probe (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint and test
+        run: |
+          cargo clippy -p anzu-blob-memory-probe --all-targets -- -D warnings
+          cargo test -p anzu-blob-memory-probe
+      - name: Build
+        run: cargo build --release -p anzu-blob-memory-probe
+      - name: Probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/blob-memory-probe | tee blob-memory-probe-macos-26.md
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blob-memory-probe-macos-26
+          path: blob-memory-probe-macos-26.md
+          if-no-files-found: warn
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f blob-memory-probe-macos-26.md ]; then
+            cat blob-memory-probe-macos-26.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  self-hosted:
+    name: blob-memory-probe (anzu-mac)
+    if: >-
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      vars.ANZU_MAC_RUNNER != 'github'
+    runs-on: [self-hosted, macOS, ARM64, anzu-mac]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: ./.github/actions/rust-target
+      - name: Lint and test
+        run: |
+          cargo clippy -p anzu-blob-memory-probe --all-targets -- -D warnings
+          cargo test -p anzu-blob-memory-probe
+      - name: Build
+        run: cargo build --release -p anzu-blob-memory-probe
+      - name: Probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/blob-memory-probe | tee blob-memory-probe-anzu-mac.md
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blob-memory-probe-anzu-mac
+          path: blob-memory-probe-anzu-mac.md
+          if-no-files-found: warn
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f blob-memory-probe-anzu-mac.md ]; then
+            cat blob-memory-probe-anzu-mac.md >> "$GITHUB_STEP_SUMMARY"
+          fi
