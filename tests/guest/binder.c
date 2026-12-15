@@ -6,6 +6,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/android/binder.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -74,6 +77,67 @@ static int has(const struct got *g, uint32_t cmd) {
     return 0;
 }
 
+// A blocking BINDER_WRITE_READ that a signal interrupts: the commands
+// written before are consumed, nothing is read, and the call fails with
+// EINTR even under SA_RESTART, since the driver's binder_wait_for_work
+// (drivers/android/binder.c) returns -EINTR, which is never restarted.
+// The sender repeats its signal until the call ends, so a signal that
+// lands before the wait begins is no matter; a call that restarts ends
+// the program after two seconds.
+static pthread_t reader;
+static atomic_int read_done;
+static volatile sig_atomic_t signals;
+
+static void on_signal(int sig) {
+    (void)sig;
+    signals++;
+}
+
+static void *signal_reader(void *arg) {
+    usleep((uintptr_t)arg);
+    for (int i = 0; i < 100 && !read_done; i++) {
+        pthread_kill(reader, SIGUSR1);
+        usleep(20000);
+    }
+    if (read_done) return NULL;
+    puts("blocking read restarted: FAIL");
+    fflush(stdout);
+    _exit(1);
+}
+
+static void interrupted_reads(int restart) {
+    struct sigaction sa = {.sa_handler = on_signal, .sa_flags = restart ? SA_RESTART : 0};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+    reader = pthread_self();
+    int fd = open("/dev/binder", O_RDWR | O_CLOEXEC);
+    int ok = fd >= 0 && mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, fd, 0) != MAP_FAILED;
+    static const uintptr_t delays[] = {0, 100, 1000, 5000, 20000};
+    for (int i = 0; ok && i < 5; i++) {
+        uint32_t enter = BC_ENTER_LOOPER;
+        uint8_t rbuf[512];
+        struct binder_write_read bwr = {
+            .write_size = sizeof enter,
+            .write_buffer = (binder_uintptr_t)&enter,
+            .read_size = sizeof rbuf,
+            .read_buffer = (binder_uintptr_t)rbuf,
+        };
+        pthread_t sender;
+        read_done = 0;
+        signals = 0;
+        if (pthread_create(&sender, NULL, signal_reader, (void *)delays[i])) ok = 0;
+        int r = ioctl(fd, BINDER_WRITE_READ, &bwr);
+        int err = errno;
+        read_done = 1;
+        pthread_join(sender, NULL);
+        ok &= r == -1 && err == EINTR && signals >= 1 && bwr.write_consumed == sizeof enter &&
+              bwr.read_consumed == 0;
+    }
+    if (fd >= 0) close(fd);
+    signal(SIGUSR1, SIG_DFL);
+    check(restart ? "read interrupted under SA_RESTART" : "read interrupted", ok);
+}
+
 static int open_binder(void) {
     int fd = open("/dev/binder", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
@@ -102,6 +166,8 @@ int main(void) {
     uint32_t enter = BC_ENTER_LOOPER;
     struct got g;
     check("nothing to read", talk(sm, &enter, 4, &g) < 0 && errno == EAGAIN);
+    interrupted_reads(0);
+    interrupted_reads(1);
 
     int client = open_binder();
     check("second process", client >= 0);
