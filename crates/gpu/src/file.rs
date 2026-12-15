@@ -635,6 +635,13 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// `drm_mode_create_dumb_ioctl`; `drivers/gpu/drm/virtio/virtgpu_gem.c`,
     /// `virtio_gpu_mode_dumb_create`).
     fn ioctl_mode_create_dumb(&mut self, kbuf: &mut [u8]) -> Result<(), i64> {
+        // Linux v6.12 `drivers/gpu/drm/drm_dumb_buffers.c::drm_mode_create_dumb`:
+        // drivers without modeset/dumb_create return `-ENOSYS` before zeroing
+        // outputs or validating dimensions.
+        if !self.device.lock().unwrap().backend.features().has_modeset {
+            return Err(ENOSYS);
+        }
+
         // Layout of `struct drm_mode_create_dumb` (32 bytes):
         //   0..4:   height (u32)
         //   4..8:   width (u32)
@@ -711,6 +718,12 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// `drm_mode_mmap_dumb_ioctl`; `drivers/gpu/drm/drm_gem.c`,
     /// `drm_gem_dumb_map_offset`).
     fn ioctl_mode_map_dumb(&self, kbuf: &mut [u8]) -> Result<(), i64> {
+        // Linux v6.12 `drivers/gpu/drm/drm_dumb_buffers.c::drm_mode_mmap_dumb_ioctl`:
+        // return `-ENOSYS` before looking up `handle` when dumb buffers are unsupported.
+        if !self.device.lock().unwrap().backend.features().has_modeset {
+            return Err(ENOSYS);
+        }
+
         // Layout of `struct drm_mode_map_dumb` (16 bytes):
         //   0..4:  handle (u32)
         //   4..8:  pad (u32)
@@ -725,6 +738,12 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// `DRM_IOCTL_MODE_DESTROY_DUMB` (`drivers/gpu/drm/drm_dumb_buffers.c`,
     /// `drm_mode_destroy_dumb_ioctl` -> `drm_gem_handle_delete`).
     fn ioctl_mode_destroy_dumb(&mut self, kbuf: &[u8]) -> Result<(), i64> {
+        // Linux v6.12 `drivers/gpu/drm/drm_dumb_buffers.c::drm_mode_destroy_dumb`:
+        // return `-ENOSYS` before closing `handle` when dumb buffers are unsupported.
+        if !self.device.lock().unwrap().backend.features().has_modeset {
+            return Err(ENOSYS);
+        }
+
         // Layout of `struct drm_mode_destroy_dumb` (4 bytes):
         //   0..4: handle (u32)
         let handle = read_u32(kbuf, 0);
