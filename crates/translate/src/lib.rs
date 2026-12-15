@@ -706,6 +706,13 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
         segments: Vec::new(),
     };
     for l in loads {
+        // A PT_LOAD with p_filesz == 0 is pure BSS: it has no file bytes, so
+        // its p_offset may lie past EOF and the segment needs only zero fill
+        // (Linux load_elf_binary maps only p_filesz bytes and zeroes the rest).
+        if l.filesz == 0 {
+            guest.segments.push((l, Vec::new()));
+            continue;
+        }
         let start = page_down(l.offset) as usize;
         let end = (l.offset + l.filesz) as usize;
         let bytes = data
@@ -1002,6 +1009,11 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
     }
     let mut elf_out = data.to_vec();
     for (l, bytes) in &guest_loads {
+        // Pure BSS loads have no file bytes; skip them so the original file
+        // length is kept until the stubs are appended at `stubs_off`.
+        if bytes.is_empty() {
+            continue;
+        }
         let start = page_down(l.offset) as usize;
         elf_out[start..start + bytes.len()].copy_from_slice(bytes);
     }
@@ -1818,5 +1830,123 @@ mod tests {
             let len = (ph.p_filesz(e) as usize).min(seg_bytes.len());
             assert_eq!(&t.elf[off..off + len], &seg_bytes[..len], "{}", seg.name);
         }
+    }
+
+    /// A pure BSS load (`p_filesz == 0`) at an aligned offset past EOF needs
+    /// only zero fill: translation succeeds, the image reserves a zero-filled
+    /// page, and the original file is preserved before the stubs are appended.
+    #[test]
+    fn audit_bss() {
+        let mut f = exec_with_code(&CODE);
+        let original_len = f.len();
+        f[56] = 2;
+        let mut h = Vec::new();
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: elf::PF_R.0 | elf::PF_W.0,
+            p_offset: 2 * PAGE,
+            p_vaddr: BASE + 2 * PAGE,
+            p_filesz: 0,
+            p_memsz: PAGE,
+            p_align: PAGE,
+        }
+        .write(&mut h);
+        f[120..176].copy_from_slice(&h);
+
+        let t = translate(&f, TpMode::Stub).unwrap();
+        let e = object::LittleEndian;
+        let file = object::read::elf::ElfFile64::<object::LittleEndian>::parse(&*t.elf).unwrap();
+        let phdrs = file.elf_program_headers();
+        let loads: Vec<_> = phdrs
+            .iter()
+            .filter(|h| h.p_type(e).0 == elf::PT_LOAD.0)
+            .collect();
+        assert_eq!(loads.len(), 4);
+
+        // The guest ELF keeps the pure BSS load unchanged.
+        let bss = loads
+            .iter()
+            .find(|h| h.p_vaddr(e) == BASE + 2 * PAGE)
+            .unwrap();
+        assert_eq!(bss.p_offset(e), 2 * PAGE);
+        assert_eq!(bss.p_flags(e).0, elf::PF_R.0 | elf::PF_W.0);
+        assert_eq!(bss.p_filesz(e), 0);
+        assert_eq!(bss.p_memsz(e), PAGE);
+
+        // The image gives it a full RW page with no file bytes, so the
+        // runtime maps it as zero fill.
+        let image = anzu_image::read(&t.image).unwrap();
+        let seg = image
+            .segments
+            .iter()
+            .find(|s| s.vmaddr == GUEST_OFFSET + 2 * PAGE)
+            .unwrap();
+        assert_eq!(seg.name, "__ELF1");
+        assert_eq!(seg.vmsize, PAGE);
+        assert_eq!(seg.filesize, 0);
+        assert_eq!(seg.prot, prot::READ | prot::WRITE);
+        assert!(
+            image
+                .bytes_at(&t.image, GUEST_OFFSET + 2 * PAGE, PAGE)
+                .is_none()
+        );
+
+        // Stubs and slots are appended after the original file's page: the
+        // original bytes are kept at the start and the rest up to the stub
+        // page is zero padding.
+        let stubs = loads
+            .iter()
+            .find(|h| h.p_vaddr(e) == BASE + 3 * PAGE)
+            .unwrap();
+        let slots = loads
+            .iter()
+            .find(|h| h.p_vaddr(e) == BASE + 4 * PAGE)
+            .unwrap();
+        assert_eq!(stubs.p_offset(e), 3 * PAGE);
+        assert_eq!(slots.p_offset(e), 4 * PAGE);
+        assert_eq!(t.elf.len(), (4 * PAGE + slot::SIZE) as usize);
+        // Four rewrite sites put the relocated header table at 4 * 28.
+        let phdr_off = 3 * PAGE + 4 * 28;
+        assert_eq!(&t.elf[32..40], &phdr_off.to_le_bytes());
+        assert_eq!(t.info.phdr, BASE + phdr_off);
+        assert_eq!(&t.elf[56..58], &5u16.to_le_bytes());
+        let mut want = f.clone();
+        want[32..40].copy_from_slice(&phdr_off.to_le_bytes());
+        want[56..58].copy_from_slice(&5u16.to_le_bytes());
+        assert_eq!(&t.elf[..CODE_AT as usize], &want[..CODE_AT as usize]);
+        let text = image.segments.iter().find(|s| s.name == "__ELF0").unwrap();
+        assert_eq!(
+            words_at(&t.elf, CODE_AT, 5),
+            words_at(&t.image, text.fileoff + CODE_AT, 5)
+        );
+        assert!(
+            t.elf[original_len..3 * PAGE as usize]
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
+    /// A nonempty load that extends past EOF is still rejected; only
+    /// `p_filesz == 0` (pure BSS) may lie past the end of the file.
+    #[test]
+    fn rejects_truncated_nonempty_load() {
+        let mut f = exec_with_code(&CODE);
+        f[56] = 2;
+        let mut h = Vec::new();
+        Phdr {
+            p_type: elf::PT_LOAD.0,
+            p_flags: elf::PF_R.0 | elf::PF_W.0,
+            p_offset: 2 * PAGE,
+            p_vaddr: BASE + 2 * PAGE,
+            p_filesz: 8,
+            p_memsz: PAGE,
+            p_align: PAGE,
+        }
+        .write(&mut h);
+        f[120..176].copy_from_slice(&h);
+        assert!(matches!(
+            translate(&f, TpMode::Stub),
+            Err(Error::Unsupported(msg)) if msg.contains("past the end of the file")
+        ));
     }
 }
