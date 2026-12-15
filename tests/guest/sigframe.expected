@@ -8,6 +8,8 @@ rt_sigreturn restores modified uc_sigmask: ok
 handler without SA_SIGINFO: ok
 SA_RESETHAND resets to SIG_DFL: ok
 SA_NODEFER allows self-reentry: ok
+handler active mask blocks sa_mask and delivered signal: ok
+handler active mask with SA_NODEFER blocks sa_mask only: ok
 nested signal delivery: ok
 sigaltstack rejects size < MINSIGSTKSZ: ok
 SA_ONSTACK sets SS_ONSTACK and rt_sigreturn restores uc_stack: ok
@@ -15,3 +17,6 @@ siglongjmp clears SS_ONSTACK and restores mask: ok
 SA_RESTART restarts interrupted read: ok
 altstack frame overflow ends with SIGSEGV: ok
 unmapped guest stack frame ends with SIGSEGV: ok
+rt_sigaction commits before oact copyout and handles alias: ok
+rt_sigprocmask commits before oset copyout and handles alias: ok
+sigaltstack commits before oss copyout and handles alias: ok

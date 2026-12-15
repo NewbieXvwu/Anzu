@@ -932,18 +932,18 @@ fn sigaction(s: u64, act: u64, oact: u64, size: u64) -> i64 {
         None
     };
     let acts = actions();
-    if oact != 0 {
-        let b = acts.get(s).to_bytes();
-        if guest::write(oact, &b) != b.len() {
-            return -EFAULT;
-        }
-    }
+    let old_bytes = (oact != 0).then(|| acts.get(s).to_bytes());
     if let Some(a) = next {
         acts.set(s, a);
         if a.handler == SIG_IGN || (a.handler == SIG_DFL && DEFAULT_IGNORED & bit(s) != 0) {
             pending().fetch_and(!bit(s), Ordering::SeqCst);
         }
         install(s);
+    }
+    if let Some(b) = old_bytes
+        && guest::write(oact, &b) != b.len()
+    {
+        return -EFAULT;
     }
     0
 }
@@ -971,11 +971,11 @@ fn sigprocmask(how: u64, set: u64, oset: u64, size: u64) -> i64 {
     } else {
         None
     };
-    if oset != 0 && guest::write(oset, &old.to_le_bytes()) != 8 {
-        return -EFAULT;
-    }
     if let Some(m) = next {
         st.mask = m;
+    }
+    if oset != 0 && guest::write(oset, &old.to_le_bytes()) != 8 {
+        return -EFAULT;
     }
     0
 }
@@ -1098,11 +1098,11 @@ fn sigaltstack(ss: u64, oss: u64, sp: u64) -> i64 {
             return -e;
         }
     }
-    if oss != 0 && guest::write(oss, &old_bytes) != old_bytes.len() {
-        return -EFAULT;
-    }
     if ss != 0 {
         st.altstack = cand;
+    }
+    if oss != 0 && guest::write(oss, &old_bytes) != old_bytes.len() {
+        return -EFAULT;
     }
     0
 }

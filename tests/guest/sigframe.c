@@ -284,6 +284,16 @@ static void overflow_altstack_handler(int sig) {
     raise(SIGUSR1);
 }
 
+static volatile uint64_t active_mask_seen;
+
+static void active_mask_handler(int sig) {
+    (void)sig;
+    uint64_t m = 0;
+    if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &m, 8) == 0) {
+        active_mask_seen = m;
+    }
+}
+
 int main(void) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return 2;
@@ -407,6 +417,42 @@ int main(void) {
     rt_sigact(SIGUSR1, &ka, NULL);
     raise(SIGUSR1);
     check("SA_NODEFER allows self-reentry", nodefer_max == 2 && nodefer_depth == 0);
+
+    uint64_t sigusr1_bit = 1ULL << (SIGUSR1 - 1);
+    uint64_t sigusr2_bit = 1ULL << (SIGUSR2 - 1);
+    uint64_t zero_mask = 0;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &zero_mask, NULL, 8);
+
+    active_mask_seen = 0;
+    ka = (struct k_sigaction){
+        .handler = (uintptr_t)active_mask_handler,
+        .flags = 0,
+        .restorer = 0,
+        .mask = sigusr2_bit,
+    };
+    rt_sigact(SIGUSR1, &ka, NULL);
+    raise(SIGUSR1);
+    uint64_t post_mask = ~0ULL;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &post_mask, 8);
+    check("handler active mask blocks sa_mask and delivered signal",
+          (active_mask_seen & (sigusr1_bit | sigusr2_bit)) == (sigusr1_bit | sigusr2_bit) &&
+              (post_mask & (sigusr1_bit | sigusr2_bit)) == 0);
+
+    active_mask_seen = 0;
+    ka = (struct k_sigaction){
+        .handler = (uintptr_t)active_mask_handler,
+        .flags = SA_NODEFER,
+        .restorer = 0,
+        .mask = sigusr2_bit,
+    };
+    rt_sigact(SIGUSR1, &ka, NULL);
+    raise(SIGUSR1);
+    post_mask = ~0ULL;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &post_mask, 8);
+    check("handler active mask with SA_NODEFER blocks sa_mask only",
+          (active_mask_seen & sigusr2_bit) == sigusr2_bit &&
+              (active_mask_seen & sigusr1_bit) == 0 &&
+              (post_mask & (sigusr1_bit | sigusr2_bit)) == 0);
 
     // 4. Nested signals (SIGUSR1 handler unblocked SIGUSR2, triggers SIGUSR2).
     ka = (struct k_sigaction){
@@ -551,6 +597,84 @@ int main(void) {
     waitpid(child, &st, 0);
     check("unmapped guest stack frame ends with SIGSEGV",
           WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+
+    // 9. rt_sigaction, rt_sigprocmask, and sigaltstack commit new state before
+    //    writing old snapshot to output (read-only output -> EFAULT with new
+    //    state applied; aliased input/output preserves original snapshot).
+    void *ro_page = mmap(NULL, (size_t)page, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ro_page == MAP_FAILED) return 2;
+
+    struct k_sigaction act_init = {
+        .handler = (uintptr_t)SIG_IGN,
+        .flags = 0,
+        .restorer = 0,
+        .mask = 0,
+    };
+    rt_sigact(SIGUSR1, &act_init, NULL);
+    struct k_sigaction act_next = {
+        .handler = (uintptr_t)noop_handler,
+        .flags = SA_NODEFER,
+        .restorer = 0,
+        .mask = sigusr2_bit,
+    };
+    errno = 0;
+    long r_act = syscall(SYS_rt_sigaction, SIGUSR1, &act_next, ro_page, 8);
+    int act_err = errno;
+    struct k_sigaction act_cur = {0};
+    rt_sigact(SIGUSR1, NULL, &act_cur);
+    struct k_sigaction act_alias = {
+        .handler = (uintptr_t)SIG_IGN,
+        .flags = 0,
+        .restorer = 0,
+        .mask = 0,
+    };
+    long r_act_alias = syscall(SYS_rt_sigaction, SIGUSR1, &act_alias, &act_alias, 8);
+    struct k_sigaction act_after_alias = {0};
+    rt_sigact(SIGUSR1, NULL, &act_after_alias);
+    check("rt_sigaction commits before oact copyout and handles alias",
+          r_act == -1 && act_err == EFAULT &&
+              act_cur.handler == (uintptr_t)noop_handler &&
+              act_cur.mask == sigusr2_bit &&
+              r_act_alias == 0 &&
+              act_alias.handler == (uintptr_t)noop_handler &&
+              act_alias.mask == sigusr2_bit &&
+              act_after_alias.handler == (uintptr_t)SIG_IGN);
+
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &zero_mask, NULL, 8);
+    errno = 0;
+    long r_mask = syscall(SYS_rt_sigprocmask, SIG_BLOCK, &sigusr1_bit, ro_page, 8);
+    int mask_err = errno;
+    uint64_t mask_cur = 0;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &mask_cur, 8);
+    uint64_t mask_alias = sigusr2_bit;
+    long r_mask_alias = syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask_alias, &mask_alias, 8);
+    uint64_t mask_after_alias = 0;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &mask_after_alias, 8);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &zero_mask, NULL, 8);
+    check("rt_sigprocmask commits before oset copyout and handles alias",
+          r_mask == -1 && mask_err == EFAULT &&
+              mask_cur == sigusr1_bit &&
+              r_mask_alias == 0 &&
+              mask_alias == sigusr1_bit &&
+              mask_after_alias == sigusr2_bit);
+
+    syscall(SYS_sigaltstack, &dis, NULL);
+    stack_t ss_next = {.ss_sp = alt_sp, .ss_size = 16384, .ss_flags = 0};
+    errno = 0;
+    long r_ss = syscall(SYS_sigaltstack, &ss_next, ro_page);
+    int ss_err = errno;
+    stack_t ss_cur = {0};
+    syscall(SYS_sigaltstack, NULL, &ss_cur);
+    stack_t ss_alias = {.ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE};
+    long r_ss_alias = syscall(SYS_sigaltstack, &ss_alias, &ss_alias);
+    stack_t ss_after_alias = {0};
+    syscall(SYS_sigaltstack, NULL, &ss_after_alias);
+    check("sigaltstack commits before oss copyout and handles alias",
+          r_ss == -1 && ss_err == EFAULT &&
+              ss_cur.ss_sp == alt_sp && ss_cur.ss_size == 16384 && ss_cur.ss_flags == 0 &&
+              r_ss_alias == 0 &&
+              ss_alias.ss_sp == alt_sp && ss_alias.ss_size == 16384 && ss_alias.ss_flags == 0 &&
+              (ss_after_alias.ss_flags & SS_DISABLE) != 0);
 
     return failures != 0;
 }
