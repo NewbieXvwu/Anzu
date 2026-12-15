@@ -261,3 +261,56 @@ fn native_store_invalidates_interpreted_reservation() {
         "(pair, stores, status, result) {mismatches:?}"
     );
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn native_reservation_reference() {
+    use std::arch::asm;
+    // Use disjoint cache lines for the handshake. No function call between
+    // the exclusive instructions. A native peer writes only the low half.
+    #[repr(C, align(256))]
+    struct Line(AtomicU64, AtomicU64);
+    for pair in [false, true] {
+        for aba in [false, true] {
+            let words = Line(AtomicU64::new(7), AtomicU64::new(0));
+            let phase = Line(AtomicU64::new(0), AtomicU64::new(0));
+            let status: u32 = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while phase.0.load(Ordering::Acquire) == 0 {
+                        std::hint::spin_loop();
+                    }
+                    if aba {
+                        words.0.store(8, Ordering::Relaxed);
+                    }
+                    words.0.store(7, Ordering::Relaxed);
+                    phase.0.store(2, Ordering::Release);
+                });
+                macro_rules! trial {
+                    ($load:literal,$store:literal) => {{
+                        let result: u32;
+                        // SAFETY: the aligned pair and phase live through join.
+                        // x2,x3 hold the observed value. A failed store leaves
+                        // the worker's final value in memory.
+                        unsafe {
+                            asm!($load, "mov x4, #1", "stlr x4, [x1]",
+                                "2:", "ldar x4, [x1]", "cmp x4, #2", "b.ne 2b",
+                                "mov x2, #9", $store,
+                                in("x0") std::ptr::addr_of!(words), in("x1") phase.0.as_ptr(),
+                                out("x2") _, out("x3") _, out("x4") _, out("x5") result,
+                                options(nostack));
+                        }
+                        result
+                    }};
+                }
+                if pair {
+                    trial!("ldaxp x2,x3,[x0]", "stlxp w5,x2,x3,[x0]")
+                } else {
+                    trial!("ldaxr x2,[x0]", "stlxr w5,x2,[x0]")
+                }
+            });
+            assert_eq!(status, 1, "native pair={pair}, aba={aba}");
+            assert_eq!(words.0.load(Ordering::Relaxed), 7);
+            assert_eq!(words.1.load(Ordering::Relaxed), 0);
+        }
+    }
+}
