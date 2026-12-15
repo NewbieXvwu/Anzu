@@ -21,7 +21,7 @@ pub use file::{
     DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL,
     DrmDevice, DrmFile,
 };
-pub use gem::{DmaBuf, GemObject, GemTable, ResourceKind};
+pub use gem::{DmaBuf, GemMapping, GemObject, GemTable, ResourceKind};
 pub use mem::{NoMemory, TestMemory, UserMemory};
 
 #[cfg(test)]

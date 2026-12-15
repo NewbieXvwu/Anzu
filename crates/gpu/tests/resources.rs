@@ -6,15 +6,17 @@
 //! `MODE_DESTROY_DUMB`), and PRIME (`PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE`,
 //! `DmaBuf` double-import and lifetime rules).
 
+use std::sync::Arc;
+
 use anzu_abi::drm::{
-    DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB,
-    DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
-    DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,
-    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
-    DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_RDWR,
-    VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE, VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
-    VIRTGPU_BLOB_FLAG_USE_SHAREABLE, VIRTGPU_BLOB_MEM_GUEST, VIRTGPU_BLOB_MEM_HOST3D,
-    VIRTGPU_BLOB_MEM_HOST3D_GUEST,
+    DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GEM_FLINK, DRM_IOCTL_GEM_OPEN,
+    DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB, DRM_IOCTL_MODE_MAP_DUMB,
+    DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_VIRTGPU_MAP,
+    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB,
+    DRM_IOCTL_VIRTGPU_RESOURCE_INFO, DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,
+    DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_RDWR, VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE,
+    VIRTGPU_BLOB_FLAG_USE_MAPPABLE, VIRTGPU_BLOB_FLAG_USE_SHAREABLE, VIRTGPU_BLOB_MEM_GUEST,
+    VIRTGPU_BLOB_MEM_HOST3D, VIRTGPU_BLOB_MEM_HOST3D_GUEST,
 };
 use anzu_abi::errno::{EBADF, EFAULT, EINVAL, ENOENT, ENOSYS};
 use anzu_gpu::{
@@ -740,4 +742,265 @@ fn prime_export_double_import_and_resource_lifetime_rule() {
         device.with_backend(|b| b.destroyed_resources().to_vec()),
         vec![res_id]
     );
+}
+
+#[test]
+fn gem_handle_numbering_lowest_free_and_gem_close_pad_validation() {
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file = device.open();
+
+    // Handles are allocated as the lowest free integer starting at 1
+    // (`drm_gem_handle_create_tail` in `drivers/gpu/drm/drm_gem.c`).
+    let mut c1 = encode_resource_create(16, 16, 4096);
+    let mut c2 = encode_resource_create(16, 16, 4096);
+    let mut c3 = encode_resource_create(16, 16, 4096);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut c1, &mut NoMemory)
+        .unwrap();
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut c2, &mut NoMemory)
+        .unwrap();
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut c3, &mut NoMemory)
+        .unwrap();
+    let (h1, r1) = (get_u32(&c1, 40), get_u32(&c1, 44));
+    let (h2, r2) = (get_u32(&c2, 40), get_u32(&c2, 44));
+    let (h3, _r3) = (get_u32(&c3, 40), get_u32(&c3, 44));
+    assert_eq!((h1, h2, h3), (1, 2, 3));
+
+    // `GEM_CLOSE` with non-zero `pad` returns EINVAL and leaves the handle open
+    // (`drivers/gpu/drm/drm_gem.c`, `drm_gem_close_ioctl`).
+    let mut bad_pad = encode_gem_close(h2);
+    put_u32(&mut bad_pad, 4, 1);
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_GEM_CLOSE, &mut bad_pad, &mut NoMemory),
+        Err(EINVAL)
+    );
+    assert!(file.gem_object(h2).is_some());
+    assert_eq!(device.with_backend(|b| b.destroy_count(r2)), 0);
+
+    // Close middle handle (2) -> next allocation reuses 2.
+    let mut close2 = encode_gem_close(h2);
+    file.ioctl(DRM_IOCTL_GEM_CLOSE, &mut close2, &mut NoMemory)
+        .unwrap();
+    assert_eq!(device.with_backend(|b| b.destroy_count(r2)), 1);
+    // Double close and unknown handle -> EINVAL.
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_GEM_CLOSE, &mut close2, &mut NoMemory),
+        Err(EINVAL)
+    );
+    let mut close_zero = encode_gem_close(0);
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_GEM_CLOSE, &mut close_zero, &mut NoMemory),
+        Err(EINVAL)
+    );
+    let mut close_unknown = encode_gem_close(99);
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_GEM_CLOSE, &mut close_unknown, &mut NoMemory),
+        Err(EINVAL)
+    );
+
+    let mut c4 = encode_resource_create(16, 16, 4096);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut c4, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u32(&c4, 40), 2);
+
+    // Close handle 1 -> next allocation reuses 1.
+    let mut close1 = encode_gem_close(h1);
+    file.ioctl(DRM_IOCTL_GEM_CLOSE, &mut close1, &mut NoMemory)
+        .unwrap();
+    assert_eq!(device.with_backend(|b| b.destroy_count(r1)), 1);
+    let mut c5 = encode_resource_create(16, 16, 4096);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut c5, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u32(&c5, 40), 1);
+
+    // FLINK and GEM_OPEN remain rejected on render nodes.
+    let mut flink = [0u8; 8];
+    put_u32(&mut flink, 0, 1);
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_GEM_FLINK, &mut flink, &mut NoMemory),
+        Err(EINVAL)
+    );
+    let mut gem_open = [0u8; 16];
+    put_u32(&mut gem_open, 0, 1);
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_GEM_OPEN, &mut gem_open, &mut NoMemory),
+        Err(EINVAL)
+    );
+}
+
+#[test]
+fn prime_double_export_reimport_after_all_handles_closed_and_file_drop() {
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file_a = device.open();
+    let mut file_b = device.open();
+    let mut mem = TestMemory::new();
+
+    let mut blob = encode_blob_create(
+        VIRTGPU_BLOB_MEM_GUEST,
+        VIRTGPU_BLOB_FLAG_USE_MAPPABLE | VIRTGPU_BLOB_FLAG_USE_SHAREABLE,
+        8192,
+        0,
+        0,
+        0,
+    );
+    file_a
+        .ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &mut blob, &mut mem)
+        .unwrap();
+    let ha = get_u32(&blob, 8);
+    let res_id = get_u32(&blob, 12);
+
+    // Exporting the same handle twice returns two dma-bufs of the exact same
+    // underlying GEM object (`drivers/gpu/drm/drm_prime.c`).
+    let dmabuf1 = file_a.prime_handle_to_dmabuf(ha, DRM_CLOEXEC).unwrap();
+    let dmabuf2 = file_a
+        .prime_handle_to_dmabuf(ha, DRM_CLOEXEC | DRM_RDWR)
+        .unwrap();
+    assert!(Arc::ptr_eq(dmabuf1.gem_object(), dmabuf2.gem_object()));
+    assert_eq!(dmabuf1.resource_id(), res_id);
+    assert_eq!(dmabuf2.resource_id(), res_id);
+    assert_eq!(dmabuf1.flags(), DRM_CLOEXEC);
+    assert_eq!(dmabuf2.flags(), DRM_CLOEXEC | DRM_RDWR);
+
+    let mut export_fd = encode_prime(ha, DRM_CLOEXEC | DRM_RDWR, -1);
+    file_a
+        .ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut export_fd, &mut mem)
+        .unwrap();
+    let fd1 = get_i32(&export_fd, 8);
+
+    // Close all GEM handles across file_a -> object stays alive via dma-bufs.
+    let mut close_a = encode_gem_close(ha);
+    file_a
+        .ioctl(DRM_IOCTL_GEM_CLOSE, &mut close_a, &mut mem)
+        .unwrap();
+    assert_eq!(file_a.gem_handle_count(), 0);
+    assert!(device.with_backend(|b| b.has_resource(res_id)));
+    assert_eq!(device.with_backend(|b| b.destroy_count(res_id)), 0);
+
+    // Re-importing after ALL handles were closed yields a working handle to
+    // the exact same backend resource.
+    let mut import_b = encode_prime(0, 0, fd1);
+    file_b
+        .ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut import_b, &mut mem)
+        .unwrap();
+    let hb = get_u32(&import_b, 0);
+    assert_eq!(hb, 1);
+
+    let mut info = encode_resource_info(hb);
+    file_b
+        .ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &mut info, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u32(&info, 4), res_id);
+    assert_eq!(get_u32(&info, 8), 8192);
+
+    // Drop every dma-buf reference; resource stays alive through file_b's handle.
+    assert!(mem.close_dmabuf(fd1).is_some());
+    drop(dmabuf1);
+    drop(dmabuf2);
+    assert!(device.with_backend(|b| b.has_resource(res_id)));
+    assert_eq!(device.with_backend(|b| b.destroy_count(res_id)), 0);
+
+    // Dropping file_b releases its remaining handles and destroys the resource once.
+    drop(file_b);
+    assert!(!device.with_backend(|b| b.has_resource(res_id)));
+    assert_eq!(device.with_backend(|b| b.destroy_count(res_id)), 1);
+}
+
+#[test]
+fn virtgpu_mapping_outlives_gem_close_while_new_mmap_authorization_is_revoked() {
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file_a = device.open();
+    let mut file_b = device.open();
+    let mut mem = TestMemory::new();
+
+    let mut blob = encode_blob_create(
+        VIRTGPU_BLOB_MEM_GUEST,
+        VIRTGPU_BLOB_FLAG_USE_MAPPABLE | VIRTGPU_BLOB_FLAG_USE_SHAREABLE,
+        4096,
+        0,
+        0,
+        0,
+    );
+    file_a
+        .ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &mut blob, &mut mem)
+        .unwrap();
+    let handle_a = get_u32(&blob, 8);
+    let res_id = get_u32(&blob, 12);
+
+    // Export to file_b via PRIME so the object stays alive even after file_a
+    // closes its handle and drops its mapping.
+    let mut export = encode_prime(handle_a, DRM_CLOEXEC, -1);
+    file_a
+        .ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut export, &mut mem)
+        .unwrap();
+    let prime_fd = get_i32(&export, 8);
+    let mut import_b = encode_prime(0, 0, prime_fd);
+    file_b
+        .ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut import_b, &mut mem)
+        .unwrap();
+    let handle_b = get_u32(&import_b, 0);
+
+    let mut map_arg = encode_virtgpu_map(handle_a);
+    file_a
+        .ioctl(DRM_IOCTL_VIRTGPU_MAP, &mut map_arg, &mut NoMemory)
+        .unwrap();
+    let offset = get_u64(&map_arg, 0);
+
+    // Establish an active mapping on file_a (`drm_gem_mmap` / `drm_gem_vm_open`).
+    let mapping = file_a.mmap_offset(offset).unwrap();
+    assert_eq!(mapping.resource_id(), res_id);
+    assert_eq!(mapping.size(), 4096);
+    assert_eq!(mapping.mmap_offset(), offset);
+
+    // Close file_a's GEM handle while its mapping AND file_b's handle are alive.
+    let mut close_a = encode_gem_close(handle_a);
+    file_a
+        .ioctl(DRM_IOCTL_GEM_CLOSE, &mut close_a, &mut NoMemory)
+        .unwrap();
+    assert!(file_a.gem_object(handle_a).is_none());
+
+    // The existing mapping and backend resource stay alive, but Linux revokes
+    // per-file VMA authorization on GEM_CLOSE (`drm_gem_handle_delete`), so
+    // BOTH lookup APIs on file_a reject new mappings with ENOENT even though
+    // file_b and the existing GemMapping still hold references to the object.
+    assert!(device.with_backend(|b| b.has_resource(res_id)));
+    assert_eq!(device.with_backend(|b| b.destroy_count(res_id)), 0);
+    assert_eq!(file_a.map_offset(offset), Err(ENOENT));
+    assert!(matches!(file_a.mmap_offset(offset), Err(ENOENT)));
+
+    // Dropping file_a's last mapping still leaves file_b holding the object,
+    // and file_a still cannot remap until it re-imports.
+    drop(mapping);
+    assert!(device.with_backend(|b| b.has_resource(res_id)));
+    assert_eq!(file_a.map_offset(offset), Err(ENOENT));
+    assert!(matches!(file_a.mmap_offset(offset), Err(ENOENT)));
+
+    // Re-importing the dma-buf into file_a restores authorization for BOTH APIs.
+    let mut reimport_a = encode_prime(0, 0, prime_fd);
+    file_a
+        .ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut reimport_a, &mut mem)
+        .unwrap();
+    let new_handle_a = get_u32(&reimport_a, 0);
+    assert_eq!(new_handle_a, 1);
+    assert_eq!(file_a.map_offset(offset).unwrap().size, 4096);
+    let remapped = file_a.mmap_offset(offset).unwrap();
+    assert_eq!(remapped.resource_id(), res_id);
+
+    // Close file_b's handle, file_a's re-imported handle, and the dma-buf fd;
+    // the backend resource must stay alive until `remapped` is dropped AND
+    // must outlive dropping `file_a` itself.
+    let mut close_b = encode_gem_close(handle_b);
+    file_b
+        .ioctl(DRM_IOCTL_GEM_CLOSE, &mut close_b, &mut NoMemory)
+        .unwrap();
+    let mut close_a2 = encode_gem_close(new_handle_a);
+    file_a
+        .ioctl(DRM_IOCTL_GEM_CLOSE, &mut close_a2, &mut NoMemory)
+        .unwrap();
+    assert!(mem.close_dmabuf(prime_fd).is_some());
+    drop(file_a);
+    assert!(device.with_backend(|b| b.has_resource(res_id)));
+    assert_eq!(device.with_backend(|b| b.destroy_count(res_id)), 0);
+
+    drop(remapped);
+    assert!(!device.with_backend(|b| b.has_resource(res_id)));
+    assert_eq!(device.with_backend(|b| b.destroy_count(res_id)), 1);
 }

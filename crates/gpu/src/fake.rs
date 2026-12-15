@@ -196,9 +196,17 @@ impl FakeBackend {
         &self.transfers_from_host
     }
 
-    /// Resource IDs destroyed when their last handle and last `DmaBuf` closed.
+    /// Resource IDs destroyed when their last handle, mapping, and `DmaBuf` closed.
     pub fn destroyed_resources(&self) -> &[u32] {
         &self.destroyed_resources
+    }
+
+    /// Number of times `destroy_resource(resource_id)` has been invoked.
+    pub fn destroy_count(&self, resource_id: u32) -> usize {
+        self.destroyed_resources
+            .iter()
+            .filter(|&&id| id == resource_id)
+            .count()
     }
 
     /// Whether `resource_id` is currently live in the backend.
