@@ -380,6 +380,7 @@ fn take() -> (Arc<Process>, Box<Borrow>) {
 /// Ends the calling fork child with Linux wait status `status` and resumes
 /// its parent. Runs on the host stack with every host signal blocked.
 pub(super) fn child_ends(status: i32) -> ! {
+    super::futex::release_robust(task::this());
     let tid = task::this().tid();
     let (child, b) = take();
     child.remove_thread(tid);

@@ -524,6 +524,8 @@ pub(super) fn zap_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
     let t = this();
     let pid = p.pid();
     let old = t.tid();
+    // The caller's robust list goes with its program, as in exit.
+    super::futex::release_robust(t);
     t.tid.store(pid, Ordering::Relaxed);
     t.clear_tid.store(0, Ordering::Relaxed);
     let mut threads = p.threads.lock().unwrap();
@@ -645,6 +647,7 @@ pub(super) fn exit(status: i32) {
     let t = this();
     // Its clear_tid word is guest memory, which a stop keeps unchanged.
     wait_while_stopped(t);
+    super::futex::release_robust(t);
     let clear = t.clear_tid.load(Ordering::Relaxed);
     if clear != 0 {
         // SAFETY: the guest gave this address for the thread id.

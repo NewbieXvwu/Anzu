@@ -13,17 +13,19 @@
 
 use std::os::fd::RawFd;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anzu_abi::errno::*;
 
+use super::files::guest;
 use super::task::{self, Task};
 use crate::futex::{
     Deadline, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG,
     FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE_OP, FutexArg4, FutexTable,
     FutexWaiter, Timespec,
 };
+use crate::robust;
 use crate::waitq::{Interrupter, Waiter};
 
 static TABLE: LazyLock<FutexTable> = LazyLock::new(FutexTable::new);
@@ -39,6 +41,9 @@ pub(super) struct Waiting {
     waiter: std::sync::Mutex<Option<FutexWaiter>>,
     /// The waiter of a wait on another runtime wait queue.
     other: std::sync::Mutex<Option<Interrupter>>,
+    /// The head of the thread's robust futex list, or 0. A new task, as a
+    /// fork child or a new thread gets, has none.
+    robust: AtomicU64,
 }
 
 /// Set when the binder device has woken readers since the relay last
@@ -155,6 +160,80 @@ pub(super) fn wake_one(addr: u64) {
         // SAFETY: the guest named this address for its thread id.
         let word = unsafe { &*(addr as *const AtomicU32) };
         TABLE.wake(word, 1);
+    }
+}
+
+/// `set_robust_list(head, len)`, as `kernel/futex/syscalls.c` in Linux: a
+/// length other than the head's size is `EINVAL`.
+pub(super) fn set_robust_list(head: u64, len: u64) -> i64 {
+    if len != robust::HEAD_SIZE {
+        return -EINVAL;
+    }
+    task::this().futex.robust.store(head, Ordering::Relaxed);
+    0
+}
+
+/// `get_robust_list(pid, head_ptr, len_ptr)`: the list of thread `pid`, the
+/// caller's for 0. Linux also asks for ptrace access to another process's
+/// thread; any guest thread may read any other's here.
+pub(super) fn get_robust_list(pid: i32, head_ptr: u64, len_ptr: u64) -> i64 {
+    let head = if pid == 0 {
+        Some(task::this().futex.robust.load(Ordering::Relaxed))
+    } else {
+        task::with_task(None, pid, |t| t.futex.robust.load(Ordering::Relaxed))
+    };
+    let Some(head) = head else {
+        return -ESRCH;
+    };
+    if guest::write(len_ptr, &robust::HEAD_SIZE.to_le_bytes()) != 8 {
+        return -EFAULT;
+    }
+    guest::output(head_ptr, &head.to_le_bytes(), 0)
+}
+
+/// Marks the robust locks `task` still holds as their owner died and drops
+/// its list, as Linux does when a thread exits or calls `execve`
+/// (`futex_exit_release()` and `futex_exec_release()` in
+/// `kernel/futex/core.c`). Runs on `task`'s own thread, before its memory
+/// goes.
+pub(super) fn release_robust(task: &Task) {
+    let head = task.futex.robust.swap(0, Ordering::Relaxed);
+    if head != 0 {
+        robust::exit(&mut Memory, head, task.tid() as u32);
+    }
+}
+
+/// The calling process's memory for [`robust::exit`].
+struct Memory;
+
+impl robust::Memory for Memory {
+    fn read_u64(&mut self, addr: u64) -> Option<u64> {
+        let mut b = [0; 8];
+        (guest::read(addr, &mut b) == 8).then(|| u64::from_le_bytes(b))
+    }
+
+    fn read_u32(&mut self, addr: u64) -> Option<u32> {
+        let mut b = [0; 4];
+        (guest::read(addr, &mut b) == 4).then(|| u32::from_le_bytes(b))
+    }
+
+    fn compare_exchange(&mut self, addr: u64, old: u32, new: u32) -> Option<u32> {
+        if guest::io_len(addr, 4, true) != Ok(4) {
+            return None;
+        }
+        // SAFETY: an aligned word the host maps writable, which the exiting
+        // thread named as a lock; its other threads may unmap it meanwhile
+        // only as a guest race would on Linux too.
+        let word = unsafe { &*(addr as *const AtomicU32) };
+        Some(
+            match word.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(v) | Err(v) => v,
+            },
+        )
+    }
+
+    fn wake(&mut self, addr: u64) {
+        wake_one(addr);
     }
 }
 

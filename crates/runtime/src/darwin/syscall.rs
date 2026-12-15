@@ -882,6 +882,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
             nr::FUTEX => super::futex::syscall(a),
+            nr::SET_ROBUST_LIST => super::futex::set_robust_list(a[0], a[1]),
+            nr::GET_ROBUST_LIST => super::futex::get_robust_list(a[0] as i32, a[1], a[2]),
             nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::GETRLIMIT => prlimit(0, a[0], 0, a[1]),

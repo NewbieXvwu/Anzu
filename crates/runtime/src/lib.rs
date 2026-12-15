@@ -25,6 +25,7 @@ pub mod netlink;
 pub mod pidfd;
 pub mod procfs;
 pub mod profile;
+pub mod robust;
 #[cfg(any(test, target_vendor = "apple"))]
 mod segment;
 pub mod shmem;
