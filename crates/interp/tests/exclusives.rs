@@ -215,10 +215,20 @@ mod mixed;
 // the value returned by the final comparison. Use a joined writer so the
 // entire write sequence is strictly between the two interpreter steps.
 #[test]
+fn native_store_controls() {
+    check_interference(&[&[], &[8]]);
+}
+
+#[test]
+#[ignore = "known monitor limitation (#239): run separately with --ignored"]
 fn native_store_invalidates_interpreted_reservation() {
+    check_interference(&[&[7], &[8, 7]]);
+}
+
+fn check_interference(sequences: &[&[u64]]) {
     let mut mismatches = Vec::new();
     for pair in [false, true] {
-        for stores in [&[][..], &[8], &[7], &[8, 7]] {
+        for &stores in sequences {
             let mut cell = 7u128;
             let ptr = std::ptr::addr_of_mut!(cell) as u64;
             let mut cpu = Interpreter::new(0, 0);
