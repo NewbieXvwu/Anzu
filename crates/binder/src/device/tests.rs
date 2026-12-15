@@ -1479,3 +1479,21 @@ fn spawn_waits_for_the_last_idle_looper_and_respects_registration() {
     );
     send(&mut svc, Return::SpawnLooper);
 }
+
+#[test]
+fn first_blocking_read_observes_early_interrupt() {
+    let dev = Arc::new(Device::<String>::new());
+    let mem = Arc::new(Mutex::new(vec![0; 3 * REGION as usize]));
+    let mut p = P::new(&dev, &mem, 1);
+    dev.interrupt(p.thread);
+    let d = dev.clone();
+    let t = p.thread;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        tx.send(p.talk(&[], true, false)).unwrap();
+    });
+    let first = rx.recv_timeout(std::time::Duration::from_millis(500));
+    d.interrupt(t);
+    h.join().unwrap();
+    assert_eq!(first, Ok(Err(Error::Interrupted)));
+}
