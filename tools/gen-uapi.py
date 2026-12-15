@@ -94,8 +94,8 @@ WRAPPER = """
 #include <linux/prctl.h>
 #include <asm/hwcap.h>
 #include <linux/ioprio.h>
-#include <linux/sched.h>
-#include <linux/sched/types.h>
+// bionic's sched.h pulls in the kernel sched headers and adds sched_param.
+#include <sched.h>
 #include <linux/pidfd.h>
 #include <linux/in.h>
 #include <linux/in6.h>
