@@ -220,6 +220,11 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         sysctls: &["hw.optional.arm.FEAT_WFxT"],
     },
     ExtensionSpec {
+        name: "ECV",
+        feature: Some(Features::ECV),
+        sysctls: &["hw.optional.arm.FEAT_ECV"],
+    },
+    ExtensionSpec {
         name: "pauth",
         feature: None,
         sysctls: &["hw.optional.arm.FEAT_PAuth"],
@@ -396,6 +401,11 @@ enum Class {
     BranchReg,
     /// `MSR DIT, #imm` / `MRS Xt, DIT` / `MSR DIT, Xt`.
     Dit,
+    /// `MRS Xt, CNTFRQ_EL0/CNTVCT_EL0/CNTVCTSS_EL0`: decoded by the coverage
+    /// check only. The default handler's counter is deterministic and a live
+    /// counter moves between the native and interpreted runs, so no value can
+    /// match; `anzu-runtime`'s `interp` tests compare the host counter.
+    Counter,
     Skip,
 }
 
@@ -452,6 +462,9 @@ fn classify(word: u32) -> (Class, u32) {
                     && (word & 0x1f) != 31 =>
             {
                 (Class::SysAddr, word)
+            }
+            0b110 if matches!(word & 0xFFFF_FFE0, 0xD53B_E000 | 0xD53B_E040 | 0xD53B_E0C0) => {
+                (Class::Counter, word)
             }
             // WFET (FEAT_WFxT): safe to run natively (it wakes on the timer
             // or an event, and never traps). WFIT only with XZR, a timeout
@@ -1554,7 +1567,10 @@ mod darwin_diff {
             }
 
             let (class, word) = classify(entry.word);
-            if class == Class::Skip || unpredictable(word) || wild_address(word) {
+            if matches!(class, Class::Skip | Class::Counter)
+                || unpredictable(word)
+                || wild_address(word)
+            {
                 report.skipped += 1;
                 report
                     .by_group
