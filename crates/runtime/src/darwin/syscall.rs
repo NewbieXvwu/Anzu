@@ -490,12 +490,12 @@ fn sched_getaffinity(len: u64, mask: u64) -> i64 {
 
 fn clock(id: u64) -> Option<libc::clockid_t> {
     Some(match id {
-        0 | 8 => libc::CLOCK_REALTIME,       // REALTIME, REALTIME_ALARM
-        1 | 5 | 6 => libc::CLOCK_MONOTONIC,  // MONOTONIC, *_COARSE
-        4 => libc::CLOCK_MONOTONIC_RAW,      // MONOTONIC_RAW
-        7 | 9 => libc::CLOCK_MONOTONIC,      // BOOTTIME, BOOTTIME_ALARM
+        0 | 5 | 8 => libc::CLOCK_REALTIME, // REALTIME, REALTIME_COARSE, REALTIME_ALARM
+        1 | 6 => libc::CLOCK_MONOTONIC,    // MONOTONIC, MONOTONIC_COARSE
+        4 => libc::CLOCK_MONOTONIC_RAW,    // MONOTONIC_RAW
+        7 | 9 => libc::CLOCK_MONOTONIC,    // BOOTTIME, BOOTTIME_ALARM
         2 => libc::CLOCK_PROCESS_CPUTIME_ID, // PROCESS_CPUTIME_ID
-        3 => libc::CLOCK_THREAD_CPUTIME_ID,  // THREAD_CPUTIME_ID
+        3 => libc::CLOCK_THREAD_CPUTIME_ID, // THREAD_CPUTIME_ID
         _ => return None,
     })
 }

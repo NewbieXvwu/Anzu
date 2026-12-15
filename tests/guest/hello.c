@@ -60,6 +60,15 @@ static void check(const char *what, int ok) {
     put(ok ? ": ok\n" : ": FAILED\n");
 }
 
+// Linux coarse clocks can lag by one tick. Compare epochs in whole
+// seconds and leave room for rounding and scheduling between syscalls.
+static int same_epoch(i64 clock, i64 coarse) {
+    u64 t[2], c[2];
+    if (sys3(NR_clock_gettime, clock, t, 0) || sys3(NR_clock_gettime, coarse, c, 0))
+        return 0;
+    return (t[0] > c[0] ? t[0] - c[0] : c[0] - t[0]) <= 2;
+}
+
 static u64 get_tp(void) {
     u64 v;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(v));
@@ -120,6 +129,9 @@ void guest_main(u64 *sp) {
     sys3(NR_clock_gettime, 1, t1, 0);
     sys3(NR_clock_gettime, 1, t2, 0);
     check("monotonic clock", t2[0] > t1[0] || (t2[0] == t1[0] && t2[1] >= t1[1]));
+
+    check("coarse realtime clock", same_epoch(0, 5));
+    check("coarse monotonic clock", same_epoch(1, 6));
 
     // An anonymous mapping, written and unmapped.
     i64 p = sys6(NR_mmap, 0, 65536, 3, 0x22, -1, 0);
