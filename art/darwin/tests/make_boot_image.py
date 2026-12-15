@@ -80,7 +80,11 @@ def main():
         if not os.path.isfile(path):
             print(f"missing {path}")
             return 1
-        print(f"{name}: {os.path.getsize(path)} bytes")
+        size = os.path.getsize(path)
+        if size == 0:
+            print(f"empty {path}")
+            return 1
+        print(f"{name}: {size} bytes")
     if args.guest:
         with open(os.path.join(isa_dir, "boot.oat"), "rb") as oat:
             if b"concurrent-copying\0false\0" not in oat.read():
