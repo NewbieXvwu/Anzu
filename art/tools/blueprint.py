@@ -117,17 +117,42 @@ class Blueprint:
             text.append(t)
         return ''.join(text)
 
+    def select_parts(self, stop):
+        """Keep commas inside calls or strings separate from tuple separators."""
+        if self.peek() != '(':
+            part = self.balanced((stop,))
+            if not part:
+                raise ValueError(f'{self.path}: empty select part')
+            return (part,)
+        self.pop('(')
+        parts = []
+        while self.peek() != ')':
+            part = self.balanced((',', ')'))
+            if not part:
+                raise ValueError(f'{self.path}: empty select tuple element')
+            parts.append(part)
+            if self.peek() != ')':
+                self.pop(',')
+        self.pop(')')
+        if len(parts) < 2:
+            raise ValueError(f'{self.path}: select tuple needs at least two elements')
+        return tuple(parts)
+
     def select(self):
         # Soong's select(condition, {case: value, ...}). This reader builds a
         # fixed configuration, so it takes the `default` case.
         self.pop('select')
         self.pop('(')
-        condition = self.balanced((',',))
+        condition = self.select_parts(',')
         self.pop(',')
         self.pop('{')
         cases = {}
         while self.peek() != '}':
-            key = self.balanced((':',))
+            key = self.select_parts(':')
+            if len(key) != len(condition):
+                raise ValueError(f'{self.path}: select key {key} needs {len(condition)} elements')
+            if key in cases:
+                raise ValueError(f'{self.path}: duplicate select key {key}')
             self.pop(':')
             cases[key] = self.expression()
             if self.peek() != '}':
@@ -141,7 +166,11 @@ class Blueprint:
     def resolve(self, value, active=()):
         if isinstance(value, tuple):
             if value[0] == 'select':
-                return self.resolve(value[2].get('default', []), active)
+                _, condition, cases = value
+                fallback = ('default',) * len(condition)
+                if fallback not in cases:
+                    raise ValueError(f'{self.path}: select {condition} has no all-default case')
+                return self.resolve(cases[fallback], active)
             if value[0] == 'add':
                 return self.resolve(value[1], active) + self.resolve(value[2], active)
             _, name = value
