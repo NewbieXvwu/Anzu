@@ -666,6 +666,19 @@ impl<F: Filesystems> MountTable<F> {
         if flags & !UMOUNT_FLAGS != 0 {
             return Err(-EINVAL);
         }
+        // Any lookup through a mount clears its expiry mark, this one
+        // included; umount itself must not count as a use (Linux drops its
+        // reference with mntput_no_expire in fs/namespace.c), so the marks
+        // are read from before the lookup.
+        let marked: BTreeSet<MountId> = if flags & MNT_EXPIRE != 0 {
+            self.mounts
+                .values()
+                .filter(|m| m.expiry_mark.get())
+                .map(|m| m.id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let loc = self.resolve(&who.root, &who.cwd, target, flags & UMOUNT_NOFOLLOW == 0)?;
         who.may_mount()?;
         self.check_mount_root(&loc)?;
@@ -678,7 +691,8 @@ impl<F: Filesystems> MountTable<F> {
             if id == who.root.mnt || flags & (MNT_FORCE | MNT_DETACH) != 0 {
                 return Err(-EINVAL);
             }
-            if !m.expiry_mark.replace(true) {
+            if !marked.contains(&id) {
+                m.expiry_mark.set(true);
                 return Err(-EAGAIN);
             }
         }
@@ -1712,6 +1726,7 @@ fn relative<'a>(path: &'a str, dir: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anzu_abi::uapi::MOVE_MOUNT_F_EMPTY_PATH;
 
     /// A filesystem stand-in: a set of paths, and the parameters it was
     /// given, shown back as its options.
@@ -1909,6 +1924,277 @@ mod tests {
         }
     }
 
+    fn attr(set: u32, clr: u32, propagation: u32) -> mount_attr {
+        mount_attr {
+            attr_set: set.into(),
+            attr_clr: clr.into(),
+            propagation: propagation.into(),
+            userns_fd: 0,
+        }
+    }
+
+    fn env_with_t() -> Env {
+        let mut e = Env::new();
+        e.mkdir(&["/t", "/u", "/v"]);
+        e.mount(
+            "none",
+            "/t",
+            "tmpfs",
+            MS_NOSUID | MS_NODEV,
+            "size=1024k,mode=755",
+        )
+        .unwrap();
+        e
+    }
+
+    #[test]
+    fn new_mount_flags_and_super_options() {
+        let mut e = env_with_t();
+        assert_eq!(
+            e.line("/t"),
+            "/ /t rw,nosuid,nodev,relatime - tmpfs none rw,size=1024k,mode=755"
+        );
+        e.mkdir(&["/t/a", "/t/b", "/t/c", "/t/d"]);
+        let all = MS_STRICTATIME | MS_NODIRATIME | MS_NOSYMFOLLOW | MS_SYNCHRONOUS;
+        e.mount("f", "/t/a", "tmpfs", all | MS_DIRSYNC | MS_LAZYTIME, "")
+            .unwrap();
+        assert_eq!(
+            e.line("/t/a"),
+            "/ /t/a rw,nodiratime,nosymfollow - tmpfs f rw,sync,dirsync,lazytime"
+        );
+        e.mount(
+            "g",
+            "/t/b",
+            "tmpfs",
+            MS_RDONLY | MS_RELATIME | MS_NOEXEC,
+            "",
+        )
+        .unwrap();
+        assert_eq!(e.line("/t/b"), "/ /t/b ro,noexec,relatime - tmpfs g ro");
+        e.t.mount(who!(e), Some(""), "/t/c", Some("tmpfs"), MS_NOATIME, None)
+            .unwrap();
+        assert_eq!(e.line("/t/c"), "/ /t/c rw,noatime - tmpfs  rw");
+        // A NULL source shows as "none"; the magic number is ignored.
+        e.t.mount(who!(e), None, "/t/d", Some("tmpfs"), MS_MGC_VAL, None)
+            .unwrap();
+        assert_eq!(e.line("/t/d"), "/ /t/d rw,relatime - tmpfs none rw");
+        let mounts = e.t.mounts(&e.root);
+        assert!(
+            mounts.contains("none /t tmpfs rw,nosuid,nodev,relatime,size=1024k,mode=755 0 0\n")
+        );
+        assert!(
+            mounts.contains("f /t/a tmpfs rw,sync,dirsync,lazytime,nodiratime,nosymfollow 0 0\n")
+        );
+        assert!(mounts.contains("\n /t/c tmpfs rw,noatime 0 0\n"));
+    }
+
+    #[test]
+    fn mountinfo_escapes_paths_and_sources() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a b\tc\\d"]);
+        e.mount("src with space", "/t/a b\tc\\d", "tmpfs", 0, "")
+            .unwrap();
+        assert!(
+            e.info().contains(
+                " / /t/a\\040b\\011c\\134d rw,relatime - tmpfs src\\040with\\040space rw\n"
+            )
+        );
+        assert!(
+            e.t.mounts(&e.root)
+                .contains("src\\040with\\040space /t/a\\040b\\011c\\134d tmpfs rw,relatime 0 0\n")
+        );
+    }
+
+    #[test]
+    fn mount_errors() {
+        let mut e = env_with_t();
+        e.touch("/t/f");
+        e.touch("/t/g");
+        e.mkdir(&["/t/a"]);
+        assert_eq!(e.mount("x", "/missing", "tmpfs", 0, ""), Err(-ENOENT));
+        assert_eq!(e.mount("x", "/t/f/x", "tmpfs", 0, ""), Err(-ENOTDIR));
+        assert_eq!(e.mount("x", "/t/a", "nosuchfs", 0, ""), Err(-ENODEV));
+        assert_eq!(e.mount("x", "/t/a", "", 0, ""), Err(-EINVAL));
+        assert_eq!(e.mount("x", "/t/a", "tmpfs", 0, "bogus=1"), Err(-EINVAL));
+        assert_eq!(e.mount("x", "/t/a", "tmpfs", 0, "size=zz"), Err(-EINVAL));
+        assert_eq!(e.mount("x", "/t/f", "tmpfs", 0, ""), Err(-ENOTDIR));
+        // Bind: source and target must both exist and be of one kind.
+        assert_eq!(e.mount("/nope", "/t/a", "", MS_BIND, ""), Err(-ENOENT));
+        assert_eq!(e.mount("", "/t/a", "", MS_BIND, ""), Err(-EINVAL));
+        assert_eq!(e.mount("/t/a", "/t/f", "", MS_BIND, ""), Err(-ENOTDIR));
+        assert_eq!(e.mount("/t/f", "/t/a", "", MS_BIND, ""), Err(-ENOTDIR));
+        assert_eq!(e.mount("/t/f", "/t/g", "", MS_BIND, ""), Ok(()));
+        // Remount and propagation changes need a mount root.
+        assert_eq!(e.mount("", "/t/a", "", MS_REMOUNT, ""), Err(-EINVAL));
+        assert_eq!(
+            e.mount("", "/t/a", "", MS_REMOUNT | MS_BIND, ""),
+            Err(-EINVAL)
+        );
+        assert_eq!(e.mount("", "/t/a", "", MS_SHARED, ""), Err(-EINVAL));
+        assert_eq!(e.mount("", "/nope", "", MS_SHARED, ""), Err(-ENOENT));
+        assert_eq!(
+            e.mount("", "/t", "", MS_SHARED | MS_PRIVATE, ""),
+            Err(-EINVAL)
+        );
+        assert_eq!(
+            e.mount("", "/t", "", MS_SHARED | MS_RDONLY, ""),
+            Err(-EINVAL)
+        );
+        assert_eq!(
+            e.mount("", "/t", "", MS_PRIVATE | MS_REC | MS_SILENT, ""),
+            Ok(())
+        );
+        // MS_SHARED | MS_BIND is a bind, which needs a source.
+        assert_eq!(e.mount("", "/t", "", MS_SHARED | MS_BIND, ""), Err(-EINVAL));
+        assert_eq!(e.mount("x", "/t", "", MS_NOUSER, ""), Err(-EINVAL));
+        // A superblock mounted again on its own root.
+        e.mkdir(&["/t/s", "/t/s2"]);
+        e.mount("sysfs", "/t/s", "sysfs", 0, "").unwrap();
+        assert_eq!(e.mount("sysfs", "/t/s", "sysfs", 0, ""), Err(-EBUSY));
+        e.mount("sysfs", "/t/s2", "sysfs", 0, "").unwrap();
+        assert_eq!(e.line("/t/s").split(' ').next(), Some("/"));
+        assert_eq!(
+            e.t.get(e.at("/t/s").mnt).unwrap().sb,
+            e.t.get(e.at("/t/s2").mnt).unwrap().sb
+        );
+        // Two tmpfs on one directory stack.
+        e.tmpfs("/t/a");
+        e.tmpfs("/t/a");
+        let lower = e.t.get(e.at("/t/a").mnt).unwrap().parent;
+        assert_eq!(e.t.get(lower).unwrap().mountpoint, "/a");
+    }
+
+    #[test]
+    fn non_root_gets_eperm_after_lookup() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a"]);
+        e.creds = Creds::new(1000, 1000);
+        assert_eq!(e.mount("x", "/t/a", "tmpfs", 0, ""), Err(-EPERM));
+        assert_eq!(e.mount("", "/t", "", MS_PRIVATE, ""), Err(-EPERM));
+        assert_eq!(e.mount("/t/a", "/nope", "", MS_BIND, ""), Err(-ENOENT));
+        assert_eq!(e.umount("/t", 0), Err(-EPERM));
+        assert_eq!(e.umount("/nope", 0), Err(-ENOENT));
+        assert_eq!(e.t.fsopen(who!(e), "tmpfs", 0), Err(-EPERM));
+        assert_eq!(e.t.open_tree(who!(e), "/t", OPEN_TREE_CLONE), Err(-EPERM));
+        assert!(e.t.open_tree(who!(e), "/t", 0).is_ok());
+        let attr = attr(MOUNT_ATTR_RDONLY, 0, 0);
+        assert_eq!(
+            e.t.mount_setattr(who!(e), "/t", 0, &attr, size_of::<mount_attr>()),
+            Err(-EPERM)
+        );
+    }
+
+    #[test]
+    fn bind_and_recursive_bind() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a", "/t/a/sub", "/t/b", "/t/c", "/t/a/unb"]);
+        e.mount("proc", "/t/a/sub", "proc", 0, "").unwrap();
+        e.tmpfs("/t/a/unb");
+        e.mount("", "/t/a/unb", "", MS_UNBINDABLE, "").unwrap();
+        e.mount("/t/a", "/t/b", "", MS_BIND, "").unwrap();
+        // A bind keeps the source mount's flags and shows its root.
+        assert_eq!(
+            e.line("/t/b"),
+            "/a /t/b rw,nosuid,nodev,relatime - tmpfs none rw,size=1024k,mode=755"
+        );
+        assert!(!e.has("/t/b/sub"));
+        e.mount("/t/a", "/t/c", "", MS_BIND | MS_REC, "").unwrap();
+        assert_eq!(e.line("/t/c/sub"), "/ /t/c/sub rw,relatime - proc proc rw");
+        // Unbindable mounts are skipped by a recursive bind and refused by
+        // a plain one.
+        assert!(!e.has("/t/c/unb"));
+        assert_eq!(e.mount("/t/a/unb", "/t/a", "", MS_BIND, ""), Err(-EINVAL));
+        assert_eq!(
+            e.line("/t/a/unb"),
+            "/ /t/a/unb rw,relatime unbindable - tmpfs tmpfs rw"
+        );
+    }
+
+    #[test]
+    fn remount_read_only_bind_only() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a", "/t/b"]);
+        e.mount("/t/a", "/t/b", "", MS_BIND, "").unwrap();
+        e.mount("", "/t/b", "", MS_REMOUNT | MS_BIND | MS_RDONLY, "")
+            .unwrap();
+        assert_eq!(
+            e.line("/t/b"),
+            "/a /t/b ro,relatime - tmpfs none rw,size=1024k,mode=755"
+        );
+        assert_eq!(
+            e.line("/t"),
+            "/ /t rw,nosuid,nodev,relatime - tmpfs none rw,size=1024k,mode=755"
+        );
+        assert_eq!(e.t.check_write(&e.at("/t/b")), Err(-EROFS));
+        assert_eq!(e.t.check_write(&e.at("/t/a")), Ok(()));
+        // A remount with no atime flag keeps the atime setting.
+        e.mount(
+            "",
+            "/t/b",
+            "",
+            MS_REMOUNT | MS_BIND | MS_NOEXEC | MS_NOATIME,
+            "",
+        )
+        .unwrap();
+        assert!(e.line("/t/b").starts_with("/a /t/b rw,noexec,noatime -"));
+        e.mount("", "/t/b", "", MS_REMOUNT | MS_BIND, "").unwrap();
+        assert!(e.line("/t/b").starts_with("/a /t/b rw,noatime -"));
+        // A full remount changes the superblock under every bind, and the
+        // remounted mount's own flags.
+        e.mount("", "/t", "", MS_REMOUNT | MS_RDONLY, "size=2048k")
+            .unwrap();
+        assert_eq!(
+            e.line("/t"),
+            "/ /t ro,relatime - tmpfs none ro,size=2048k,mode=755"
+        );
+        assert_eq!(
+            e.line("/t/b"),
+            "/a /t/b rw,noatime - tmpfs none ro,size=2048k,mode=755"
+        );
+        assert_eq!(e.t.check_write(&e.at("/t/b")), Err(-EROFS));
+        assert!(
+            e.t.mounts(&e.root)
+                .contains("none /t/b tmpfs ro,noatime,size=2048k,mode=755 0 0")
+        );
+        // MS_REMOUNT wins over MS_MOVE; without MS_RDONLY it makes the
+        // superblock writable again.
+        e.mount("", "/t", "", MS_REMOUNT | MS_MOVE, "").unwrap();
+        assert!(
+            e.line("/t")
+                .starts_with("/ /t rw,relatime - tmpfs none rw,")
+        );
+    }
+
+    #[test]
+    fn move_keeps_id_and_order() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a", "/t/a/x", "/t/b", "/t/c"]);
+        e.tmpfs("/t/a");
+        e.mkdir(&["/t/a/x"]);
+        e.tmpfs("/t/a/x");
+        e.tmpfs("/t/c");
+        let id = e.at("/t/a").mnt;
+        e.mount("/t/a", "/t/b", "", MS_MOVE, "").unwrap();
+        assert_eq!(e.at("/t/b").mnt, id);
+        assert!(!e.has("/t/a"));
+        let order: Vec<String> = e
+            .info()
+            .lines()
+            .map(|l| l.split(' ').nth(4).unwrap().to_owned())
+            .collect();
+        assert_eq!(order, ["/", "/t", "/t/b", "/t/b/x", "/t/c"]);
+        // Errors: not a mount root, missing, into itself.
+        assert_eq!(e.mount("/t/b/x/..", "/t/a", "", MS_MOVE, ""), Ok(()));
+        assert_eq!(e.mount("/t", "/t/a", "", MS_MOVE, "").err(), Some(-ELOOP));
+        assert_eq!(e.mount("/t/a", "/t/a", "", MS_MOVE, ""), Err(-ELOOP));
+        e.mkdir(&["/t/d"]);
+        assert_eq!(e.mount("/t/d", "/t/c", "", MS_MOVE, ""), Err(-EINVAL));
+        assert_eq!(e.mount("/nope", "/t/c", "", MS_MOVE, ""), Err(-ENOENT));
+        // A mount whose parent is shared cannot move.
+        e.mount("", "/t", "", MS_SHARED, "").unwrap();
+        assert_eq!(e.mount("/t/c", "/t/d", "", MS_MOVE, ""), Err(-EINVAL));
+    }
+
     /// Android's boot-time mount sequence, in the order init and apexd
     /// make the calls: first_stage_init.cpp, first_stage_mount.cpp and
     /// switch_root.cpp, then init.cpp and mount_namespace.cpp in the second
@@ -2004,6 +2290,438 @@ bind /data/user /data_mirror/data_ce/null rec
 mkdir /mnt/user/0/emulated
 mount /dev/fuse /mnt/user/0/emulated fuse nosuid,nodev,noexec,noatime -
 ";
+
+    /// `(mount id, parent id, rest of the line)` for every mountinfo line
+    /// whose mount point is `path`, in render order.
+    fn entries(e: &Env, path: &str) -> Vec<(u32, u32, String)> {
+        e.info()
+            .lines()
+            .filter(|l| l.split(' ').nth(4) == Some(path))
+            .map(|l| {
+                let f: Vec<&str> = l.splitn(4, ' ').collect();
+                (f[0].parse().unwrap(), f[1].parse().unwrap(), f[3].into())
+            })
+            .collect()
+    }
+
+    /// The optional-field part of the line at `path`.
+    fn tags(e: &Env, path: &str) -> String {
+        let l = e.line(path);
+        let head = l.split(" - ").next().unwrap();
+        head.splitn(3, ' ').nth(2).unwrap_or("").into()
+    }
+
+    #[test]
+    fn propagation_type_changes() {
+        // Measured on Linux 6.x (docker debian:13 arm64, --privileged).
+        let mut e = env_with_t();
+        e.mkdir(&["/t/m", "/t/m1", "/t/m2"]);
+        e.tmpfs("/t/m");
+        e.mount("", "/t/m", "", MS_SHARED, "").unwrap();
+        e.mount("/t/m", "/t/m1", "", MS_BIND, "").unwrap();
+        let g = tags(&e, "/t/m");
+        assert!(g.starts_with("rw,relatime shared:"));
+        assert_eq!(tags(&e, "/t/m1"), g, "a bind of a shared mount is a peer");
+        e.mount("", "/t/m1", "", MS_SLAVE, "").unwrap();
+        let n = g.rsplit(':').next().unwrap();
+        assert_eq!(tags(&e, "/t/m1"), format!("rw,relatime master:{n}"));
+        // Making the last peer a slave, with no master of its own, makes it
+        // private; its slaves inherit its master (none).
+        e.mount("", "/t/m", "", MS_SLAVE, "").unwrap();
+        assert_eq!(tags(&e, "/t/m"), "rw,relatime");
+        assert_eq!(tags(&e, "/t/m1"), "rw,relatime");
+        e.mount("", "/t/m1", "", MS_SHARED, "").unwrap();
+        e.mount("/t/m1", "/t/m2", "", MS_BIND, "").unwrap();
+        e.mount("", "/t/m2", "", MS_SLAVE, "").unwrap();
+        assert!(tags(&e, "/t/m2").starts_with("rw,relatime master:"));
+        // Unbindable leaves the peer group; the emptied group's slaves
+        // become private. MS_SLAVE keeps unbindable, MS_SHARED clears it.
+        e.mount("", "/t/m1", "", MS_UNBINDABLE, "").unwrap();
+        assert_eq!(tags(&e, "/t/m2"), "rw,relatime");
+        e.mount("", "/t/m1", "", MS_SLAVE, "").unwrap();
+        assert_eq!(tags(&e, "/t/m1"), "rw,relatime unbindable");
+        e.mount("", "/t/m1", "", MS_SHARED, "").unwrap();
+        assert!(tags(&e, "/t/m1").starts_with("rw,relatime shared:"));
+        // Only one propagation type at a time, and no other flags with it
+        // except MS_REC and MS_SILENT.
+        assert_eq!(
+            e.mount("", "/t/m", "", MS_SHARED | MS_SLAVE, ""),
+            Err(-EINVAL)
+        );
+        assert_eq!(
+            e.mount("", "/t/m", "", MS_PRIVATE | MS_RDONLY, ""),
+            Err(-EINVAL)
+        );
+        e.mount("", "/t/m", "", MS_PRIVATE | MS_REC | MS_SILENT, "")
+            .unwrap();
+        // The target must be a mount root.
+        e.mkdir(&["/t/m/d"]);
+        assert_eq!(e.mount("", "/t/m/d", "", MS_SHARED, ""), Err(-EINVAL));
+    }
+
+    #[test]
+    fn propagation_to_peers_and_slaves() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/u", "/t/v"]);
+        e.tmpfs("/t/u");
+        e.mkdir(&["/t/u/x", "/t/u/y", "/t/u/w"]);
+        e.mount("", "/t/u", "", MS_SHARED, "").unwrap();
+        e.mount("/t/u", "/t/v", "", MS_BIND, "").unwrap();
+        e.mount("", "/t/v", "", MS_SLAVE, "").unwrap();
+        // A mount on the slave does not travel back.
+        e.tmpfs("/t/v/w");
+        assert!(!e.has("/t/u/w"));
+        // A mount already on the slave side is tucked under the copy, as
+        // on Linux: "198 200 ... /t/v/x ... pre", "200 197 ... /t/v/x".
+        e.mount("pre", "/t/v/x", "tmpfs", 0, "").unwrap();
+        e.mount("new", "/t/u/x", "tmpfs", 0, "").unwrap();
+        let x = entries(&e, "/t/v/x");
+        assert_eq!(x.len(), 2);
+        let (pre, copy) = (&x[0], &x[1]);
+        assert!(pre.2.ends_with("- tmpfs pre rw"));
+        assert!(copy.2.ends_with("- tmpfs new rw"));
+        assert_eq!(pre.1, copy.0, "the old mount sits on the copy");
+        let shared = tags(&e, "/t/u/x");
+        let g = shared.rsplit(':').next().unwrap();
+        assert!(shared.starts_with("rw,relatime shared:"));
+        assert!(
+            copy.2
+                .starts_with(&format!("/ /t/v/x rw,relatime master:{g} -"))
+        );
+        let v = entries(&e, "/t/v")[0].0;
+        // Unmounting the source takes the copy along and puts the tucked
+        // mount back on the slave.
+        e.umount("/t/u/x", 0).unwrap();
+        let x = entries(&e, "/t/v/x");
+        assert_eq!(x.len(), 1);
+        assert_eq!(x[0].1, v);
+        assert!(x[0].2.ends_with("- tmpfs pre rw"));
+        // A copy that has a mount of its own stays, and loses its master.
+        e.mount("y", "/t/u/y", "tmpfs", 0, "").unwrap();
+        e.mkdir(&["/t/u/y/z"]);
+        e.mount("z", "/t/v/y/z", "tmpfs", 0, "").unwrap();
+        e.umount("/t/u/y", 0).unwrap();
+        assert!(!e.has("/t/u/y"));
+        assert_eq!(e.line("/t/v/y"), "/ /t/v/y rw,relatime - tmpfs y rw");
+        assert!(e.has("/t/v/y/z"));
+        // A bind into a shared mount propagates too; a move out of a
+        // shared parent is refused.
+        e.mkdir(&["/t/a", "/t/e"]);
+        let c = e.t.open_tree(who!(e), "/t/a", OPEN_TREE_CLONE).unwrap();
+        let to = e.at("/t/u/x");
+        e.t.move_mount(who!(e), &c, &to, MOVE_MOUNT_F_EMPTY_PATH)
+            .unwrap();
+        let x = entries(&e, "/t/v/x");
+        assert_eq!(x.len(), 2);
+        assert!(
+            x[1].2
+                .starts_with("/a /t/v/x rw,nosuid,nodev,relatime master:")
+        );
+        assert_eq!(x[0].1, x[1].0);
+        assert_eq!(e.mount("/t/u/x", "/t/e", "", MS_MOVE, ""), Err(-EINVAL));
+    }
+
+    #[test]
+    fn shared_subtree_example_from_kernel_docs() {
+        // Documentation/filesystems/sharedsubtree.rst, "rbind of a shared
+        // mount": mounts under one peer appear under the other.
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a", "/t/b"]);
+        e.tmpfs("/t/a");
+        e.mkdir(&["/t/a/c", "/t/a/d"]);
+        e.mount("", "/t/a", "", MS_SHARED, "").unwrap();
+        e.mount("/t/a", "/t/b", "", MS_BIND | MS_REC, "").unwrap();
+        e.tmpfs("/t/b/c");
+        assert!(e.has("/t/a/c"));
+        assert_eq!(tags(&e, "/t/a/c"), tags(&e, "/t/b/c"));
+        // A private mount below a peer stays put.
+        e.tmpfs("/t/a/d");
+        e.mount("", "/t/a/d", "", MS_PRIVATE, "").unwrap();
+        e.mkdir(&["/t/a/d/q"]);
+        e.tmpfs("/t/a/d/q");
+        assert!(e.has("/t/b/d"));
+        assert!(!e.has("/t/b/d/q"));
+        // Lazy unmount of one peer's child removes its copies.
+        e.umount("/t/b/c", MNT_DETACH).unwrap();
+        assert!(!e.has("/t/a/c") && !e.has("/t/b/c"));
+    }
+
+    #[test]
+    fn umount_rules() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/s", "/t/e", "/t/d", "/t/d2"]);
+        // Stacked mounts come off top first.
+        e.mount("x1", "/t/s", "tmpfs", 0, "").unwrap();
+        e.mount("x2", "/t/s", "tmpfs", 0, "").unwrap();
+        e.umount("/t/s", 0).unwrap();
+        assert!(e.line("/t/s").ends_with("tmpfs x1 rw"));
+        e.umount("/t/s", 0).unwrap();
+        assert!(!e.has("/t/s"));
+        // Not a mount root, or not a mount at all.
+        assert_eq!(e.umount("/t/s", 0), Err(-EINVAL));
+        assert_eq!(e.umount("/nope", 0), Err(-ENOENT));
+        assert_eq!(e.umount("/t", 0x100), Err(-EINVAL));
+        // MNT_EXPIRE marks first, then unmounts an untouched mount; it
+        // does not combine with MNT_FORCE or MNT_DETACH.
+        e.tmpfs("/t/e");
+        assert_eq!(e.umount("/t/e", MNT_EXPIRE | MNT_DETACH), Err(-EINVAL));
+        assert_eq!(e.umount("/t/e", MNT_EXPIRE), Err(-EAGAIN));
+        e.umount("/t/e", MNT_EXPIRE).unwrap();
+        // Busy with a child mount or an open file, unless lazy.
+        e.tmpfs("/t/d");
+        e.mkdir(&["/t/d/k"]);
+        e.tmpfs("/t/d/k");
+        assert_eq!(e.umount("/t/d", 0), Err(-EBUSY));
+        assert_eq!(e.umount("/t", 0), Err(-EBUSY));
+        let busy = entries(&e, "/t/d/k")[0].0;
+        assert_eq!(
+            e.t.umount(who!(e), "/t/d/k", 0, &|id| id == busy),
+            Err(-EBUSY)
+        );
+        e.umount("/t/d", MNT_DETACH).unwrap();
+        assert!(!e.has("/t/d") && !e.has("/t/d/k"));
+        // MNT_FORCE is accepted and acts as a plain unmount here.
+        e.tmpfs("/t/d2");
+        e.umount("/t/d2", MNT_FORCE).unwrap();
+        // UMOUNT_NOFOLLOW does not follow a final symlink.
+        e.node("/t/ln", NodeKind::Symlink("/t/d2".into()));
+        e.tmpfs("/t/d2");
+        assert_eq!(e.umount("/t/ln", UMOUNT_NOFOLLOW), Err(-EINVAL));
+        e.umount("/t/ln", 0).unwrap();
+        // Lookup errors before permission errors.
+        e.creds = Creds::new(1000, 1000);
+        assert_eq!(e.umount("/nope", 0), Err(-ENOENT));
+        assert_eq!(e.umount("/t", 0), Err(-EPERM));
+    }
+
+    #[test]
+    fn new_mount_api() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/n", "/t/a"]);
+        assert_eq!(e.t.fsopen(who!(e), "nosuchfs", 0), Err(-ENODEV));
+        assert_eq!(e.t.fsopen(who!(e), "tmpfs", 0x80), Err(-EINVAL));
+        let fs = e.t.fsopen(who!(e), "tmpfs", FSOPEN_CLOEXEC).unwrap();
+        // Errnos measured on Linux for each malformed call.
+        let cases: &[(u32, Option<&str>, Option<&str>, i64)] = &[
+            (FSCONFIG_SET_FLAG, Some("ro"), Some("x"), -EINVAL),
+            (FSCONFIG_SET_STRING, Some("size"), None, -EINVAL),
+            (FSCONFIG_CMD_RECONFIGURE, None, None, -EBUSY),
+            (99, None, None, -EOPNOTSUPP),
+            (FSCONFIG_CMD_CREATE, Some("k"), None, -EINVAL),
+            (FSCONFIG_SET_STRING, Some("size"), Some("zz"), -EINVAL),
+        ];
+        for &(cmd, k, v, err) in cases {
+            assert_eq!(e.t.fsconfig(fs, cmd, k, v), Err(err), "cmd {cmd} {k:?}");
+        }
+        e.t.fsconfig(fs, FSCONFIG_SET_STRING, Some("source"), Some("a"))
+            .unwrap();
+        assert_eq!(
+            e.t.fsconfig(fs, FSCONFIG_SET_STRING, Some("source"), Some("b")),
+            Err(-EINVAL)
+        );
+        e.t.fsconfig(fs, FSCONFIG_SET_FLAG, Some("ro"), None)
+            .unwrap();
+        e.t.fsconfig(fs, FSCONFIG_SET_STRING, Some("size"), Some("4k"))
+            .unwrap();
+        // No mount before the superblock exists.
+        assert_eq!(e.t.fsmount(who!(e), fs, 0, 0), Err(-EINVAL));
+        e.t.fsconfig(fs, FSCONFIG_CMD_CREATE, None, None).unwrap();
+        assert_eq!(
+            e.t.fsconfig(fs, FSCONFIG_SET_FLAG, Some("ro"), None),
+            Err(-EBUSY)
+        );
+        assert_eq!(e.t.fsmount(who!(e), fs, 0x10, 0), Err(-EINVAL));
+        assert_eq!(e.t.fsmount(who!(e), fs, 0, 0x40), Err(-EINVAL));
+        assert_eq!(e.t.fsmount(who!(e), fs, 0, MOUNT_ATTR_IDMAP), Err(-EINVAL));
+        let m = e.t.fsmount(who!(e), fs, 0, MOUNT_ATTR_NOATIME).unwrap();
+        assert_eq!(e.t.fsmount(who!(e), fs, 0, 0), Err(-EBUSY));
+        e.t.close_fs_context(fs);
+        // Detached until moved; then it renders like any mount.
+        assert!(!e.has("/t/n"));
+        let from = Loc {
+            mnt: m,
+            path: "/".into(),
+        };
+        let to = e.at("/t/n");
+        assert_eq!(e.t.move_mount(who!(e), &from, &to, 0x8000), Err(-EINVAL));
+        e.t.move_mount(who!(e), &from, &to, MOVE_MOUNT_F_EMPTY_PATH)
+            .unwrap();
+        assert_eq!(e.line("/t/n"), "/ /t/n rw,noatime - tmpfs a ro,size=4k");
+        // open_tree without OPEN_TREE_CLONE names a place, not a mount.
+        let ot = e.t.open_tree(who!(e), "/t/a", 0).unwrap();
+        assert_eq!(e.t.move_mount(who!(e), &ot, &to, 0), Err(-EINVAL));
+        assert_eq!(e.t.open_tree(who!(e), "/t", AT_RECURSIVE), Err(-EINVAL));
+        assert_eq!(
+            e.t.open_tree(who!(e), "/t", OPEN_TREE_CLONE | 0x4),
+            Err(-EINVAL)
+        );
+        // A recursive clone keeps the subtree; closing it frees it all.
+        e.mkdir(&["/t/a/s"]);
+        e.mount("proc", "/t/a/s", "proc", 0, "").unwrap();
+        let before = e.info();
+        let c =
+            e.t.open_tree(who!(e), "/t/a", OPEN_TREE_CLONE | AT_RECURSIVE)
+                .unwrap();
+        assert_eq!(e.info(), before, "a detached clone is not shown");
+        e.t.close_detached(c.mnt);
+        assert!(e.t.get(c.mnt).is_none());
+        let c =
+            e.t.open_tree(who!(e), "/t/a", OPEN_TREE_CLONE | AT_RECURSIVE)
+                .unwrap();
+        e.mkdir(&["/t/o"]);
+        let to = e.at("/t/o");
+        e.t.move_mount(who!(e), &c, &to, MOVE_MOUNT_F_EMPTY_PATH)
+            .unwrap();
+        assert_eq!(
+            e.line("/t/o"),
+            "/a /t/o rw,nosuid,nodev,relatime - tmpfs none rw,size=1024k,mode=755"
+        );
+        assert_eq!(e.line("/t/o/s"), "/ /t/o/s rw,relatime - proc proc rw");
+        // Closing an attached mount's handle does nothing.
+        e.t.close_detached(c.mnt);
+        assert!(e.has("/t/o"));
+        // Unbindable mounts cannot be cloned.
+        e.mount("", "/t/n", "", MS_UNBINDABLE, "").unwrap();
+        assert_eq!(
+            e.t.open_tree(who!(e), "/t/n", OPEN_TREE_CLONE),
+            Err(-EINVAL)
+        );
+        // Moving a mount into itself.
+        assert_eq!(e.mount("/t/o", "/t/o/s", "", MS_MOVE, ""), Err(-ELOOP));
+        // Unprivileged callers.
+        e.creds = Creds::new(1000, 1000);
+        assert_eq!(e.t.fsopen(who!(e), "tmpfs", 0), Err(-EPERM));
+        assert_eq!(e.t.open_tree(who!(e), "/t", OPEN_TREE_CLONE), Err(-EPERM));
+        assert!(e.t.open_tree(who!(e), "/t", 0).is_ok());
+    }
+
+    #[test]
+    fn mount_setattr_changes() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a", "/t/o"]);
+        e.mkdir(&["/t/a/sub"]);
+        e.mount(
+            "proc",
+            "/t/a/sub",
+            "proc",
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            "",
+        )
+        .unwrap();
+        e.mount("/t/a", "/t/o", "", MS_BIND | MS_REC, "").unwrap();
+        let size = size_of::<mount_attr>();
+        let at = attr(MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOEXEC, 0, MS_SHARED);
+        e.t.mount_setattr(who!(e), "/t/o", AT_RECURSIVE, &at, size)
+            .unwrap();
+        // As measured: "175 91 0:55 /a /t/ot ro,noexec,relatime shared:88"
+        // and "176 175 0:63 / /t/ot/sub ro,nosuid,nodev,noexec,relatime
+        // shared:89".
+        assert!(
+            e.line("/t/o")
+                .starts_with("/a /t/o ro,nosuid,nodev,noexec,relatime shared:")
+        );
+        assert!(
+            e.line("/t/o/sub")
+                .starts_with("/ /t/o/sub ro,nosuid,nodev,noexec,relatime shared:")
+        );
+        assert_ne!(tags(&e, "/t/o"), tags(&e, "/t/o/sub"));
+        e.t.mount_setattr(who!(e), "/t/o", 0, &attr(0, MOUNT_ATTR_RDONLY, 0), size)
+            .unwrap();
+        let at3 = attr(MOUNT_ATTR_NOATIME, MOUNT_ATTR__ATIME, 0);
+        e.t.mount_setattr(who!(e), "/t/o", 0, &at3, size).unwrap();
+        assert!(
+            e.line("/t/o")
+                .starts_with("/a /t/o rw,nosuid,nodev,noexec,noatime shared:")
+        );
+        assert!(e.line("/t/o/sub").starts_with("/ /t/o/sub ro,"));
+        // An atime mode needs MOUNT_ATTR__ATIME in attr_clr; one
+        // propagation type; known bits only; at least the first version's
+        // size; an existing path; no idmapped mounts.
+        let bad = [
+            attr(MOUNT_ATTR_NOATIME, 0, 0),
+            attr(0, 0, MS_SHARED | MS_SLAVE),
+            attr(1 << 30, 0, 0),
+            attr(MOUNT_ATTR_IDMAP, 0, 0),
+        ];
+        for a in &bad {
+            assert_eq!(e.t.mount_setattr(who!(e), "/t/o", 0, a, size), Err(-EINVAL));
+        }
+        let clr_ro = attr(0, MOUNT_ATTR_RDONLY, 0);
+        assert_eq!(
+            e.t.mount_setattr(who!(e), "/t/o", 0, &clr_ro, 16),
+            Err(-EINVAL)
+        );
+        assert_eq!(
+            e.t.mount_setattr(who!(e), "/t/o/x", 0, &clr_ro, size),
+            Err(-ENOENT)
+        );
+        // Set and clear of the same bit: set wins, as on Linux.
+        let both = attr(MOUNT_ATTR_RDONLY, MOUNT_ATTR_RDONLY, 0);
+        e.t.mount_setattr(who!(e), "/t/o", 0, &both, size).unwrap();
+        assert!(e.line("/t/o").starts_with("/a /t/o ro,"));
+        assert_eq!(
+            e.t.mount_setattr(who!(e), "/t/o", 0x1, &clr_ro, size),
+            Err(-EINVAL)
+        );
+        assert_eq!(
+            e.t.mount_setattr(who!(e), "/t/o", 0, &clr_ro, 4096 + 1),
+            Err(-E2BIG)
+        );
+        e.creds = Creds::new(1000, 1000);
+        assert_eq!(
+            e.t.mount_setattr(who!(e), "/t/o", 0, &clr_ro, size),
+            Err(-EPERM)
+        );
+    }
+
+    #[test]
+    fn resolution_across_mounts() {
+        let mut e = env_with_t();
+        e.mkdir(&["/t/s", "/t/s/below", "/t/d"]);
+        // The top of a stack hides what is below it.
+        e.mount("x1", "/t/s", "tmpfs", 0, "").unwrap();
+        e.mkdir(&["/t/s/mid"]);
+        e.mount("x2", "/t/s", "tmpfs", 0, "").unwrap();
+        e.mkdir(&["/t/s/top"]);
+        let top = entries(&e, "/t/s")[1].0;
+        assert_eq!(e.at("/t/s/top").mnt, top);
+        let r = &e.root.clone();
+        assert_eq!(e.t.resolve(r, r, "/t/s/mid", true), Err(-ENOENT));
+        assert_eq!(e.t.resolve(r, r, "/t/s/below", true), Err(-ENOENT));
+        // ".." leaves a mount root into the parent mount.
+        let up = e.at("/t/s/top/../..");
+        assert_eq!((up.mnt, up.path.as_str()), (entries(&e, "/t")[0].0, "/"));
+        assert_eq!(e.t.path_of(&e.at("/t/s/.."), &e.root).unwrap(), "/t");
+        // Relative paths start at the working directory.
+        let cwd = e.at("/t/s");
+        assert_eq!(e.t.resolve(r, &cwd, "top", true).unwrap(), e.at("/t/s/top"));
+        // Symlinks cross mounts; a loop stops with ELOOP.
+        e.node("/t/d/l", NodeKind::Symlink("../s/top".into()));
+        assert_eq!(e.at("/t/d/l"), e.at("/t/s/top"));
+        let l = e.t.resolve(r, r, "/t/d/l", false).unwrap();
+        assert_eq!(l.mnt, entries(&e, "/t")[0].0);
+        e.node("/t/d/loop", NodeKind::Symlink("loop".into()));
+        assert_eq!(e.t.resolve(r, r, "/t/d/loop", true), Err(-ELOOP));
+        // A path through a file is ENOTDIR.
+        e.touch("/t/d/f");
+        assert_eq!(e.t.resolve(r, r, "/t/d/f/x", true), Err(-ENOTDIR));
+        // A changed root: ".." stops there, absolute paths start there,
+        // and mountinfo shows only what is below it, relative to it.
+        e.root = e.at("/t/s");
+        assert_eq!(e.at("/../..").path, "/");
+        assert_eq!(e.at("/top"), cwd_top(&e));
+        let info = e.info();
+        assert_eq!(info.lines().count(), 1);
+        assert!(info.contains(" / / rw,relatime - tmpfs x2 rw"));
+        assert_eq!(e.t.mounts(&e.root), "x2 / tmpfs rw,relatime 0 0\n");
+    }
+
+    fn cwd_top(e: &Env) -> Loc {
+        Loc {
+            mnt: e.root.mnt,
+            path: "/top".into(),
+        }
+    }
 
     fn flag_bits(s: &str) -> u32 {
         s.split(',')
