@@ -10,10 +10,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/wait.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define AREA (128 * 1024)
@@ -225,36 +225,45 @@ int main(int argc, char **argv) {
     release.buffer = g.tr.data.ptr.buffer;
     if (talk(sm, &release, sizeof release, NULL)) return 1;
 
+    // A fork child shares the parent's binder descriptors but is not the
+    // process that opened them: it cannot map one (binder_mmap() in
+    // drivers/android/binder.c compares the opener with current's group
+    // leader), yet its calls go out as the opener's, as binder_ioctl() does
+    // no such check: through the context manager's own descriptor, a call to
+    // handle 0 fails as one from the manager's process (binder_transaction()).
+    // A descriptor it opens itself is its own.
     int unmapped = open("/dev/binder", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     check("open unmapped binder for fork", unmapped >= 0);
     fflush(stdout);
     pid_t pid = fork();
     if (pid == 0) {
+        int bits = 0;
         errno = 0;
-        void *m = mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, unmapped, 0);
-        int mmap_refused = (m == MAP_FAILED && errno == EINVAL);
-        struct {
-            uint32_t cmd;
-            struct binder_transaction_data tr;
-        } __attribute__((packed)) tx = {
-            BC_TRANSACTION, {.target.handle = 0, .code = 42, .flags = TF_ONE_WAY}};
+        int unmapped_refused = mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, unmapped, 0) ==
+                                   MAP_FAILED && errno == EINVAL;
+        errno = 0;
+        int mapped_refused =
+            mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, sm, 0) == MAP_FAILED && errno == EINVAL;
+        if (unmapped_refused && mapped_refused) bits |= 1;
+        call.tr = (struct binder_transaction_data){.code = 42, .flags = TF_ONE_WAY};
         struct got cg;
-        errno = 0;
-        int tx_refused = (talk(sm, &tx, sizeof tx, &cg) < 0 && errno == EINVAL);
-        close(unmapped);
-        close(sm);
-        int child_b = open_binder();
-        int reopened_ok = (child_b >= 0 && talk(child_b, &tx, sizeof tx, &cg) == 0 &&
-                           cg.n == 2 && cg.cmds[0] == BR_NOOP &&
-                           cg.cmds[1] == BR_TRANSACTION_COMPLETE);
-        if (child_b >= 0) close(child_b);
-        _exit((mmap_refused && tx_refused && reopened_ok) ? 0 : 1);
+        if (talk(sm, &call, sizeof call, &cg) == 0 && cg.n == 2 && cg.cmds[0] == BR_NOOP &&
+            cg.cmds[1] == BR_FAILED_REPLY)
+            bits |= 2;
+        int own = open_binder();
+        call.tr.code = 43;
+        if (own >= 0 && talk(own, &call, sizeof call, &cg) == 0 && cg.n == 2 &&
+            cg.cmds[0] == BR_NOOP && cg.cmds[1] == BR_TRANSACTION_COMPLETE)
+            bits |= 4;
+        _exit(bits);
     }
     int st = 0;
-    check("fork child binder mmap and tx refused, reopen works",
-          pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    check("parent receives child reopened oneway transaction",
-          talk(sm, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_SEC_CTX) && g.tr.code == 42);
+    int bits = pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : 0;
+    check("fork child cannot map parent's binder", bits & 1);
+    check("fork child calls as the binder's opener", bits & 2);
+    check("fork child calls through its own binder", bits & 4);
+    check("parent receives fork child's call",
+          talk(sm, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_SEC_CTX) && g.tr.code == 43);
     release.buffer = g.tr.data.ptr.buffer;
     if (talk(sm, &release, sizeof release, NULL)) return 1;
     close(unmapped);
