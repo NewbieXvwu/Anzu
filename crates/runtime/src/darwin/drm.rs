@@ -14,7 +14,7 @@ use std::os::fd::FromRawFd;
 use std::sync::{Mutex, OnceLock};
 
 use anzu_abi::drm::DRM_IOCTL_BASE;
-use anzu_abi::errno::{EFAULT, ENOENT, ENOTTY};
+use anzu_abi::errno::{EFAULT, EINVAL, ENOENT, ENOTDIR, ENOTTY};
 use anzu_gpu::{DrmDevice, DrmFile, FakeBackend, UserMemory};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::traps::mach_task_self;
@@ -61,9 +61,18 @@ pub(super) fn open(path: &str, flags: i32) -> i64 {
     let Some(minor) = minor_of(path) else {
         return -ENOENT;
     };
+    // Device nodes are character devices, never directories (`open(2)`).
+    if flags & libc::O_DIRECTORY != 0 {
+        return -ENOTDIR;
+    }
+    // Preserve the caller's requested access mode so `fcntl(F_GETFL)` matches.
+    let acc = flags & libc::O_ACCMODE;
+    if !matches!(acc, libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR) {
+        return -EINVAL;
+    }
     let keep = flags & libc::O_NONBLOCK;
     // SAFETY: a plain open of `/dev/null` as the placeholder host handle.
-    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC | keep) };
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), acc | libc::O_CLOEXEC | keep) };
     if fd < 0 {
         return errno();
     }

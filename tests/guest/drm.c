@@ -147,6 +147,51 @@ int main(void) {
     }
     check("readdir /dev/dri", saw_card0 && saw_render);
 
+    // Opening /dev/dri/* with O_DIRECTORY fails with ENOTDIR (`open(2)`).
+    errno = 0;
+    int dir_render = open("/dev/dri/renderD128", O_RDONLY | O_DIRECTORY);
+    check("open renderD128 O_DIRECTORY ENOTDIR",
+          dir_render < 0 && errno == ENOTDIR);
+    if (dir_render >= 0) close(dir_render);
+
+    errno = 0;
+    int dir_card = open("/dev/dri/card0", O_RDONLY | O_DIRECTORY);
+    check("open card0 O_DIRECTORY ENOTDIR",
+          dir_card < 0 && errno == ENOTDIR);
+    if (dir_card >= 0) close(dir_card);
+
+    // Requested access mode is preserved for fcntl(F_GETFL).
+    int ro = open("/dev/dri/renderD128", O_RDONLY | O_CLOEXEC);
+    int wo = open("/dev/dri/renderD128", O_WRONLY | O_CLOEXEC);
+    int rw = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    int ro_fl = (ro >= 0) ? fcntl(ro, F_GETFL) : -1;
+    int wo_fl = (wo >= 0) ? fcntl(wo, F_GETFL) : -1;
+    int rw_fl = (rw >= 0) ? fcntl(rw, F_GETFL) : -1;
+    check("drm F_GETFL access modes",
+          ro >= 0 && wo >= 0 && rw >= 0 &&
+              (ro_fl & O_ACCMODE) == O_RDONLY &&
+              (wo_fl & O_ACCMODE) == O_WRONLY &&
+              (rw_fl & O_ACCMODE) == O_RDWR);
+    if (ro >= 0) close(ro);
+    if (wo >= 0) close(wo);
+    if (rw >= 0) close(rw);
+
+    // Opening a symlinked sysfs directory preserves the resolved target for openat.
+    int pci_dir = open("/sys/dev/char/226:128/device/..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char vendor[32] = {0};
+    ssize_t vn = -1;
+    if (pci_dir >= 0) {
+        int vfd = openat(pci_dir, "vendor", O_RDONLY | O_CLOEXEC);
+        if (vfd >= 0) {
+            vn = read(vfd, vendor, sizeof(vendor) - 1);
+            if (vn > 0) vendor[vn] = '\0';
+            close(vfd);
+        }
+        close(pci_dir);
+    }
+    check("sysfs resolved dirfd openat vendor",
+          vn > 0 && strncmp(vendor, "0x1af4", 6) == 0);
+
     close(card);
     close(render);
     return failures;

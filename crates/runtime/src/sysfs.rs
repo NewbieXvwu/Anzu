@@ -215,6 +215,14 @@ fn canonical_node(path: &str) -> Option<Entry> {
 /// Returns `None` if the path does not belong to the synthetic DRM sysfs /
 /// `/dev/dri` tree.
 pub fn lookup(path: &str, follow: bool) -> Option<Entry> {
+    lookup_resolved(path, follow).map(|(_, entry)| entry)
+}
+
+/// Like [`lookup`], but also returns the canonical symlink-resolved guest path
+/// (for example `/sys/devices/pci0000:00/0000:00:02.0` when opening
+/// `/sys/dev/char/226:128/device/..`) so `openat(dirfd, ...)` resolves
+/// relative to the real target directory (`fs/namei.c`, `path_lookupat`).
+pub fn lookup_resolved(path: &str, follow: bool) -> Option<(String, Entry)> {
     if !path.starts_with('/') {
         return None;
     }
@@ -269,7 +277,7 @@ pub fn lookup(path: &str, follow: bool) -> Option<Entry> {
                 // Regular file cannot be traversed as a directory.
                 return None;
             }
-            other if is_last => return Some(other),
+            other if is_last => return Some((joined, other)),
             Entry::Dir(_) => {}
             Entry::Link(_) | Entry::Text(_) => unreachable!(),
         }
@@ -277,7 +285,7 @@ pub fn lookup(path: &str, follow: bool) -> Option<Entry> {
 
     // Path ended on `.` or `..` (e.g. `/sys/dev/char/226:128/device/..`).
     let joined = format!("/{}", cur.join("/"));
-    canonical_node(&joined)
+    canonical_node(&joined).map(|entry| (joined, entry))
 }
 
 #[cfg(test)]
@@ -396,4 +404,17 @@ mod tests {
         assert_eq!(drm_minor("/dev/dri/renderD128"), Some(128));
         assert_eq!(drm_minor("/dev/dri/card1"), None);
     }
+}
+
+#[test]
+fn resolved_sysdir_retains_canonical_path_for_relative_openat() {
+    let (resolved, entry) =
+        lookup_resolved("/sys/dev/char/226:128/device/..", true).expect("pci dir");
+    assert_eq!(resolved, "/sys/devices/pci0000:00/0000:00:02.0");
+    assert!(matches!(entry, Entry::Dir(_)));
+    // Relative lookup from the retained resolved path reaches PCI files.
+    assert_eq!(
+        lookup(&format!("{resolved}/vendor"), true),
+        Some(Entry::Text(b"0x1af4\n".to_vec()))
+    );
 }

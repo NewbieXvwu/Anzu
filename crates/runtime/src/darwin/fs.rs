@@ -100,8 +100,12 @@ enum Target {
     /// A DRM character device node (`/dev/dri/card0`, `/dev/dri/renderD128`),
     /// identified by its minor number.
     Drm(u32),
-    /// A synthetic directory with known child entries (`/dev/dri`, `/sys/...`).
-    SysDir(Vec<(&'static str, u8)>),
+    /// A synthetic directory with its resolved canonical guest path and child
+    /// entries (`/dev/dri`, `/sys/...`).
+    SysDir {
+        path: String,
+        entries: Vec<(&'static str, u8)>,
+    },
     /// A file of `/dev/__properties__` ([`super::props`]), by name.
     Prop(&'static str),
 }
@@ -181,9 +185,12 @@ impl Fs {
             } else {
                 format!("{base}/{path}")
             };
-            if let Some(entry) = crate::sysfs::lookup(&raw, follow) {
+            if let Some((resolved, entry)) = crate::sysfs::lookup_resolved(&raw, follow) {
                 return Ok(match entry {
-                    crate::sysfs::Entry::Dir(entries) => Target::SysDir(entries),
+                    crate::sysfs::Entry::Dir(entries) => Target::SysDir {
+                        path: resolved,
+                        entries,
+                    },
                     crate::sysfs::Entry::Link(target) => Target::Link(target),
                     crate::sysfs::Entry::Text(bytes) => Target::Text(bytes),
                 });
@@ -374,12 +381,11 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::File(r)) => r,
             Ok(Target::Link(_)) => return -ELOOP,
             Ok(Target::Dir) => return -EACCES,
-            Ok(Target::SysDir(entries)) => {
-                let g = fs
-                    .base(dirfd, &path)
-                    .map(|b| crate::vfs::normalize(&b, &path))
-                    .unwrap_or_else(|_| path.clone());
-                return open_synthetic_dir(&g, &entries, f);
+            Ok(Target::SysDir {
+                path: resolved,
+                entries,
+            }) => {
+                return open_synthetic_dir(&resolved, &entries, f);
             }
             Ok(Target::Text(t)) => return open_text(&t, f),
             Ok(Target::Device) => return super::binder::open(&path, f),
@@ -602,7 +608,7 @@ fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u6
             s.st_mode = libc::S_IFLNK | 0o777;
             0
         }
-        Ok(Target::Dir) | Ok(Target::SysDir(_)) => {
+        Ok(Target::Dir) | Ok(Target::SysDir { .. }) => {
             s.st_mode = libc::S_IFDIR | 0o555;
             s.st_nlink = 2;
             0
@@ -655,7 +661,7 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
         Ok(Target::Dir)
-        | Ok(Target::SysDir(_))
+        | Ok(Target::SysDir { .. })
         | Ok(Target::Text(_))
         | Ok(Target::Device)
         | Ok(Target::Drm(_))
