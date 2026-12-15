@@ -166,6 +166,8 @@ Before marking a pull request ready, its author reviews it as a reviewer
 would, and puts the result in the pull request body under `Self-review`.
 
 - Each acceptance item in the issue is checked off against the diff.
+- The issue's `Test plan` is met. The author may add tests or adjust the
+  plan, and names each departure from it with the reason.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and every
   test that runs on Linux pass locally.
 - A new guest test is wired into all four places: `tests/guest/build.sh`, the
@@ -181,7 +183,9 @@ would, and puts the result in the pull request body under `Self-review`.
   ticked, in both languages.
 
 New agent-ready issues use the "Agent task" issue template, in English with the
-Chinese translation below.
+Chinese translation below. Every new issue, whoever opens it, fills in its
+`Test plan`: which tests, the cases they cover at least, the CI lists they
+join and the Linux behaviour they follow.
 
 ## Unattended loop
 
