@@ -2,20 +2,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regenerate crates/abi/src/syscalls.rs from bionic's cleaned arm64 UAPI header.
 
-    tools/gen-syscalls.py [--ref refs/heads/main] > crates/abi/src/syscalls.rs
+    tools/gen-syscalls.py [--ref BIONIC_REF] > crates/abi/src/syscalls.rs
 """
 import argparse
 import base64
 import re
+import runpy
 import urllib.request
+from pathlib import Path
 
+# Use the same Android release as the ABI structures and ioctl constants.
+DEFAULT_REF = runpy.run_path(str(Path(__file__).with_name("gen-uapi.py")))["REF"]
 HEADER = "libc/kernel/uapi/asm-arm64/asm/unistd_64.h"
 URL = "https://android.googlesource.com/platform/bionic/+/{ref}/" + HEADER + "?format=TEXT"
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ref", default="refs/heads/main")
+    ap.add_argument("--ref", default=DEFAULT_REF)
     args = ap.parse_args()
     with urllib.request.urlopen(URL.format(ref=args.ref), timeout=60) as r:
         header = base64.b64decode(r.read()).decode()
