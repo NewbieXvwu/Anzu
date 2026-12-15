@@ -188,7 +188,7 @@ impl Process {
         };
         for (start, len) in regions {
             // SAFETY: this process's own mappings; none of its code runs.
-            unsafe { libc::munmap(start as *mut _, len as usize) };
+            super::binder::unmap(start, len);
         }
         self.release_files();
         self.report(status);

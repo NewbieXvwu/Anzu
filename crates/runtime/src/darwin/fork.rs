@@ -341,7 +341,7 @@ pub(super) fn munmap(addr: u64, len: u64) -> Option<i64> {
             libc::mprotect(s as *mut _, (e - s) as usize, libc::PROT_NONE);
         }
         for (s, e) in outside {
-            libc::munmap(s as *mut _, (e - s) as usize);
+            super::binder::unmap(s, e - s);
         }
     }
     maps.unmap(addr, len);
@@ -360,7 +360,7 @@ fn unmap_own(child: &Process, inherited: &Maps) {
     for (s, e) in own {
         for (a, b) in split(s, e, inherited).1 {
             // SAFETY: the child's own mapping; it runs no more here.
-            unsafe { libc::munmap(a as *mut _, (b - a) as usize) };
+            super::binder::unmap(a, b - a);
         }
     }
 }

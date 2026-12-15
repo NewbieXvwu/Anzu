@@ -13,5 +13,6 @@ security context: ok
 descriptor: ok
 reply sent: ok
 reply arrives: ok
+receive area retired: ok
 unknown ioctl: ok
 close: ok

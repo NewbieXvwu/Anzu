@@ -1489,9 +1489,44 @@ fn replacement_receive_area_stays_untouched() {
         ..
     } = world();
     let base = svc.region + AREA_AT;
+    let dev = svc.dev.clone();
+    assert_eq!(dev.change_mapping(base, 4096, || -1), -1);
+    dev.change_mapping(base + AREA_LEN as u64, 4096, || 0);
+    assert_eq!(svc.talk(&[], true, true), Err(Error::Again));
+    dev.change_mapping(base + 16384, 16384, || 0);
     svc.host.mem = Arc::new(Mutex::new(vec![0xaa; 8 * REGION as usize]));
     let call = client.call(client_handle, ECHO, TF_ONE_WAY, b"marker", &[]);
     client.drain(&[call]);
-    let _ = svc.talk(&[], true, true);
+    assert_eq!(svc.talk(&[], true, true), Err(Error::Invalid));
     assert_eq!(svc.get(base, 6), vec![0xaa; 6]);
+}
+
+#[test]
+fn fixed_replacement_serializes_with_delivery() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let dev = svc.dev.clone();
+    let base = svc.region + AREA_AT;
+    let call = client.call(client_handle, ECHO, TF_ONE_WAY, b"payload", &[]);
+    client.drain(&[call]);
+    let mem = svc.host.mem.clone();
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            gate.wait();
+            svc.talk(&[], true, true)
+        });
+        dev.change_mapping(base, AREA_LEN as u64, || {
+            gate.wait();
+            let at = (base - MEM_BASE) as usize;
+            mem.lock().unwrap()[at..at + AREA_LEN].fill(0xaa);
+            base as i64
+        });
+        assert_eq!(read.join().unwrap(), Err(Error::Invalid));
+    });
+    assert_eq!(svc.get(base, 7), vec![0xaa; 7]);
 }
