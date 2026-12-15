@@ -4,7 +4,8 @@
 //!
 //! A concrete backend (such as `rutabaga_gfx` in a later issue, or
 //! [`crate::FakeBackend`] in tests) reports device capabilities, serves
-//! capability sets, and manages renderer contexts and resource lifetimes.
+//! capability sets, and manages renderer contexts, resources, blob mappings,
+//! and host transfers.
 
 /// Maximum valid virtio-gpu capset identifier (`MAX_CAPSET_ID` in
 /// `drivers/gpu/drm/virtio/virtgpu_drv.h`).
@@ -99,7 +100,8 @@ impl Default for BackendFeatures {
 }
 
 /// Validated parameters passed to [`Backend::create_context`] when
-/// `DRM_IOCTL_VIRTGPU_CONTEXT_INIT` initializes a file's renderer context.
+/// `DRM_IOCTL_VIRTGPU_CONTEXT_INIT` or an implicit 3D operation initializes a
+/// file's renderer context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextInitParams {
     /// Unique per-open context ID (1-based, matching `virtio_gpu_driver_open`
@@ -113,6 +115,81 @@ pub struct ContextInitParams {
     pub poll_rings_mask: u64,
     /// Optional explicit debug name (`VIRTGPU_CONTEXT_PARAM_DEBUG_NAME`).
     pub debug_name: Option<String>,
+}
+
+/// Parameters for creating a classic 2D/3D or dumb virtio-gpu resource
+/// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtio_gpu_resource_create_ioctl`,
+/// and `drivers/gpu/drm/virtio/virtgpu_gem.c`, `virtio_gpu_mode_dumb_create`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceCreateParams {
+    pub ctx_id: Option<u32>,
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub nr_samples: u32,
+    pub flags: u32,
+    pub size: u64,
+    pub virgl: bool,
+    pub dumb: bool,
+}
+
+/// Parameters for creating a blob resource
+/// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtio_gpu_resource_create_blob_ioctl`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceCreateBlobParams {
+    pub ctx_id: Option<u32>,
+    pub blob_mem: u32,
+    pub blob_flags: u32,
+    pub blob_id: u64,
+    pub size: u64,
+    /// Optional inline command buffer submitted before blob creation.
+    pub cmd: Option<Vec<u8>>,
+}
+
+/// 3D box for host/guest transfers (`struct drm_virtgpu_3d_box`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferBox {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
+/// Parameters for `TRANSFER_TO_HOST` and `TRANSFER_FROM_HOST`
+/// (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferParams {
+    pub ctx_id: Option<u32>,
+    pub resource_id: u32,
+    pub box_: TransferBox,
+    pub level: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub layer_stride: u32,
+}
+
+/// Host-visible mapping returned by [`Backend::map_blob`] for the runtime to
+/// hand to `mmap` (since guest addresses are host addresses in Anzu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobMapping {
+    /// Host pointer address (`as *mut u8` when handed to the runtime).
+    pub addr: usize,
+    /// Mapping length in bytes.
+    pub size: usize,
+}
+
+impl BlobMapping {
+    /// Returns the raw host pointer for the runtime's `mmap` path.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.addr as *mut u8
+    }
 }
 
 /// Renderer backend driven by [`crate::DrmDevice`] and [`crate::DrmFile`].
@@ -148,7 +225,34 @@ pub trait Backend: Send {
     /// Destroys a previously created renderer context when its file closes.
     fn destroy_context(&mut self, ctx_id: u32);
 
-    /// Destroys a backend resource once its last GEM handle (and later
-    /// `DmaBuf`) is gone.
+    /// Creates a classic 2D/3D or dumb resource with the given `resource_id`.
+    fn create_resource(
+        &mut self,
+        resource_id: u32,
+        params: &ResourceCreateParams,
+    ) -> Result<(), i64>;
+
+    /// Creates a blob resource with the given `resource_id`.
+    fn create_blob(
+        &mut self,
+        resource_id: u32,
+        params: &ResourceCreateBlobParams,
+    ) -> Result<(), i64>;
+
+    /// Maps a resource or blob into host memory, returning the pointer and
+    /// size the runtime hands to `mmap`.
+    fn map_blob(&mut self, resource_id: u32) -> Result<BlobMapping, i64>;
+
+    /// Unmaps a previously mapped resource or blob (if mapped).
+    fn unmap_blob(&mut self, resource_id: u32);
+
+    /// Transfers data from guest backing storage to the host resource.
+    fn transfer_to_host(&mut self, params: &TransferParams) -> Result<(), i64>;
+
+    /// Transfers data from the host resource into guest backing storage.
+    fn transfer_from_host(&mut self, params: &TransferParams) -> Result<(), i64>;
+
+    /// Destroys a backend resource once its last GEM handle and last
+    /// [`crate::DmaBuf`] are gone.
     fn destroy_resource(&mut self, resource_id: u32);
 }
