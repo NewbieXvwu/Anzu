@@ -41,6 +41,13 @@ impl<F: Clone> FdTable<F> {
         }
     }
 
+    /// Moves the bound to `limit`, as a new `RLIMIT_NOFILE` soft limit
+    /// does: descriptors already open at or above it stay open, but no new
+    /// one is handed out there.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(i32::MAX as usize);
+    }
+
     /// The file `fd` names.
     pub fn get(&self, fd: i32) -> Option<&F> {
         let i = usize::try_from(fd).ok()?;
@@ -188,6 +195,24 @@ mod tests {
         assert_eq!(t.replace(-1, 'd', false), Err(EBADF));
         // The gap below 5 is still free, lowest first.
         assert_eq!(t.insert('e', false), Ok(1));
+    }
+
+    #[test]
+    fn a_lower_limit_keeps_open_descriptors() {
+        let mut t = FdTable::new(8);
+        for c in ['a', 'b', 'c', 'd'] {
+            t.insert(c, false).unwrap();
+        }
+        t.set_limit(2);
+        assert_eq!(t.get(3), Some(&'d'));
+        assert_eq!(t.remove(1), Some('b'));
+        assert_eq!(t.insert('e', false), Ok(1));
+        assert_eq!(t.insert('f', false), Err(EMFILE));
+        assert_eq!(t.insert_from(2, 'f', false), Err(EINVAL));
+        assert_eq!(t.replace(2, 'f', false), Err(EBADF));
+        assert_eq!(t.remove(3), Some('d'));
+        t.set_limit(usize::MAX);
+        assert_eq!(t.insert('g', false), Ok(3));
     }
 
     #[test]
