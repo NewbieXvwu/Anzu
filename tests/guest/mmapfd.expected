@@ -1,0 +1,23 @@
+alpha, beta and gamma have different inodes: ok
+close: descriptor closed: ok
+close: mapping has alpha bytes: ok
+close: maps perms rw-s: ok
+close: maps offset 0: ok
+close: maps inode is alpha's: ok
+close: maps path ends in /mmapfd/alpha: ok
+close: shared write reaches the file: ok
+dup3: descriptor replaced: ok
+dup3: mapping has alpha bytes: ok
+dup3: maps perms r--p: ok
+dup3: maps offset 16384: ok
+dup3: maps inode is alpha's: ok
+dup3: maps path ends in /mmapfd/alpha: ok
+reuse: descriptor reopened at the same number: ok
+reuse: mapping has alpha bytes: ok
+reuse: maps perms rw-p: ok
+reuse: maps offset 32768: ok
+reuse: maps inode is alpha's: ok
+reuse: maps path ends in /mmapfd/alpha: ok
+reuse: private write stays in the mapping: ok
+reuse: private write leaves the file alone: ok
+scratch directory removed: ok

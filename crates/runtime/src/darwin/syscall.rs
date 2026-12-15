@@ -4,6 +4,8 @@
 //! descriptors are host ones. Signal calls and `clone`, which need the
 //! guest's registers, are answered in `signal.rs` before these.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anzu_abi::errno::*;
@@ -14,6 +16,19 @@ use super::{files, fs, vm};
 use crate::errno::from_darwin;
 
 static STRACE: AtomicBool = AtomicBool::new(false);
+
+/// Host directory of the `mmap` descriptor-race test hook: when set, `mmap`
+/// waits after placing a mapping until the guest test program has done its
+/// close or dup3 and written `resumed` there. `tests/guest/check.sh` sets it
+/// for the `mmapfd` program only; nothing waits when it is unset.
+static TEST_MMAP_HOOK: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the `mmap` test hook directory (`ANZU_TEST_MMAP_HOOK_DIR`).
+pub fn set_test_mmap_hook(dir: Option<PathBuf>) {
+    if let Some(dir) = dir {
+        let _ = TEST_MMAP_HOOK.set(dir);
+    }
+}
 
 /// Logs every system call to stderr when set (`ANZU_STRACE=1`).
 pub fn set_strace(on: bool) {
@@ -52,6 +67,11 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     let mut maps = vm::maps();
     let r = place(addr, len, prot, flags, fd, off);
     if r >= 0 {
+        // The hook pauses only for file mappings: an anonymous mapping has no
+        // descriptor whose close or dup3 could race the bookkeeping.
+        if flags & LINUX_MAP_ANONYMOUS == 0 {
+            test_pause_after_place();
+        }
         let shared = flags & LINUX_MAP_SHARED != 0;
         let file = (flags & LINUX_MAP_ANONYMOUS == 0)
             .then(|| files::get(fd as i32).ok())
@@ -71,6 +91,23 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         forget_uffd(r as u64, vm::pages(len));
     }
     r
+}
+
+/// Holds `mmap` after the mapping is placed and before it is recorded, for
+/// the `mmapfd` guest test: the guest writes `resumed` once its racing
+/// thread has closed or replaced the descriptor.
+fn test_pause_after_place() {
+    let Some(dir) = TEST_MMAP_HOOK.get() else {
+        return;
+    };
+    if std::fs::write(dir.join("placed"), b"1").is_err() {
+        return;
+    }
+    let resumed = dir.join("resumed");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !resumed.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// A mapping call replaced `start..start + len`: userfaultfd registrations

@@ -34,7 +34,7 @@ use crate::cpu::{CpuModel, DARWIN_FEATURE_SYSCTLS, Features, HostCpu};
 use crate::profile::{Profile, ProfilePolicy, ProfileTable};
 use crate::vfs::Root;
 
-pub use syscall::set_strace;
+pub use syscall::{set_strace, set_test_mmap_hook};
 
 const STACK_SIZE: usize = 8 << 20;
 
