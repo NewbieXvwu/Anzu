@@ -37,6 +37,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from contextlib import ExitStack
 
 REPO = "https://dl.google.com/android/repository/"
 # The SDK manager reads one XML per tag; arm64 16 KB images are under these.
@@ -252,7 +253,7 @@ def unpack_apexes(rootfs, wanted, scratch):
              for f in sorted(os.listdir(os.path.join(rootfs, d, "apex")))]
     for path in files:
         file = os.path.relpath(path, rootfs)
-        if not file.endswith(".apex"):
+        if not file.endswith((".apex", ".capex")):
             continue
         with zipfile.ZipFile(path) as z:
             name = apex_name(z.read("apex_manifest.pb"))
@@ -262,8 +263,18 @@ def unpack_apexes(rootfs, wanted, scratch):
                 log(f"apex {name}: skipping {file}, {found[name]} unpacked")
                 continue
             payload = os.path.join(scratch, name + ".img")
-            with z.open("apex_payload.img") as src, open(payload, "wb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 22)
+            # CAPEX keeps the manifest in the outer archive but puts the
+            # payload in original_apex. Open it only after selection.
+            with ExitStack() as stack:
+                archive = z
+                if file.endswith(".capex"):
+                    try:
+                        original = stack.enter_context(z.open("original_apex"))
+                        archive = stack.enter_context(zipfile.ZipFile(original))
+                    except (KeyError, zipfile.BadZipFile) as exc:
+                        raise SystemExit(f"{file}: invalid original_apex: {exc}") from exc
+                with archive.open("apex_payload.img") as src, open(payload, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 22)
         unpack_fs(payload, os.path.join(rootfs, "apex", name))
         os.remove(payload)
         found[name] = file
