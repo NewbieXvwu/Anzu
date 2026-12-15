@@ -989,6 +989,18 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             bytes[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
         }
     }
+    // PT_LOAD owns only its declared file interval. The page prefix
+    // can alias another load whose instructions have since been patched.
+    let mut elf_out = data.to_vec();
+    for (l, bytes) in &guest_loads {
+        if l.filesz != 0 {
+            let start = l.offset as usize;
+            let prefix = (l.offset - page_down(l.offset)) as usize;
+            elf_out[start..start + l.filesz as usize].copy_from_slice(&bytes[prefix..]);
+        }
+    }
+    // Take the mapped prefix from the completed file even when the loads
+    // appear in a different virtual-address order.
     let mut segments = Vec::new();
     for (i, (l, bytes)) in guest_loads.iter().enumerate() {
         let vmaddr = page_down(l.vaddr) - elf_base + GUEST_OFFSET;
@@ -997,13 +1009,13 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             vmaddr,
             vmsize: page_up(l.vaddr + l.memsz) - page_down(l.vaddr),
             prot: vm_prot(l.flags),
-            data: bytes.clone(),
+            data: if bytes.is_empty() {
+                Vec::new()
+            } else {
+                let start = page_down(l.offset) as usize;
+                elf_out[start..start + bytes.len()].to_vec()
+            },
         });
-    }
-    let mut elf_out = data.to_vec();
-    for (l, bytes) in &guest_loads {
-        let start = page_down(l.offset) as usize;
-        elf_out[start..start + bytes.len()].copy_from_slice(bytes);
     }
     let raw_phdr = |i: usize| &data[old_phoff + i * PHENT..old_phoff + (i + 1) * PHENT];
     let new_phdr_entry = Phdr {
