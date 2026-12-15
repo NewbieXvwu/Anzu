@@ -330,6 +330,13 @@ const POLLWRNORM: i16 = 0x100;
 const POLLWRBAND: i16 = 0x200;
 /// What poll reports whether asked or not.
 const ALWAYS: i16 = POLLERR | POLLHUP | POLLNVAL;
+// fs/select.c: what each select set reports (POLLIN_SET, POLLOUT_SET and
+// POLLEX_SET), and so the revents that answer a `pselect6` wait. All three
+// include POLLNVAL for a descriptor closed during the wait; at entry the
+// call checks every descriptor in a set and fails with EBADF instead.
+const SELECT_IN: i16 = POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR | POLLNVAL;
+const SELECT_OUT: i16 = POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR | POLLNVAL;
+const SELECT_EX: i16 = POLLPRI | POLLNVAL;
 /// The bits Linux and Darwin agree on: IN, PRI, OUT, ERR, HUP, NVAL,
 /// RDNORM and RDBAND.
 const SHARED: i16 = 0xff;
@@ -345,7 +352,20 @@ fn to_host(events: i16) -> i16 {
     h
 }
 
+/// Maps host `revents` back to Linux's. The low bits Linux and Darwin share
+/// pass through when asked for (or always, for `ALWAYS`), and the Linux
+/// write-band bit is what Darwin calls `POLLWRNORM`.
+///
+/// Darwin's `poll` reports read readiness for `POLLPRI` on a pipe: a pipe
+/// with data answers `POLLPRI`, and a hung-up one answers `POLLPRI|POLLHUP`
+/// (`revents` 0x12 for `events` 0x2). Linux's `pipe_poll` never sets
+/// `EPOLLPRI`, so a Linux guest sees only `POLLHUP` (0x10). Guest sockets
+/// are runtime objects and a host descriptor is a pipe or a file, so host
+/// `POLLPRI` is never the guest's exceptional readiness and is dropped.
+/// `to_host` still requests `POLLPRI`, so a PRI-only poll wakes on the
+/// hangup and reports `POLLHUP`, as Linux does.
 fn from_host(revents: i16, events: i16) -> i16 {
+    let revents = revents & !POLLPRI;
     let mut l = revents & SHARED & (events | ALWAYS);
     if revents & POLLOUT != 0 && events & POLLWRNORM != 0 {
         l |= POLLWRNORM;
@@ -378,7 +398,10 @@ pub(super) fn ppoll(a: [u64; 6]) -> i64 {
         // SAFETY: the guest passed nfds pollfd structures.
         unsafe { std::slice::from_raw_parts_mut(a[0] as *mut PollFd, nfds) }
     };
-    let mut wait = || poll(fds, timeout);
+    // Every bit ppoll asks for answers, and poll already limits revents to
+    // the asked events and the bits it always reports.
+    let report = vec![-1i16; nfds];
+    let mut wait = || poll(fds, timeout, &report);
     let r = if a[3] != 0 {
         if a[4] != 8 {
             return -EINVAL;
@@ -402,10 +425,6 @@ pub(super) fn pselect6(a: [u64; 6]) -> i64 {
     // Linux reads no further than its descriptor table; bionic's fd_set
     // ends at FD_SETSIZE.
     const FD_SETSIZE: usize = 1024;
-    // fs/select.c: what each set reports.
-    const IN: i16 = POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR;
-    const OUT: i16 = POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR;
-    const EX: i16 = POLLPRI;
     let Ok(n) = usize::try_from(a[0] as i32) else {
         return -EINVAL;
     };
@@ -443,7 +462,7 @@ pub(super) fn pselect6(a: [u64; 6]) -> i64 {
     };
     let mut fds = Vec::new();
     for fd in 0..n {
-        let events = [IN, OUT, EX]
+        let events = [SELECT_IN, SELECT_OUT, SELECT_EX]
             .iter()
             .enumerate()
             .filter(|&(set, _)| has(set, fd))
@@ -459,7 +478,11 @@ pub(super) fn pselect6(a: [u64; 6]) -> i64 {
             });
         }
     }
-    let mut wait = || poll(&mut fds, timeout);
+    // The descriptor was polled for the union of the sets it is in, which
+    // is what those sets report (fs/select.c: POLLIN_SET, POLLOUT_SET and
+    // POLLEX_SET): only revents in that mask answer the wait.
+    let report: Vec<i16> = fds.iter().map(|p| p.events).collect();
+    let mut wait = || poll(&mut fds, timeout, &report);
     let r = match mask {
         Some(set) => signal::with_wait_mask(set, wait),
         None => wait(),
@@ -468,7 +491,7 @@ pub(super) fn pselect6(a: [u64; 6]) -> i64 {
         return -e;
     }
     let mut count = 0;
-    for (set, bits) in sets.into_iter().zip([IN, OUT, EX]) {
+    for (set, bits) in sets.into_iter().zip([SELECT_IN, SELECT_OUT, SELECT_EX]) {
         let Some(set) = set else { continue };
         let asked = set.to_vec();
         set.fill(0);
@@ -483,11 +506,12 @@ pub(super) fn pselect6(a: [u64; 6]) -> i64 {
     count
 }
 
-/// Polls `fds` until one is ready, `timeout` passes or a signal is due.
+/// Polls `fds` until one answers, `timeout` passes or a signal is due.
 /// Runtime objects alone wait on a private epoll set; host descriptors go
 /// to the host's poll, in slices, so that the objects and a due signal are
-/// seen too.
-fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize, i64> {
+/// seen too. `report[i]` holds the revents bits that count as an answer
+/// for `fds[i]`.
+fn poll(fds: &mut [PollFd], timeout: Option<Duration>, report: &[i16]) -> Result<usize, i64> {
     let deadline = timeout.map(|d| Instant::now() + d);
     // The open files, held for the call.
     let mut held = Vec::new();
@@ -540,19 +564,104 @@ fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize, i64> {
         }
         Some(ep)
     };
-    let r = poll_loop(fds, ep.as_deref(), &mut hosts, bad, deadline);
+    let r = poll_loop(
+        fds,
+        ep.as_deref(),
+        &objects,
+        &mut hosts,
+        bad,
+        deadline,
+        report,
+    );
     if let Some(ep) = ep {
         ep.close();
     }
     r
 }
 
+/// Stores the revents a poll round reported for `fds[i]` and returns
+/// whether they answer. `report[i]` holds the bits that count; a descriptor
+/// reporting only other bits stays `quiet`: left out of the blocking polls
+/// and checked again each slice.
+fn record(fds: &mut [PollFd], report: &[i16], quiet: &mut [bool], i: usize, revents: i16) -> bool {
+    fds[i].revents = revents;
+    let answers = revents & report[i] != 0;
+    quiet[i] = revents != 0 && !answers;
+    answers
+}
+
+/// Records what an epoll wait returned for the runtime objects.
+fn observe_objects(
+    fds: &mut [PollFd],
+    report: &[i16],
+    quiet: &mut [bool],
+    events: &[EpollEvent],
+) -> usize {
+    let mut n = 0;
+    for e in events {
+        let i = e.data as usize;
+        let bits = e.events as i16 & (fds[i].events | ALWAYS);
+        n += record(fds, report, quiet, i, bits) as usize;
+    }
+    n
+}
+
+/// Polls the host descriptors `hosts[k]` for the `k` in `which`, for at
+/// most `t`, and records the results. A poll cut short by a signal returns
+/// nothing: the caller checks for the signal after the other descriptors.
+fn poll_hosts(
+    fds: &mut [PollFd],
+    report: &[i16],
+    quiet: &mut [bool],
+    hosts: &[(usize, libc::pollfd)],
+    which: &[usize],
+    t: Duration,
+) -> Result<usize, i64> {
+    let mut h: Vec<libc::pollfd> = which.iter().map(|&k| hosts[k].1).collect();
+    let ms = t.as_micros().div_ceil(1000) as i32;
+    // SAFETY: h holds h.len() pollfd structures.
+    let r = unsafe { libc::poll(h.as_mut_ptr(), h.len() as libc::nfds_t, ms) };
+    if r < 0 {
+        let e = super::syscall::errno();
+        return if e == -EINTR { Ok(0) } else { Err(-e) };
+    }
+    let mut n = 0;
+    if r > 0 {
+        for (&k, p) in which.iter().zip(&h) {
+            let i = hosts[k].0;
+            let bits = from_host(p.revents, fds[i].events);
+            n += record(fds, report, quiet, i, bits) as usize;
+            if p.revents != 0 && bits == 0 {
+                // The host reported bits that mean nothing to the guest:
+                // Darwin's poll echoes POLLPRI for a readable pipe even
+                // when only POLLPRI was asked for. Keep the descriptor out
+                // of the blocking polls so its persistent readiness cannot
+                // spin the wait; it is asked again each slice.
+                quiet[i] = true;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Polls `fds` until one answers, `timeout` passes or a signal is due.
+/// Runtime objects wait on a private epoll set; host descriptors go to the
+/// host's poll, in slices, so that the objects and a due signal are seen
+/// too. `report[i]` holds the revents bits that answer for `fds[i]`: every
+/// bit for `ppoll`, and for `pselect6` the bits of the sets the descriptor
+/// is in (fs/select.c: POLLIN_SET, POLLOUT_SET and POLLEX_SET). A
+/// descriptor reporting only other bits, such as a pipe's POLLHUP against
+/// the exception set, is left out of the blocking polls and looked at
+/// again each slice: a persistent hangup neither ends the wait nor spins
+/// it.
 fn poll_loop(
     fds: &mut [PollFd],
     ep: Option<&Epoll>,
+    objects: &[(usize, Arc<dyn Pollable>)],
     hosts: &mut [(usize, libc::pollfd)],
     bad: usize,
     deadline: Option<Instant>,
+    report: &[i16],
 ) -> Result<usize, i64> {
     let slice = if ep.is_some() {
         Duration::from_millis(10)
@@ -560,49 +669,58 @@ fn poll_loop(
         Duration::from_millis(100)
     };
     let mut events = vec![EpollEvent::default(); fds.len().max(1)];
+    // Descriptors that last reported only bits no requested set reports.
+    let mut quiet = vec![false; fds.len()];
     loop {
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let mut n = bad;
-        if let Some(ep) = ep {
-            let k = if hosts.is_empty() && bad == 0 {
-                // Objects alone: one exact wait.
-                timed(left, |t| {
-                    interruptible(|w| ep.wait(&mut events, t, Some(w)))
-                })?
+        let mut active_hosts = Vec::new();
+        let mut quiet_hosts = Vec::new();
+        for (k, (i, _)) in hosts.iter().enumerate() {
+            if quiet[*i] {
+                quiet_hosts.push(k);
             } else {
-                ep.wait(&mut events, Some(Duration::ZERO), None)?
-            };
-            for e in &events[..k] {
-                let p = &mut fds[e.data as usize];
-                p.revents = e.events as i16 & (p.events | ALWAYS);
-                if p.revents != 0 {
-                    n += 1;
-                }
-            }
-            if hosts.is_empty() {
-                return Ok(n);
+                active_hosts.push(k);
             }
         }
-        if !hosts.is_empty() {
+        let quiet_objects = objects.iter().any(|(i, _)| quiet[*i]);
+        let mut blocked = false;
+        if let Some(ep) = ep {
+            if active_hosts.is_empty() && !quiet_objects && bad == 0 {
+                // Runtime objects can hold the wait alone, also when only
+                // quiet hosts remain: those are looked at after it.
+                let t = if hosts.is_empty() {
+                    left
+                } else {
+                    Some(left.map_or(slice, |l| l.min(slice)))
+                };
+                let k = timed(t, |t| interruptible(|w| ep.wait(&mut events, t, Some(w))))?;
+                n += observe_objects(fds, report, &mut quiet, &events[..k]);
+                blocked = true;
+            } else {
+                let k = ep.wait(&mut events, Some(Duration::ZERO), None)?;
+                n += observe_objects(fds, report, &mut quiet, &events[..k]);
+            }
+        }
+        if !active_hosts.is_empty() {
             let t = if n > 0 {
                 Duration::ZERO
             } else {
                 left.map_or(slice, |l| l.min(slice))
             };
-            let mut h: Vec<libc::pollfd> = hosts.iter().map(|(_, p)| *p).collect();
-            let ms = t.as_micros().div_ceil(1000) as i32;
-            // SAFETY: h holds h.len() pollfd structures.
-            let r = unsafe { libc::poll(h.as_mut_ptr(), h.len() as libc::nfds_t, ms) };
-            if r > 0 {
-                for ((i, _), p) in hosts.iter().zip(&h) {
-                    let q = &mut fds[*i];
-                    q.revents = from_host(p.revents, q.events);
-                    if q.revents != 0 {
-                        n += 1;
-                    }
-                }
-            } else if r < 0 && super::syscall::errno() != -EINTR {
-                return Err(-super::syscall::errno());
+            n += poll_hosts(fds, report, &mut quiet, hosts, &active_hosts, t)?;
+            blocked = true;
+        }
+        if !quiet_hosts.is_empty() {
+            n += poll_hosts(fds, report, &mut quiet, hosts, &quiet_hosts, Duration::ZERO)?;
+        }
+        // A quiet object stays in the epoll set but outside the reported
+        // bits, so ask it directly; an error that clears puts it back in
+        // the blocking wait on the next round.
+        for (i, o) in objects {
+            if quiet[*i] {
+                let bits = o.poll_events() as i16 & (fds[*i].events | ALWAYS);
+                n += record(fds, report, &mut quiet, *i, bits) as usize;
             }
         }
         if n > 0 || left == Some(Duration::ZERO) {
@@ -613,5 +731,94 @@ fn poll_loop(
         }
         // Another thread's fork or stop: the wait goes on after it.
         signal::park();
+        if !blocked {
+            // Nothing could hold the wait: only quiet descriptors were left,
+            // or a quiet object kept epoll from waiting. Sleep out the slice,
+            // or what is left of the timeout, and look again; a signal ends
+            // the sleep.
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let t = left.map_or(slice, |l| l.min(slice));
+            if t > Duration::ZERO {
+                signal::wait_for_signal(Some(t));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `record` says of one descriptor polled for `events` when a
+    /// round reports `revents`: whether it answers, and whether it is left
+    /// quiet.
+    fn answers(events: i16, revents: i16) -> (bool, bool) {
+        let mut fds = [PollFd {
+            fd: 0,
+            events,
+            revents: 0,
+        }];
+        let report = [events];
+        let mut quiet = [false];
+        let answered = record(&mut fds, &report, &mut quiet, 0, revents);
+        (answered, quiet[0])
+    }
+
+    #[test]
+    fn select_sets_match_linux() {
+        // fs/select.c: POLLIN_SET, POLLOUT_SET and POLLEX_SET.
+        assert_eq!(
+            SELECT_IN,
+            POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR | POLLNVAL
+        );
+        assert_eq!(
+            SELECT_OUT,
+            POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR | POLLNVAL
+        );
+        assert_eq!(SELECT_EX, POLLPRI | POLLNVAL);
+    }
+
+    #[test]
+    fn hangup_only_answers_the_read_set() {
+        // A pipe reader with its writer closed reports POLLHUP. A poll with
+        // only POLLPRI asked for reports revents 0x10, and only the read
+        // set reports a hangup: the write and exception sets must wait on.
+        assert_eq!(answers(SELECT_IN, POLLHUP), (true, false));
+        assert_eq!(answers(SELECT_OUT, POLLHUP), (false, true));
+        assert_eq!(answers(SELECT_EX, POLLHUP), (false, true));
+        // A descriptor in the read and exception sets answers through the
+        // read set; its revents still hold only POLLHUP.
+        assert_eq!(answers(SELECT_IN | SELECT_EX, POLLHUP), (true, false));
+        // A priority event answers the exception set only.
+        assert_eq!(answers(SELECT_EX, POLLPRI), (true, false));
+        // An error answers the read and write sets, not the exception set.
+        assert_eq!(answers(SELECT_IN, POLLERR), (true, false));
+        assert_eq!(answers(SELECT_OUT, POLLERR), (true, false));
+        assert_eq!(answers(SELECT_EX, POLLERR), (false, true));
+        // POLLNVAL answers every set: a descriptor closed during the wait
+        // is reported by whichever sets hold it (fs/select.c: all three
+        // sets name EPOLLNVAL). The call pre-checks descriptors instead.
+        assert_eq!(answers(SELECT_IN, POLLNVAL), (true, false));
+        assert_eq!(answers(SELECT_OUT, POLLNVAL), (true, false));
+        assert_eq!(answers(SELECT_EX, POLLNVAL), (true, false));
+        // A pipe with room to write answers the write set.
+        assert_eq!(answers(SELECT_OUT, POLLOUT), (true, false));
+        // Nothing reported is not quiet: the descriptor can block again.
+        assert_eq!(answers(SELECT_EX, 0), (false, false));
+        // ppoll counts every bit it asked for.
+        assert_eq!(answers(!0, POLLHUP), (true, false));
+        assert_eq!(answers(!0, POLLPRI), (true, false));
+    }
+
+    #[test]
+    fn host_pollpri_is_not_guest_pri() {
+        // Darwin's poll answers read readiness on a pipe with POLLPRI too;
+        // Linux's pipe never reports it. A hangup still comes through.
+        assert_eq!(from_host(POLLPRI | POLLHUP, SELECT_EX), POLLHUP);
+        assert_eq!(from_host(POLLPRI | POLLHUP, SELECT_IN | SELECT_EX), POLLHUP);
+        assert_eq!(
+            from_host(POLLIN | POLLPRI | POLLHUP, SELECT_IN),
+            POLLIN | POLLHUP
+        );
     }
 }
