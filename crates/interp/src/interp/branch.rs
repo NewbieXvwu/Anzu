@@ -17,7 +17,7 @@
 
 use super::alu::sign_extend;
 use super::{Aarch64Interp, Flags, Step, reg_field};
-use crate::mem::Memory;
+use crate::mem::{CacheOp, Memory};
 use crate::sysreg::{PstateImm, SysRegHandler, key as sysreg};
 
 impl Aarch64Interp {
@@ -60,9 +60,9 @@ impl Aarch64Interp {
                     Step::Next
                 }
             }
-            // B.cond (bit 4 = 1 would be FEAT_HBC's BC.cond).
+            // B.cond (bit 4 = 0) and FEAT_HBC BC.cond (bit 4 = 1).
             0b010 => {
-                if (instr >> 24) & 3 != 0 || (instr >> 4) & 1 != 0 {
+                if (instr >> 24) & 3 != 0 {
                     return Step::Illegal;
                 }
                 if self.cond_holds(instr & 0xf) {
@@ -95,17 +95,39 @@ impl Aarch64Interp {
         }
     }
 
-    /// Unconditional branch (register): `BR`/`BLR`/`RET`. The PAuth forms
-    /// (`BRAA`, `RETAA`, …), `ERET` and `DRPS` are UNDEFINED here.
+    /// Unconditional branch (register): `BR`/`BLR`/`RET` and the PAuth forms
+    /// (`BRAA`/`BRAB`/`BRAAZ`/`BRABZ`, `BLRAA`/`BLRAB`/`BLRAAZ`/`BLRABZ`,
+    /// `RETAA`/`RETAB`) executing as plain branches with keys disabled.
+    /// `ERET`/`ERETAA`/`ERETAB` and `DRPS` remain UNDEFINED at EL0.
     fn exec_branch_reg(&mut self, instr: u32) -> Step {
-        if instr & 0xFE1F_FC1F != 0xD61F_0000 {
-            return Step::Illegal; // op2 != 11111, op3 != 0, or op4 != 0
+        if (instr >> 16) & 0x1f != 0x1f {
+            return Step::Illegal; // op2 != 11111
         }
-        let target = self.read_x(reg_field(instr, 5));
-        match (instr >> 21) & 0xf {
-            0b0000 | 0b0010 => {}
-            0b0001 => self.x[30] = self.pc.wrapping_add(4),
+        let opc = (instr >> 21) & 0xf;
+        let op3 = (instr >> 10) & 0x3f;
+        let rn = reg_field(instr, 5);
+        let op4 = instr & 0x1f;
+
+        let (target_reg, link) = match (opc, op3, op4) {
+            // Plain BR / BLR / RET.
+            (0b0000 | 0b0010, 0, 0) => (rn, false),
+            (0b0001, 0, 0) => (rn, true),
+            // BRAAZ / BRABZ (Z=0, op3=00001M, op4=11111).
+            (0b0000, 0b000010 | 0b000011, 31) => (rn, false),
+            // BLRAAZ / BLRABZ (Z=0, op3=00001M, op4=11111).
+            (0b0001, 0b000010 | 0b000011, 31) => (rn, true),
+            // RETAA / RETAB (Z=0, op3=00001M, Rn=11111, op4=11111) -> X30.
+            (0b0010, 0b000010 | 0b000011, 31) if rn == 31 => (30, false),
+            // BRAA / BRAB (Z=1, op3=00001M, Rm in op4).
+            (0b1000, 0b000010 | 0b000011, _) => (rn, false),
+            // BLRAA / BLRAB (Z=1, op3=00001M, Rm in op4).
+            (0b1001, 0b000010 | 0b000011, _) => (rn, true),
             _ => return Step::Illegal,
+        };
+
+        let target = self.read_x(target_reg);
+        if link {
+            self.x[30] = self.pc.wrapping_add(4);
         }
         self.pc = target;
         Step::Branched
@@ -131,8 +153,16 @@ impl Aarch64Interp {
 
         match op0 {
             0b00 => {
-                if l != 0 || rt != 31 {
-                    return Step::Illegal; // WFET/WFIT, …
+                if l != 0 {
+                    return Step::Illegal;
+                }
+                // FEAT_WFxT (`WFET Xt`, `WFIT Xt`): behaves like `WFE`/`WFI`
+                // and advances immediately so spin-wait loops make progress.
+                if op1 == 0b011 && crn == 0b0001 && crm == 0b0000 && matches!(op2, 0b000 | 0b001) {
+                    return Step::Next;
+                }
+                if rt != 31 {
+                    return Step::Illegal;
                 }
                 if crn == 0b0100 {
                     return self.exec_msr_imm(op1, crm, op2, sysregs);
@@ -141,11 +171,18 @@ impl Aarch64Interp {
                     return Step::Illegal;
                 }
                 match crn {
-                    // HINT space: NOP, YIELD, WFE, WFI, SEV, SEVL, and every
-                    // hint a newer extension allocated (PACIASP/AUTIASP/BTI/
-                    // XPACLRI/…) — architecturally NOPs on a CPU without the
-                    // feature.
-                    0b0010 => Step::Next,
+                    // HINT space: NOP, YIELD, WFE, WFI, SEV, SEVL, BTI*, CSDB,
+                    // ESB, PSB, TSB, CLRBHB, CHKFEAT, and PAuth hint forms
+                    // (PACI*SP/AUTI*SP/PACIBZ/…) execute as NOPs with PAuth
+                    // keys and BTI disabled, except XPACLRI (HINT #7, CRm=0,
+                    // op2=7), which strips PAC bits from X30 regardless of key
+                    // enable state.
+                    0b0010 => {
+                        if crm == 0 && op2 == 7 {
+                            self.x[30] = super::strip_pac(self.x[30], false);
+                        }
+                        Step::Next
+                    }
                     // Barriers.
                     0b0011 => match op2 {
                         0b010 => {
@@ -256,9 +293,23 @@ impl Aarch64Interp {
                 }
                 Step::Next
             }
-            SYS_IC_IVAU => Step::Next,
-            // DC CVAP / DC CVADP: FEAT_DPB / FEAT_DPB2.
-            SYS_DC_CVAC | SYS_DC_CVAU | SYS_DC_CIVAC | SYS_DC_CVAP | SYS_DC_CVADP => Step::Next,
+            SYS_IC_IVAU | SYS_DC_CVAC | SYS_DC_CVAU | SYS_DC_CIVAC | SYS_DC_CVAP | SYS_DC_CVADP => {
+                let op = match (instr >> 5) & 0x3fff {
+                    SYS_DC_CVAC => CacheOp::DataCleanPoc,
+                    SYS_DC_CVAU => CacheOp::DataCleanPou,
+                    SYS_DC_CIVAC => CacheOp::DataCleanInvalidatePoc,
+                    SYS_DC_CVAP => CacheOp::DataCleanPop,
+                    SYS_DC_CVADP => CacheOp::DataCleanPodp,
+                    _ => CacheOp::InsnInvalidatePou,
+                };
+                if let Err(fault_addr) = mem.cache_op(self.read_x(rt), op) {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: false,
+                    };
+                }
+                Step::Next
+            }
             _ => Step::Illegal,
         }
     }

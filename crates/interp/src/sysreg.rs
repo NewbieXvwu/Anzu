@@ -107,6 +107,7 @@ impl DefaultSysRegs {
             ID_AA64PFR0_EL1 => Some(self.id_regs.id_aa64pfr0_el1),
             ID_AA64ISAR0_EL1 => Some(self.id_regs.id_aa64isar0_el1),
             ID_AA64ISAR1_EL1 => Some(self.id_regs.id_aa64isar1_el1),
+            ID_AA64ISAR2_EL1 => Some(self.id_regs.id_aa64isar2_el1),
             ID_AA64MMFR2_EL1 => Some(self.id_regs.id_aa64mmfr2_el1),
             ID_AA64DFR0_EL1 => Some(0x6),
             ID_AA64MMFR0_EL1 => Some(0xFF00_0000),
