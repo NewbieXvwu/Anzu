@@ -176,6 +176,24 @@ impl Process {
         Some(f(unsafe { &*(*t as *const Task) }))
     }
 
+    /// Calls `f` with each live thread of this process until it returns
+    /// `Some`, the first thread (the leader) first.
+    pub fn find_thread<R>(&self, mut f: impl FnMut(&Task) -> Option<R>) -> Option<R> {
+        let threads = self.threads.lock().unwrap();
+        let leader = threads.get(&self.pid()).copied();
+        for t in leader
+            .into_iter()
+            .chain(threads.values().copied().filter(|t| Some(*t) != leader))
+        {
+            // SAFETY: a task leaves the table before it is freed, and the
+            // lock keeps it there.
+            if let Some(r) = f(unsafe { &*(t as *const Task) }) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
     /// Ends the process after its last thread left, with Linux wait status
     /// `status`: unmaps its memory, closes its descriptors, and tells the
     /// parent.

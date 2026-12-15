@@ -144,9 +144,10 @@ executable pages from signed images.
 
 ## Signals and processes (M2)
 
-- **Signals.** The runtime keeps each process's guest actions, and each
-  guest thread's mask, alternate stack and pending signals in that thread's
-  task (found through a host TSD key, which the system-call entry reads
+- **Signals.** The runtime keeps each process's guest actions and
+  process-directed pending signals (`kill`, `SIGCHLD`), and each guest
+  thread's mask, alternate stack and thread-directed pending signals in that
+  thread's task (found through a host TSD key, which the system-call entry reads
   through `TPIDRRO_EL0` without a call). It installs a host handler for the
   Darwin signal behind every Linux signal the guest catches (`SIGTRAP`
   always). A signal that arrives in guest code is delivered at once: the

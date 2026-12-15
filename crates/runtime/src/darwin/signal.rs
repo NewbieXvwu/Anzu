@@ -17,11 +17,15 @@
 //! handler, on the host's alternate stack, writes the frame if there is one
 //! and loads the target registers into the context Darwin resumes.
 //!
-//! The actions belong to the process; the mask, alternate stack, pending
-//! signals and switch target belong to each guest thread's [`Task`]. Host
-//! code and the host handler never touch that state at the same time: the
-//! handler runs on the thread it interrupts, reads the state only while
-//! guest code runs, and records a signal arriving in host code in atomics.
+//! The actions and process-directed pending signals (`kill`, `SIGCHLD`)
+//! belong to the process; the mask, alternate stack, thread-directed
+//! pending signals and switch target belong to each guest thread's
+//! [`Task`]. A process-directed signal stays pending for the process until
+//! a thread that does not block it takes it; the first such thread, the
+//! leader first, is woken. Host code and the host handler never touch that
+//! state at the same time: the handler runs on the thread it interrupts,
+//! reads the state only while guest code runs, and records a signal
+//! arriving in host code in atomics.
 //!
 //! [`Task`]: super::task::Task
 
@@ -62,10 +66,25 @@ impl<T> Shared<T> {
     }
 }
 
-/// A process's signal actions.
-#[derive(Default)]
+/// A process's signal actions and process-directed pending signals.
 pub(super) struct ProcessSignals {
     actions: Shared<Actions>,
+    /// Signals sent to the process as a whole or raised for it (`kill`,
+    /// `SIGCHLD`) that wait for a thread that does not block them, Linux's
+    /// shared pending set.
+    pending: AtomicU64,
+    /// The `siginfo` for each process-directed pending signal.
+    info: Shared<[SigInfo; NSIG as usize]>,
+}
+
+impl Default for ProcessSignals {
+    fn default() -> Self {
+        ProcessSignals {
+            actions: Shared::default(),
+            pending: AtomicU64::new(0),
+            info: Shared::new([[0; 128]; NSIG as usize]),
+        }
+    }
 }
 
 impl ProcessSignals {
@@ -86,6 +105,9 @@ static ROUTE_ALL: AtomicBool = AtomicBool::new(false);
 pub(super) struct TaskSignals {
     thread: Shared<Thread>,
     pending: AtomicU64,
+    /// The thread's mask, mirrored for other threads that pick a receiver
+    /// for a process-directed signal.
+    mask: AtomicU64,
     /// Signals accepted synchronously even while blocked by the guest.
     wanted: AtomicU64,
     info: Shared<[SigInfo; NSIG as usize]>,
@@ -100,6 +122,7 @@ impl Default for TaskSignals {
         TaskSignals {
             thread: Shared::new(Thread::default()),
             pending: AtomicU64::new(0),
+            mask: AtomicU64::new(0),
             wanted: AtomicU64::new(0),
             info: Shared::new([[0; 128]; NSIG as usize]),
             saved_mask: Shared::new(None),
@@ -263,22 +286,34 @@ fn ignored(s: u32) -> bool {
     a.handler == SIG_IGN || (a.handler == SIG_DFL && DEFAULT_IGNORED & bit(s) != 0)
 }
 
-/// The next pending signal the calling thread would take now, after
-/// dropping pending signals it ignores and does not block, which Linux
-/// discards.
-fn next_deliverable() -> Option<u32> {
-    let mask = thread().mask;
+/// Drops pending signals in `set` that the calling thread does not block
+/// and its process ignores, which Linux discards when dequeuing.
+fn drop_ignored(set: &AtomicU64, mask: u64) {
+    let p = set.load(Ordering::SeqCst);
     let mut drop = 0;
-    let p = pending().load(Ordering::SeqCst);
     for s in 1..=NSIG {
         if p & bit(s) != 0 && mask & bit(s) == 0 && ignored(s) {
             drop |= bit(s);
         }
     }
     if drop != 0 {
-        pending().fetch_and(!drop, Ordering::SeqCst);
+        set.fetch_and(!drop, Ordering::SeqCst);
     }
-    thread().next(pending().load(Ordering::SeqCst))
+}
+
+/// The next pending signal the calling thread would take now, after
+/// dropping pending signals it ignores and does not block, which Linux
+/// discards. A thread-directed signal comes before a process-directed one,
+/// as Linux's `dequeue_signal` takes `current->pending` first.
+fn next_deliverable() -> Option<u32> {
+    let mask = thread().mask;
+    drop_ignored(pending(), mask);
+    if let Some(s) = thread().next(pending().load(Ordering::SeqCst)) {
+        return Some(s);
+    }
+    let shared = &task::process().signals.pending;
+    drop_ignored(shared, mask);
+    thread().next(shared.load(Ordering::SeqCst))
 }
 
 pub(super) fn block_all() -> libc::sigset_t {
@@ -359,6 +394,8 @@ fn prepare(
     // pre-suspend mask written into the frame below.
     let active = thread().mask;
     let (addrs, stack, handler) = thread().deliver(actions(), ctx, s, active);
+    let masked = thread().mask;
+    sigs().mask.store(masked, Ordering::SeqCst);
     let fault = if SYNCHRONOUS & bit(s) != 0 {
         u64::from_le_bytes(info[16..24].try_into().unwrap())
     } else {
@@ -369,12 +406,23 @@ fn prepare(
     (addrs.frame, b, handler)
 }
 
-/// Takes the next pending signal the mask lets through, with its siginfo.
+/// Takes the next pending signal the mask lets through, with its siginfo:
+/// a thread-directed one first, then a process-directed one.
 fn take_pending() -> Option<(u32, SigInfo)> {
-    let s = thread().next(pending().load(Ordering::SeqCst))?;
-    pending().fetch_and(!bit(s), Ordering::SeqCst);
+    let mask = thread().mask;
+    drop_ignored(pending(), mask);
+    if let Some(s) = thread().next(pending().load(Ordering::SeqCst)) {
+        pending().fetch_and(!bit(s), Ordering::SeqCst);
+        // SAFETY: host signals are blocked by the caller.
+        return Some((s, unsafe { sigs().info.get()[s as usize - 1] }));
+    }
+    // SAFETY: the current thread is in this process.
+    let p = task::process();
+    drop_ignored(&p.signals.pending, mask);
+    let s = thread().next(p.signals.pending.load(Ordering::SeqCst))?;
+    p.signals.pending.fetch_and(!bit(s), Ordering::SeqCst);
     // SAFETY: host signals are blocked by the caller.
-    Some((s, unsafe { sigs().info.get()[s as usize - 1] }))
+    Some((s, unsafe { p.signals.info.get()[s as usize - 1] }))
 }
 
 /// Ends the process the way the default action of `s` would, from host
@@ -596,13 +644,43 @@ pub(super) fn queue_to(task: &task::Task, s: u32, info: SigInfo) {
     }
 }
 
+/// Queues `s` for process `p` from runtime code (`kill`, `SIGCHLD`), as
+/// Linux's process-wide pending set: the signal waits until a thread that
+/// does not block it takes it, including after a later mask change. A
+/// thread that can take it now is woken; the leader gets the first choice,
+/// as Linux's `complete_signal` does.
+pub(super) fn queue_process(p: &task::Process, s: u32, info: SigInfo) {
+    // A signal the target's own handler records at the same moment may
+    // overwrite this siginfo; Linux keeps only one of them as well.
+    // SAFETY: the slot is plain data; see queue_to.
+    unsafe { p.signals.info.get()[s as usize - 1] = info };
+    p.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
+    // SAFETY: a plain thread query.
+    let host = unsafe { libc::pthread_self() } as usize;
+    let wake = p.find_thread(|t| {
+        let unblocked = mask_of(t) & bit(s) == 0;
+        let awaited = t.signals.wanted.load(Ordering::SeqCst) & bit(s) != 0;
+        (unblocked || awaited).then_some(t.host)
+    });
+    // A task on the calling host thread, such as a fork parent waiting for
+    // its child, is not woken: it takes the signal when it runs again.
+    if let Some(h) = wake
+        && h != host
+    {
+        // SAFETY: the thread is live while the caller keeps its process.
+        unsafe { libc::pthread_kill(h as libc::pthread_t, WAKE) };
+    }
+}
+
 /// Sends `parent` the `SIGCHLD` for child `pid`, which ended with Linux
 /// wait status `status`.
 pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
     // The exiting child is still installed, including on a borrowed thread.
     let uid = super::ids::with(|c| c.uid);
     let info = child_info(pid, status, uid);
-    parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
+    // As on Linux, SIGCHLD is process-directed: it goes to a thread that
+    // does not block it, which need not be the leader.
+    queue_process(parent, sig::SIGCHLD, info);
 }
 
 pub(super) fn child_info(pid: i32, status: i32, uid: u32) -> SigInfo {
@@ -616,10 +694,9 @@ pub(super) fn child_info(pid: i32, status: i32, uid: u32) -> SigInfo {
     siginfo_child(code, pid as u32, uid, st)
 }
 
-/// The signal mask of `t`, the calling thread's task.
+/// The signal mask of `t`.
 pub(super) fn mask_of(t: &task::Task) -> u64 {
-    // SAFETY: host code of the thread itself reads its own mask.
-    unsafe { t.signals.thread.get().mask }
+    t.signals.mask.load(Ordering::SeqCst)
 }
 
 /// Copies the mask and alternate stack of `from` to `to`, a fork child's
@@ -627,6 +704,7 @@ pub(super) fn mask_of(t: &task::Task) -> u64 {
 pub(super) fn inherit_thread(from: &task::Task, to: &task::Task) {
     // SAFETY: `from` is suspended in its fork, and `to` has not run.
     unsafe { *to.signals.thread.get() = from.signals.thread.get().clone() };
+    to.signals.mask.store(mask_of(from), Ordering::SeqCst);
 }
 
 /// Switches to `ctx`, writing `frame` first. Host code on the current stack
@@ -690,7 +768,10 @@ fn restartable(nr: u32) -> bool {
 
 /// Whether a signal the calling thread would take now is pending.
 pub(super) fn deliverable_pending() -> bool {
-    pending().load(Ordering::SeqCst) & sigs().wanted.load(Ordering::SeqCst) != 0
+    let wanted = sigs().wanted.load(Ordering::SeqCst);
+    let shared = &task::process().signals.pending;
+    pending().load(Ordering::SeqCst) & wanted != 0
+        || shared.load(Ordering::SeqCst) & wanted != 0
         || next_deliverable().is_some()
 }
 
@@ -765,13 +846,17 @@ pub(super) fn syscall(frame: &mut Frame) {
     frame.x[0] = r as u64;
     // SAFETY: host code alone reads the saved mask.
     let saved = unsafe { sigs().saved_mask.get() };
-    if pending().load(Ordering::SeqCst) == 0 && saved.is_none() {
+    if pending().load(Ordering::SeqCst) == 0
+        && task::process().signals.pending.load(Ordering::SeqCst) == 0
+        && saved.is_none()
+    {
         return;
     }
     let old = block_all();
     let Some((s, info)) = take_pending() else {
         if let Some(m) = saved.take() {
             thread().mask = m;
+            sigs().mask.store(m, Ordering::SeqCst);
         }
         restore_mask(&old);
         return;
@@ -852,6 +937,7 @@ fn sigprocmask(how: u64, set: u64, oset: u64, size: u64) -> i64 {
             2 => v,
             _ => return -EINVAL,
         } & !UNBLOCKABLE;
+        sigs().mask.store(st.mask, Ordering::SeqCst);
     }
     if oset != 0 {
         // SAFETY: as above.
@@ -864,8 +950,11 @@ fn sigpending(set: u64, size: u64) -> i64 {
     if size != 8 {
         return -EINVAL;
     }
+    // A process-directed signal is pending for every thread that blocks it.
+    let shared = task::process().signals.pending.load(Ordering::SeqCst);
+    let all = pending().load(Ordering::SeqCst) | shared;
     // SAFETY: a guest pointer to a sigset_t.
-    unsafe { *(set as *mut u64) = pending().load(Ordering::SeqCst) & thread().mask };
+    unsafe { *(set as *mut u64) = all & thread().mask };
     0
 }
 
@@ -880,11 +969,13 @@ pub(super) fn with_wait_mask<T>(set: u64, f: impl FnOnce() -> Result<T, i64>) ->
     // A call restarted after a fork keeps the mask it saved first.
     let before = *saved.get_or_insert(st.mask);
     st.mask = set & !UNBLOCKABLE;
+    sigs().mask.store(st.mask, Ordering::SeqCst);
     restore_mask(&old);
     let r = f();
     if !matches!(r, Err(EINTR)) {
         let old = block_all();
         st.mask = before;
+        sigs().mask.store(before, Ordering::SeqCst);
         *saved = None;
         restore_mask(&old);
     }
@@ -913,14 +1004,28 @@ fn sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> i64 {
     let old = block_all();
     sigs().wanted.store(0, Ordering::SeqCst);
     // Check even for a zero timeout. Leave unrelated signals pending for
-    // normal delivery on the way back to the guest.
-    let ready = pending().load(Ordering::SeqCst) & wanted;
-    let result = if ready != 0 {
-        let index = ready.trailing_zeros();
+    // normal delivery on the way back to the guest. As in `take_pending`,
+    // a thread-directed signal comes before a process-directed one.
+    // SAFETY: the current thread is in this process.
+    let p = task::process();
+    let ready_t = pending().load(Ordering::SeqCst) & wanted;
+    let ready_p = p.signals.pending.load(Ordering::SeqCst) & wanted;
+    let result = if ready_t != 0 {
+        let index = ready_t.trailing_zeros();
         pending().fetch_and(!(1u64 << index), Ordering::SeqCst);
         if info != 0 {
             // SAFETY: host signals are blocked and info names a guest siginfo_t.
             unsafe { (info as *mut SigInfo).write(sigs().info.get()[index as usize]) };
+        }
+        i64::from(index + 1)
+    } else if ready_p != 0 {
+        let index = ready_p.trailing_zeros();
+        p.signals
+            .pending
+            .fetch_and(!(1u64 << index), Ordering::SeqCst);
+        if info != 0 {
+            // SAFETY: host signals are blocked and info names a guest siginfo_t.
+            unsafe { (info as *mut SigInfo).write(p.signals.info.get()[index as usize]) };
         }
         i64::from(index + 1)
     } else if interrupted {
@@ -943,7 +1048,8 @@ fn sigsuspend(set: u64, size: u64) -> i64 {
     // SAFETY: host code alone touches the saved mask.
     unsafe { *sigs().saved_mask.get() = Some(st.mask) };
     st.mask = new;
-    while st.next(pending().load(Ordering::SeqCst)).is_none() {
+    sigs().mask.store(new, Ordering::SeqCst);
+    while next_deliverable().is_none() {
         // A fork wake carries no guest signal. Park with the temporary
         // mask intact, then check pending signals again before sleeping.
         if task::this().zap.load(Ordering::SeqCst) {
@@ -1000,6 +1106,7 @@ fn sigreturn(frame: &mut Frame) -> i64 {
     let (ctx, mask) = read_ucontext(&b, &fallback);
     drop(b);
     thread().mask = mask;
+    sigs().mask.store(mask, Ordering::SeqCst);
     let tp = frame.tpidr2;
     let old = block_all();
     let next = take_pending();
@@ -1106,6 +1213,7 @@ extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
         unsafe { libc::_exit(127) };
     }
     thread().mask = s.mask;
+    sigs().mask.store(s.mask, Ordering::SeqCst);
     unblock_for_thread();
     set_tp_slot(s.tp);
     let Start { ctx, tp, .. } = *s;
@@ -1214,6 +1322,7 @@ extern "C" fn program_start(p: *mut libc::c_void) -> *mut libc::c_void {
         unsafe { libc::_exit(127) };
     }
     thread().mask = s.mask;
+    sigs().mask.store(s.mask, Ordering::SeqCst);
     unblock_for_thread();
     let argv: Vec<&[u8]> = s.argv.iter().map(|a| a.as_bytes()).collect();
     let envp: Vec<&[u8]> = s.envp.iter().map(|e| e.as_bytes()).collect();
