@@ -398,6 +398,21 @@ pub(crate) fn reg_field(instr: u32, lsb: u32) -> usize {
 ///   `63:56` are preserved and bits `55:47` are cleared.
 /// - Otherwise (`XPACI`/`XPACLRI` because `TBID0 = 1`, or bit 55 == 1 because
 ///   `TBI1 = 0`): TBI is inactive and bit 55 is sign-extended across `63:47`.
+///
+/// In the Arm ARM pseudocode `Strip()` (`aarch64/functions/pac/strip`), the
+/// first case is the `EffectiveTBI(A, !data, el) == '1'` branch and the
+/// second the final `else` branch. Its middle branch, taken when TBI is off
+/// and `FEAT_MTE_NO_ADDRESS_TAGS` is implemented with
+/// `EffectiveMTX(A, !data, el) == '1'`, keeps only bits `59:56` and fills
+/// `63:60` and `55:bottom_PAC_bit` with bit 55. `EffectiveMTX` is always 0 for
+/// instruction pointers. An Apple M5 Pro (macOS 27.2, `FEAT_MTE4` and
+/// `FEAT_MTE_NO_ADDRESS_TAGS` reported) takes that branch for `XPACD` with
+/// bit 55 == 1 (`MTX1 = 1`, `TBI1 = 0`):
+/// `0xc6c6_af9d_f29c_7da5 -> 0xf6ff_af9d_f29c_7da5`, where this function gives
+/// `0xffff_af9d_f29c_7da5`. Its `XPACD` with bit 55 == 0 and all `XPACI`
+/// results match this function. The interpreter keeps the M1 result, since a
+/// Linux user pointer never has bit 55 set; `aarch64_diff` compares that case
+/// on bits `55:0` only on hosts that strip the M5 way.
 #[inline]
 pub(crate) const fn strip_pac(addr: u64, data: bool) -> u64 {
     let neg = (addr >> 55) & 1 != 0;
