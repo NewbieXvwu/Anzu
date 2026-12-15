@@ -120,7 +120,11 @@ jobs:
             echo "src_dir=$cache_root/gfx-src-${RUNNER_NAME}" >> "$GITHUB_OUTPUT"
             echo "dl_cache=$cache_root/gfx-downloads" >> "$GITHUB_OUTPUT"
             echo "build_dir=$cache_root/gfx-build-${RUNNER_NAME}" >> "$GITHUB_OUTPUT"
-            touch "$cache_root/gfx-downloads" "$cache_root/gfx-build-${RUNNER_NAME}" 2>/dev/null || true
+            for d in "$cache_root/gfx-downloads" "$cache_root/gfx-build-${RUNNER_NAME}" "$cache_root/gfx-src-${RUNNER_NAME}"; do
+              [ -f "$d" ] && rm -f "$d"
+              mkdir -p "$d"
+              touch "$d"
+            done
           else
             echo "src_dir=$GITHUB_WORKSPACE/work/gfx-src" >> "$GITHUB_OUTPUT"
             echo "dl_cache=$GITHUB_WORKSPACE/work/gfx-downloads" >> "$GITHUB_OUTPUT"
