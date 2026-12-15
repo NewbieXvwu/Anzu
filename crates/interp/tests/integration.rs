@@ -470,6 +470,7 @@ fn exits_for_null_fault_brk_undefined_and_cpu_state_roundtrip() {
         v: [0x22; 32],
         fpcr: 0x0300_0000,
         fpsr: 0x0800_0001,
+        pstate: CpuState::PSTATE_DIT,
         tpidr_el0: 0x9999,
     };
     let mut cpu = Interpreter::from_state(state.clone());

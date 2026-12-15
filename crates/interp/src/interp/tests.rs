@@ -2323,3 +2323,68 @@ fn strip_pac_follows_apple_tcr_layout() {
         0xffff_8000_0000_1000
     );
 }
+
+#[test]
+fn cpu_state_handover_preserves_and_resets_pstate_dit() {
+    let mut m = scratch();
+
+    // 1. Fresh handover preserves DIT = 1.
+    let mut c = cpu();
+    assert!(matches!(exec(&mut c, 0xD503_415F, &mut m), Step::Next)); // MSR DIT, #1
+    assert!(c.dit);
+    let saved_on = c.state();
+    assert_eq!(saved_on.pstate, CpuState::PSTATE_DIT);
+    let mut resumed_on = Aarch64Interp::from_state(saved_on.clone());
+    assert!(resumed_on.dit);
+    assert!(matches!(
+        exec(&mut resumed_on, 0xD53B_42A0, &mut m),
+        Step::Next
+    )); // MRS X0, DIT
+    assert_eq!(resumed_on.x[0], 1 << 24);
+
+    // 2. Fresh handover preserves DIT = 0.
+    assert!(matches!(
+        exec(&mut resumed_on, 0xD503_405F, &mut m),
+        Step::Next
+    )); // MSR DIT, #0
+    let saved_off = resumed_on.state();
+    assert_eq!(saved_off.pstate, 0);
+    let mut resumed_off = Aarch64Interp::from_state(saved_off.clone());
+    assert!(!resumed_off.dit);
+    assert!(matches!(
+        exec(&mut resumed_off, 0xD53B_42A0, &mut m),
+        Step::Next
+    )); // MRS X0, DIT
+    assert_eq!(resumed_off.x[0], 0);
+
+    // 3. Reusing an interpreter via set_state overwrites DIT in both directions
+    // so a previous thread's DIT setting cannot leak into the next thread.
+    let mut reused = Aarch64Interp::from_state(saved_on.clone());
+    assert!(reused.dit);
+    reused.set_state(saved_off);
+    assert!(!reused.dit);
+    assert!(matches!(exec(&mut reused, 0xD53B_42A0, &mut m), Step::Next)); // MRS X0, DIT
+    assert_eq!(reused.x[0], 0);
+
+    reused.set_state(saved_on);
+    assert!(reused.dit);
+    assert!(matches!(exec(&mut reused, 0xD53B_42A0, &mut m), Step::Next)); // MRS X0, DIT
+    assert_eq!(reused.x[0], 1 << 24);
+
+    // 4. Unknown bits in CpuState::pstate are ignored on load and read back zero.
+    let dirty = CpuState {
+        pstate: u32::MAX,
+        ..Default::default()
+    };
+    let masked = Aarch64Interp::from_state(dirty);
+    assert!(masked.dit);
+    assert_eq!(masked.state().pstate, CpuState::PSTATE_DIT);
+
+    let dirty_off = CpuState {
+        pstate: !CpuState::PSTATE_DIT,
+        ..Default::default()
+    };
+    let masked_off = Aarch64Interp::from_state(dirty_off);
+    assert!(!masked_off.dit);
+    assert_eq!(masked_off.state().pstate, 0);
+}
