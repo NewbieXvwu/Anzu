@@ -175,6 +175,18 @@ KosmicKrisp needs Metal 4 and runs only on the owner's Mac. On Linux CI,
 gfxstream's host builds against lavapipe, so the runtime's DRM layer and
 rutabaga can be tested host-neutrally.
 
+### Measured on (`experiments/present-probe`)
+
+1280×720 BGRA IOSurface (`IOSurfaceLookup` round-trip verified) → `MTLTexture`
+GPU compute fill → detached `CAMetalLayer` drawable blit, 120 frames with CPU
+readback verified on frames 0 and 119:
+
+- GitHub `macos-26` (`Apple Paravirtual device`, GPU families: `mac2`):
+  median 7.635 ms, p99 14.862 ms (min 1.011 ms, max 17.669 ms).
+- Self-hosted `anzu-mac` (`Apple M5 Pro`, GPU families: `apple7, apple8,
+  apple9, apple10, mac2, metal3, metal4`):
+  median 9.044 ms, p99 15.643 ms (min 0.289 ms, max 15.814 ms).
+
 ## Direct GPU driver (later)
 
 Load Mesa's KosmicKrisp in the guest as Android's own Vulkan driver, built as
