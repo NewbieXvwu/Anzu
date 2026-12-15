@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #ifndef HWCAP_SVE
 #define HWCAP_SVE (1UL << 22)
@@ -33,11 +35,34 @@ static long call(int option, unsigned long a2, unsigned long a3, unsigned long a
     return ret;
 }
 
+// The same call through syscall(2), with the option as a full 64-bit argument.
+// Linux kernel/sys.c declares prctl's option as int and arg2..arg5 as
+// unsigned long, so the kernel keeps the low 32 bits of option and all 64
+// bits of the trailing arguments.
+static long raw_call(unsigned long option, unsigned long a2, unsigned long a3,
+                     unsigned long a4, unsigned long a5, int *err) {
+    errno = 0;
+    long ret = syscall(SYS_prctl, option, a2, a3, a4, a5);
+    *err = errno;
+    return ret;
+}
+
 static void check(const char *name, int good, long ret, int err) {
     if (good) {
         printf("%s: ok\n", name);
     } else {
         printf("%s: bad (%ld, errno %d)\n", name, ret, err);
+        failures++;
+    }
+}
+
+// The plain call and the raw syscall give the same return value and errno.
+static void same(const char *name, long plain, int plain_err, long raw, int raw_err) {
+    if (plain == raw && plain_err == raw_err) {
+        printf("%s: ok\n", name);
+    } else {
+        printf("%s: bad (plain %ld errno %d, raw %ld errno %d)\n", name, plain, plain_err,
+               raw, raw_err);
         failures++;
     }
 }
@@ -84,17 +109,34 @@ int main(void) {
                : (keys == -1 && err == EINVAL),
           keys, err);
 
+    // Linux takes prctl's option as int and the trailing arguments as
+    // unsigned long, so a raw syscall with upper option bits set returns the
+    // same mask as the plain option.
+    int raw_err;
+    long raw_keys = raw_call((1UL << 32) | (unsigned long)PR_PAC_GET_ENABLED_KEYS, 0, 0, 0,
+                             0, &raw_err);
+    same("pac get_enabled_keys high option bits", keys, err, raw_keys, raw_err);
+
     // A request that leaves every key as it is succeeds with HWCAP_PACA.
     long ret = call(PR_PAC_SET_ENABLED_KEYS, 0, 0, 0, 0, &err);
     check("pac set_enabled_keys none", paca ? ret == 0 : (ret == -1 && err == EINVAL),
           ret, err);
+    long raw_ret = raw_call((1UL << 32) | (unsigned long)PR_PAC_SET_ENABLED_KEYS, 0, 0, 0, 0,
+                            &raw_err);
+    same("pac set_enabled_keys none high option bits", ret, err, raw_ret, raw_err);
     unsigned long on = paca && keys > 0 ? (unsigned long)keys : 0;
     ret = call(PR_PAC_SET_ENABLED_KEYS, PAC_ADDRESS_KEYS, on, 0, 0, &err);
     check("pac set_enabled_keys unchanged",
           paca ? ret == 0 : (ret == -1 && err == EINVAL), ret, err);
+    raw_ret = raw_call((1UL << 32) | (unsigned long)PR_PAC_SET_ENABLED_KEYS,
+                       PAC_ADDRESS_KEYS, on, 0, 0, &raw_err);
+    same("pac set_enabled_keys unchanged high option bits", ret, err, raw_ret, raw_err);
 
-    // Invalid arguments: EINVAL with or without HWCAP_PACA.
+    // Invalid arguments: EINVAL with or without HWCAP_PACA. Trailing
+    // arguments keep all 64 bits, so a high bit in an unused argument is
+    // still non-zero.
     einval("pac get_enabled_keys arg2", PR_PAC_GET_ENABLED_KEYS, 1, 0, 0, 0);
+    einval("pac get_enabled_keys arg2 high", PR_PAC_GET_ENABLED_KEYS, 1UL << 32, 0, 0, 0);
     einval("pac get_enabled_keys arg5", PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 1);
     einval("pac set_enabled_keys ga key", PR_PAC_SET_ENABLED_KEYS, PR_PAC_APGAKEY, 0, 0, 0);
     einval("pac set_enabled_keys unknown key", PR_PAC_SET_ENABLED_KEYS, 1UL << 5, 0, 0, 0);
@@ -104,6 +146,7 @@ int main(void) {
     einval("pac reset_keys unknown key", PR_PAC_RESET_KEYS, 1UL << 5, 0, 0, 0);
     einval("pac reset_keys arg3", PR_PAC_RESET_KEYS, PR_PAC_APIAKEY, 1, 0, 0);
     einval("pac reset_keys arg5", PR_PAC_RESET_KEYS, PR_PAC_APIAKEY, 0, 0, 1);
+    einval("pac reset_keys arg5 high", PR_PAC_RESET_KEYS, 0, 0, 0, 1UL << 32);
 
     // The keys are as they were.
     long after = call(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0, &err);

@@ -258,9 +258,13 @@ pub enum PrctlRequest {
 /// Decodes raw 6-argument `prctl(option, arg2, arg3, arg4, arg5, _)` syscall
 /// registers into a typed [`PrctlRequest`].
 ///
+/// Linux `kernel/sys.c` declares `option` as `int` and `arg2`..`arg5` as
+/// `unsigned long`, so only the low 32 bits of `option` select it and the
+/// trailing arguments keep all 64 bits.
+///
 /// Unknown options return `EINVAL` as on Linux (never `0`).
 pub fn decode_prctl(args: [u64; 6]) -> Result<PrctlRequest, i64> {
-    let option = u32::try_from(args[0]).map_err(|_| EINVAL)?;
+    let option = args[0] as u32;
     let arg2 = args[1];
     let arg3 = args[2];
     let arg4 = args[3];
@@ -623,12 +627,13 @@ pub enum CpuPrctl {
 
 /// Decodes the arm64 CPU options of `prctl(2)`; `None` for any other option.
 ///
-/// Rejects non-zero unused arguments with `EINVAL` before anything else, as
-/// Linux `kernel/sys.c` does for the PAuth options. The SVE and SME options
-/// have no unused-argument check there.
+/// Linux `kernel/sys.c` declares `option` as `int`, so only its low 32 bits
+/// select the option; `arg2`..`arg5` keep all 64 bits. Rejects non-zero unused
+/// arguments with `EINVAL` before anything else, as Linux does for the PAuth
+/// options. The SVE and SME options have no unused-argument check there.
 pub fn decode_cpu_prctl(args: [u64; 6]) -> Option<Result<CpuPrctl, i64>> {
     let [option, arg2, arg3, arg4, arg5, _] = args;
-    let option = u32::try_from(option).ok()?;
+    let option = option as u32;
     let unused = |rest: &[u64], req| {
         if rest.iter().any(|&a| a != 0) {
             Err(EINVAL)
@@ -1534,13 +1539,23 @@ mod tests {
 
     #[test]
     fn prctl_decoder_and_every_option_including_truncation_and_unknown_einval() {
-        // Unknown options return EINVAL, never 0.
+        // Unknown options return EINVAL, never 0. Only the low 32 bits of the
+        // option select it, as with Linux's int option; the trailing
+        // arguments keep all 64 bits.
         assert_eq!(decode_prctl([0xdead, 0, 0, 0, 0, 0]), Err(EINVAL));
         assert_eq!(decode_prctl([u64::MAX, 0, 0, 0, 0, 0]), Err(EINVAL));
+        assert_eq!(
+            decode_prctl([(1 << 32) | 0xdead, 0, 0, 0, 0, 0]),
+            Err(EINVAL)
+        );
 
         // Decode known options and argument validation.
         assert_eq!(
             decode_prctl([u64::from(PR_SET_NAME), 0x1000, 0, 0, 0, 0]),
+            Ok(PrctlRequest::SetName { name_ptr: 0x1000 })
+        );
+        assert_eq!(
+            decode_prctl([(1 << 32) | u64::from(PR_SET_NAME), 0x1000, 0, 0, 0, 0]),
             Ok(PrctlRequest::SetName { name_ptr: 0x1000 })
         );
         assert_eq!(
@@ -1935,9 +1950,33 @@ mod tests {
             decode_cpu_prctl([u64::from(PR_SET_NAME), 0, 0, 0, 0, 0]),
             None
         );
+        // Linux's prctl takes the option as int: upper bits are ignored,
+        // while the trailing arguments keep all 64 bits.
         assert_eq!(
-            decode_cpu_prctl([1 << 32 | u64::from(PR_SVE_GET_VL), 0, 0, 0, 0, 0]),
-            None
+            decode_cpu_prctl([(1 << 32) | u64::from(PR_SVE_GET_VL), 0, 0, 0, 0, 0]),
+            Some(Ok(CpuPrctl::SveGetVl))
+        );
+        assert_eq!(
+            decode_cpu_prctl([
+                (1 << 32) | u64::from(PR_PAC_GET_ENABLED_KEYS),
+                0,
+                0,
+                0,
+                0,
+                0
+            ]),
+            Some(Ok(CpuPrctl::PacGetEnabledKeys))
+        );
+        assert_eq!(
+            decode_cpu_prctl([
+                (1 << 32) | u64::from(PR_PAC_GET_ENABLED_KEYS),
+                1 << 32,
+                0,
+                0,
+                0,
+                0
+            ]),
+            Some(Err(EINVAL))
         );
         assert_eq!(
             decode_cpu_prctl([u64::from(PR_SVE_SET_VL), 16, 1, 1, 1, 1]),
@@ -2009,6 +2048,69 @@ mod tests {
             args[i] = 1;
             assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, args), Err(EINVAL), "{args:?}");
         }
+    }
+
+    #[test]
+    fn cpu_prctl_pac_get_enabled_keys_ignores_option_upper_bits() {
+        let plain = [u64::from(PR_PAC_GET_ENABLED_KEYS), 0, 0, 0, 0, 0];
+        let high = [
+            (1 << 32) | u64::from(PR_PAC_GET_ENABLED_KEYS),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let top = [
+            (1 << 63) | u64::from(PR_PAC_GET_ENABLED_KEYS),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        // On a PACA model, a raw syscall with upper option bits set returns
+        // the same enabled-key mask as the plain option: Linux's prctl takes
+        // option as int, so the kernel keeps the low 32 bits.
+        for (enabled, mask) in [(GUEST_PAC_ENABLED_KEYS, 0), (ALL_KEYS, 15), (5, 5)] {
+            assert_eq!(cpu_prctl(HWCAP_PACA, enabled, plain), Ok(mask));
+            assert_eq!(cpu_prctl(HWCAP_PACA, enabled, high), Ok(mask));
+            assert_eq!(cpu_prctl(HWCAP_PACA, enabled, top), Ok(mask));
+        }
+        // Without PACA every form is EINVAL.
+        assert_eq!(cpu_prctl(NO_PAUTH, 0, high), Err(EINVAL));
+        // Trailing arguments keep all 64 bits: a high bit in arg2 is nonzero.
+        assert_eq!(
+            cpu_prctl(
+                HWCAP_PACA,
+                ALL_KEYS,
+                [
+                    (1 << 32) | u64::from(PR_PAC_GET_ENABLED_KEYS),
+                    1 << 32,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            Err(EINVAL)
+        );
+        // The set path masks the option before matching too.
+        assert_eq!(
+            cpu_prctl(
+                HWCAP_PACA,
+                ALL_KEYS,
+                [
+                    (1 << 32) | u64::from(PR_PAC_SET_ENABLED_KEYS),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            Ok(0)
+        );
     }
 
     #[test]

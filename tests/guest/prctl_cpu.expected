@@ -3,9 +3,13 @@ sve set_vl: ok
 sme get_vl: ok
 sme set_vl: ok
 pac get_enabled_keys: ok
+pac get_enabled_keys high option bits: ok
 pac set_enabled_keys none: ok
+pac set_enabled_keys none high option bits: ok
 pac set_enabled_keys unchanged: ok
+pac set_enabled_keys unchanged high option bits: ok
 pac get_enabled_keys arg2: ok
+pac get_enabled_keys arg2 high: ok
 pac get_enabled_keys arg5: ok
 pac set_enabled_keys ga key: ok
 pac set_enabled_keys unknown key: ok
@@ -14,4 +18,5 @@ pac set_enabled_keys arg4: ok
 pac reset_keys unknown key: ok
 pac reset_keys arg3: ok
 pac reset_keys arg5: ok
+pac reset_keys arg5 high: ok
 pac keys kept: ok
