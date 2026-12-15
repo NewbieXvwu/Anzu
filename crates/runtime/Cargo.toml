@@ -15,6 +15,7 @@ anzu-interp.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 anzu-binder.workspace = true
+anzu-gpu.workspace = true
 anzu-props.workspace = true
 libc.workspace = true
 mach2.workspace = true

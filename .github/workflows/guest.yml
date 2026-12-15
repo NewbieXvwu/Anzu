@@ -57,6 +57,7 @@ jobs:
             target/guest/signals
             target/guest/sigwait
             target/guest/binder
+            target/guest/drm
             target/guest/threads
             target/guest/pthreads
             target/guest/forks
