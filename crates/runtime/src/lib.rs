@@ -20,6 +20,7 @@ pub mod eventfd;
 pub mod fdtable;
 pub mod futex;
 pub mod inotify;
+pub mod interp;
 pub mod mm;
 pub mod netlink;
 pub mod pidfd;
