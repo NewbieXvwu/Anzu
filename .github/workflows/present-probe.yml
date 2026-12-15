@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Runs experiments/present-probe on GitHub's macos-26 runner and on the
+# self-hosted Apple Silicon runner (same-repository pull requests only, as in
+# docs/ci.md).
+
+name: present probe
+
+on:
+  pull_request:
+    paths:
+      - experiments/present-probe/**
+      - .github/workflows/present-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  github:
+    name: present-probe (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint and test
+        run: |
+          cargo clippy -p anzu-present-probe --all-targets -- -D warnings
+          cargo test -p anzu-present-probe
+      - name: Build
+        run: cargo build --release -p anzu-present-probe
+      - name: Probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -o pipefail
+          ./target/release/present-probe | tee probe.md
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f probe.md ]; then cat probe.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+  self-hosted:
+    name: present-probe (anzu-mac)
+    if: >-
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      vars.ANZU_MAC_RUNNER != 'github'
+    runs-on: [self-hosted, macOS, ARM64, anzu-mac]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: ./.github/actions/rust-target
+      - name: Lint and test
+        run: |
+          cargo clippy -p anzu-present-probe --all-targets -- -D warnings
+          cargo test -p anzu-present-probe
+      - name: Build
+        run: cargo build --release -p anzu-present-probe
+      - name: Probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -o pipefail
+          ./target/release/present-probe | tee probe.md
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f probe.md ]; then cat probe.md >> "$GITHUB_STEP_SUMMARY"; fi
