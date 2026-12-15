@@ -282,6 +282,12 @@ pub fn exec() {
     // Dropped after the lock, as in `close`.
     let closed = with(|t| t.exec());
     drop(closed);
+    // When `with` used the calling thread's private table, the other
+    // threads are already gone: the process's old table has no user left,
+    // so it releases its descriptors now instead of at process exit.
+    if super::task::current().is_some_and(|t| t.private_files.lock().unwrap().is_some()) {
+        super::task::process().release_files();
+    }
 }
 
 #[path = "../guest.rs"]
