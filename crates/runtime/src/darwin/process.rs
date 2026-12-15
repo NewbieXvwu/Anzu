@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::MutexGuard;
 
 use anzu_abi::errno::*;
+use anzu_abi::uapi::{P_ALL, P_PID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED};
 
 use super::entry::Frame;
 use super::{files, fs, signal, task, translated};
@@ -104,25 +105,36 @@ fn guest_strings(mut p: u64) -> Result<Vec<CString>, i64> {
     }
 }
 
+/// execve(2): lookup and execute permission precede format detection,
+/// including a script's interpreter and an ELF PT_INTERP. The VFS allows
+/// a missing final component for creation, so resolution alone is insufficient.
+pub(super) fn executable(path: &str) -> Result<crate::vfs::Resolved, i64> {
+    let r = fs::resolve_cwd(path)?;
+    if !r.host.metadata().map_err(io_errno)?.is_file() {
+        return Err(EACCES);
+    }
+    let host = CString::new(r.host.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
+    // SAFETY: a valid C string.
+    if unsafe { libc::access(host.as_ptr(), libc::X_OK) } != 0 {
+        return Err(-super::syscall::errno());
+    }
+    Ok(r)
+}
+
+fn io_errno(e: std::io::Error) -> i64 {
+    crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))
+}
+
 /// Works out what `execve(path, argv)` runs: the program's guest path and
 /// the argument vector, after `#!` lines.
 fn program(path: &str, mut argv: Vec<CString>) -> Result<(String, Vec<CString>), i64> {
     let mut path = path.to_owned();
     for _ in 0..4 {
-        let r = fs::resolve_cwd(&path)?;
-        if r.host.is_dir() {
-            return Err(EACCES);
-        }
-        let host = CString::new(r.host.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
-        // SAFETY: a valid C string.
-        if unsafe { libc::access(host.as_ptr(), libc::X_OK) } != 0 {
-            // A missing file is ENOENT, a file without the bit EACCES.
-            return Err(-super::syscall::errno());
-        }
+        let r = executable(&path)?;
         let mut head = [0u8; 256];
         let n = std::fs::File::open(&r.host)
             .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
-            .map_err(|_| EACCES)?;
+            .map_err(io_errno)?;
         let head = &head[..n];
         if head.starts_with(b"\x7fELF") {
             if translated::image_path(&r.guest).is_none() {
@@ -170,7 +182,10 @@ pub(super) fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u64) 
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(e) => return -e,
     };
-    let full = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    if p.is_empty() && flags & AT_EMPTY_PATH == 0 {
+        return -ENOENT;
+    }
+    let full = if p.is_empty() {
         match fs::guest_path(dirfd) {
             Some(g) => g,
             None => return -EBADF,
@@ -199,10 +214,6 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         (Ok(a), Ok(e)) => (a, e),
         _ => return -EFAULT,
     };
-    if !translated::is_set() {
-        // Without a translated root there is nothing to run.
-        return -ENOEXEC;
-    }
     let (program, argv) = match program(&path, argv) {
         Ok(p) => p,
         Err(e) => return -e,
@@ -247,17 +258,7 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     if crate::signal::wait_options_to_darwin(options).is_none() {
         return -EINVAL;
     }
-    let p = task::process();
-    let children = p.children.lock().unwrap();
-    let c = match wait_child(children, pid as i32, options, |children| {
-        if signal::deliverable_pending() || task::interrupted() {
-            return Err(EINTR);
-        }
-        Ok(p.child_ended
-            .wait_timeout(children, std::time::Duration::from_millis(10))
-            .unwrap()
-            .0)
-    }) {
+    let c = match wait(pid as i32, options as u32 & WNOHANG) {
         Ok(Some(c)) => c,
         Ok(None) => return 0,
         Err(e) => return -e,
@@ -265,7 +266,7 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     // SAFETY: guest pointers to an int and a struct rusage, or null.
     unsafe {
         if status != 0 {
-            *(status as *mut i32) = c.status.unwrap_or(0);
+            *(status as *mut i32) = c.status.unwrap().0;
         }
         if rusage != 0 {
             std::ptr::write_bytes(rusage as *mut libc::rusage, 0, 1);
@@ -274,15 +275,61 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     c.pid.into()
 }
 
+/// Wait for an exit using the same interruptible child queue as wait4.
+/// Anzu records exits, not stop or continue events.
+pub(super) fn waitid(a: [u64; 6]) -> i64 {
+    let options = a[3] as u32;
+    if options & WEXITED == 0
+        || options & !(WEXITED | WNOHANG | WNOWAIT | WSTOPPED | WCONTINUED) != 0
+    {
+        return -EINVAL;
+    }
+    let pid = match a[0] as u32 {
+        P_ALL => 0,
+        P_PID if a[1] as i32 > 0 => a[1] as i32,
+        _ => return -EINVAL,
+    };
+    let info = match wait(pid, options) {
+        Ok(Some(c)) => {
+            let (status, uid) = c.status.unwrap();
+            if a[4] != 0 {
+                // SAFETY: guest rusage buffer, as for wait4.
+                unsafe { std::ptr::write_bytes(a[4] as *mut libc::rusage, 0, 1) };
+            }
+            signal::child_info(c.pid, status, uid)
+        }
+        Ok(None) => [0; 128],
+        Err(e) => return -e,
+    };
+    if a[2] != 0 {
+        // SAFETY: guest siginfo_t output buffer.
+        unsafe { (a[2] as *mut crate::signal::SigInfo).write(info) };
+    }
+    0
+}
+
+fn wait(pid: i32, options: u32) -> Result<Option<task::Child>, i64> {
+    let p = task::process();
+    let children = p.children.lock().unwrap();
+    wait_child(children, pid, options, |children| {
+        if signal::deliverable_pending() || task::interrupted() {
+            return Err(EINTR);
+        }
+        Ok(p.child_ended
+            .wait_timeout(children, std::time::Duration::from_millis(10))
+            .unwrap()
+            .0)
+    })
+}
+
 type Children<'a> = MutexGuard<'a, Vec<task::Child>>;
 
 fn wait_child<'a>(
     mut children: Children<'a>,
     pid: i32,
-    options: u64,
+    options: u32,
     mut sleep: impl FnMut(Children<'a>) -> Result<Children<'a>, i64>,
 ) -> Result<Option<task::Child>, i64> {
-    const WNOHANG: u64 = 1;
     let selects = |c: &task::Child| pid <= 0 || c.pid == pid;
     loop {
         // Another waiter may have reaped the last match while we slept.
@@ -293,7 +340,15 @@ fn wait_child<'a>(
             .iter()
             .position(|c| selects(c) && c.status.is_some())
         {
-            return Ok(Some(children.remove(i)));
+            let child = if options & WNOWAIT != 0 {
+                task::Child {
+                    pid: children[i].pid,
+                    status: children[i].status,
+                }
+            } else {
+                children.remove(i)
+            };
+            return Ok(Some(child));
         }
         if options & WNOHANG != 0 {
             return Ok(None);

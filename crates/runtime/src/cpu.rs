@@ -21,59 +21,64 @@ impl Features {
     pub const FP: Self = Self(1 << 0);
     pub const ASIMD: Self = Self(1 << 1);
 
-    // Armv8.0 – Armv8.4 extensions (Darwin `hw.optional.arm.FEAT_*`)
-    pub const FEAT_FP16: Self = Self(1 << 2);
-    pub const FEAT_AES: Self = Self(1 << 3);
-    pub const FEAT_PMULL: Self = Self(1 << 4);
-    pub const FEAT_SHA1: Self = Self(1 << 5);
-    pub const FEAT_SHA256: Self = Self(1 << 6);
-    pub const FEAT_SHA512: Self = Self(1 << 7);
-    pub const FEAT_CRC32: Self = Self(1 << 8);
-    pub const FEAT_LSE: Self = Self(1 << 9);
-    pub const FEAT_RDM: Self = Self(1 << 10);
-    pub const FEAT_SHA3: Self = Self(1 << 11);
-    pub const FEAT_DOTPROD: Self = Self(1 << 12);
-    pub const FEAT_FHM: Self = Self(1 << 13);
-    pub const FEAT_FLAGM: Self = Self(1 << 14);
-    pub const FEAT_FLAGM2: Self = Self(1 << 15);
-    pub const FEAT_DIT: Self = Self(1 << 16);
-    pub const FEAT_DPB: Self = Self(1 << 17);
-    pub const FEAT_DPB2: Self = Self(1 << 18);
-    pub const FEAT_JSCVT: Self = Self(1 << 19);
-    pub const FEAT_FCMA: Self = Self(1 << 20);
-    pub const FEAT_LRCPC: Self = Self(1 << 21);
-    pub const FEAT_LRCPC2: Self = Self(1 << 22);
-    pub const FEAT_FRINTTS: Self = Self(1 << 23);
-    pub const FEAT_SB: Self = Self(1 << 24);
-    pub const FEAT_LSE2: Self = Self(1 << 25);
+    // Armv8.0 – Armv8.4 extensions (Darwin `hw.optional.arm.FEAT_*`).
+    // Scalar (`FEAT_FPHP`) and vector (`FEAT_ASIMDHP`) half-precision FP have
+    // separate `ID_AA64PFR0_EL1` fields and HWCAP bits; `FEAT_FP16` is their
+    // union for Darwin's single `hw.optional.arm.FEAT_FP16` sysctl.
+    pub const FEAT_FPHP: Self = Self(1 << 2);
+    pub const FEAT_ASIMDHP: Self = Self(1 << 3);
+    pub const FEAT_FP16: Self = Self(Self::FEAT_FPHP.0 | Self::FEAT_ASIMDHP.0);
+    pub const FEAT_AES: Self = Self(1 << 4);
+    pub const FEAT_PMULL: Self = Self(1 << 5);
+    pub const FEAT_SHA1: Self = Self(1 << 6);
+    pub const FEAT_SHA256: Self = Self(1 << 7);
+    pub const FEAT_SHA512: Self = Self(1 << 8);
+    pub const FEAT_CRC32: Self = Self(1 << 9);
+    pub const FEAT_LSE: Self = Self(1 << 10);
+    pub const FEAT_RDM: Self = Self(1 << 11);
+    pub const FEAT_SHA3: Self = Self(1 << 12);
+    pub const FEAT_DOTPROD: Self = Self(1 << 13);
+    pub const FEAT_FHM: Self = Self(1 << 14);
+    pub const FEAT_FLAGM: Self = Self(1 << 15);
+    pub const FEAT_FLAGM2: Self = Self(1 << 16);
+    pub const FEAT_DIT: Self = Self(1 << 17);
+    pub const FEAT_DPB: Self = Self(1 << 18);
+    pub const FEAT_DPB2: Self = Self(1 << 19);
+    pub const FEAT_JSCVT: Self = Self(1 << 20);
+    pub const FEAT_FCMA: Self = Self(1 << 21);
+    pub const FEAT_LRCPC: Self = Self(1 << 22);
+    pub const FEAT_LRCPC2: Self = Self(1 << 23);
+    pub const FEAT_FRINTTS: Self = Self(1 << 24);
+    pub const FEAT_SB: Self = Self(1 << 25);
+    pub const FEAT_LSE2: Self = Self(1 << 26);
 
     // Armv8.6 extensions (M2+ and interpreter)
-    pub const FEAT_BF16: Self = Self(1 << 26);
-    pub const FEAT_I8MM: Self = Self(1 << 27);
+    pub const FEAT_BF16: Self = Self(1 << 27);
+    pub const FEAT_I8MM: Self = Self(1 << 28);
 
     // Extensions present on some Apple/Arm64 hosts that Anzu does not
     // advertise by default (either absent from the interpreter or in the
     // never-advertised set).
-    pub const CPUID: Self = Self(1 << 28);
-    pub const FEAT_PAUTH: Self = Self(1 << 29);
-    pub const FEAT_SSBS: Self = Self(1 << 30);
-    pub const FEAT_BTI: Self = Self(1 << 31);
-    pub const FEAT_SVE: Self = Self(1 << 32);
-    pub const FEAT_SVE2: Self = Self(1 << 33);
-    pub const FEAT_SME: Self = Self(1 << 34);
-    pub const FEAT_SME2: Self = Self(1 << 35);
-    pub const FEAT_SME2P1: Self = Self(1 << 36);
-    pub const FEAT_MTE: Self = Self(1 << 37);
-    pub const FEAT_MTE3: Self = Self(1 << 38);
-    pub const FEAT_MOPS: Self = Self(1 << 39);
-    pub const FEAT_GCS: Self = Self(1 << 40);
-    pub const FEAT_CSSC: Self = Self(1 << 41);
-    pub const FEAT_HBC: Self = Self(1 << 42);
-    pub const FEAT_WFXT: Self = Self(1 << 43);
-    pub const FEAT_EBF16: Self = Self(1 << 44);
-    pub const FEAT_ECV: Self = Self(1 << 45);
-    pub const FEAT_AFP: Self = Self(1 << 46);
-    pub const FEAT_RPRES: Self = Self(1 << 47);
+    pub const CPUID: Self = Self(1 << 29);
+    pub const FEAT_PAUTH: Self = Self(1 << 30);
+    pub const FEAT_SSBS: Self = Self(1 << 31);
+    pub const FEAT_BTI: Self = Self(1 << 32);
+    pub const FEAT_SVE: Self = Self(1 << 33);
+    pub const FEAT_SVE2: Self = Self(1 << 34);
+    pub const FEAT_SME: Self = Self(1 << 35);
+    pub const FEAT_SME2: Self = Self(1 << 36);
+    pub const FEAT_SME2P1: Self = Self(1 << 37);
+    pub const FEAT_MTE: Self = Self(1 << 38);
+    pub const FEAT_MTE3: Self = Self(1 << 39);
+    pub const FEAT_MOPS: Self = Self(1 << 40);
+    pub const FEAT_GCS: Self = Self(1 << 41);
+    pub const FEAT_CSSC: Self = Self(1 << 42);
+    pub const FEAT_HBC: Self = Self(1 << 43);
+    pub const FEAT_WFXT: Self = Self(1 << 44);
+    pub const FEAT_EBF16: Self = Self(1 << 45);
+    pub const FEAT_ECV: Self = Self(1 << 46);
+    pub const FEAT_AFP: Self = Self(1 << 47);
+    pub const FEAT_RPRES: Self = Self(1 << 48);
 
     /// Features Anzu never advertises by default, regardless of host or
     /// interpreter support (`docs/isa-usage.md`).
@@ -137,49 +142,80 @@ impl Features {
     }
 }
 
-/// Extension set supported by the AArch64 interpreter.
+/// One-to-one mapping between [`anzu_interp::Features`] flags and their
+/// single-bit [`Features`] counterparts.
 ///
-/// Copied from nixvm's `CpuFeatures::INTERP` (`KarpelesLab/nixvm`, MIT,
-/// `src/vcpu/features.rs` at `84c4c6e1df0c017198bb1d772f58ac1c5a0d503c`):
-/// - `ID_AA64PFR0_EL1`: FP=1, AdvSIMD=1, DIT=1
-/// - `ID_AA64ISAR0_EL1`: AES=2, SHA1=1, SHA2=2, CRC32=1, Atomic=2, RDM=1,
-///   SHA3=1, DP=1, FHM=1, TS=2
-/// - `ID_AA64ISAR1_EL1`: DPB=2, JSCVT=1, FCMA=1, LRCPC=2, FRINTTS=1, SB=1,
-///   BF16=1, I8MM=1
-/// - `ID_AA64MMFR2_EL1`: AT=1
-///
-/// TODO(#31): replace this constant with the feature set reported by
-/// `anzu-interp` once #31 merges.
-pub const INTERP_FEATURES: Features = Features(
-    Features::FP.bits()
-        | Features::ASIMD.bits()
-        | Features::FEAT_FP16.bits()
-        | Features::FEAT_AES.bits()
-        | Features::FEAT_PMULL.bits()
-        | Features::FEAT_SHA1.bits()
-        | Features::FEAT_SHA256.bits()
-        | Features::FEAT_SHA512.bits()
-        | Features::FEAT_CRC32.bits()
-        | Features::FEAT_LSE.bits()
-        | Features::FEAT_RDM.bits()
-        | Features::FEAT_SHA3.bits()
-        | Features::FEAT_DOTPROD.bits()
-        | Features::FEAT_FHM.bits()
-        | Features::FEAT_FLAGM.bits()
-        | Features::FEAT_FLAGM2.bits()
-        | Features::FEAT_DIT.bits()
-        | Features::FEAT_DPB.bits()
-        | Features::FEAT_DPB2.bits()
-        | Features::FEAT_JSCVT.bits()
-        | Features::FEAT_FCMA.bits()
-        | Features::FEAT_LRCPC.bits()
-        | Features::FEAT_LRCPC2.bits()
-        | Features::FEAT_FRINTTS.bits()
-        | Features::FEAT_SB.bits()
-        | Features::FEAT_LSE2.bits()
-        | Features::FEAT_BF16.bits()
-        | Features::FEAT_I8MM.bits(),
-);
+/// One row per interpreter flag so adding an extension to `anzu-interp`
+/// without updating this table fails the unit tests rather than silently
+/// dropping the bit.
+pub const INTERP_FEATURE_MAP: &[(anzu_interp::Features, Features)] = &[
+    (anzu_interp::Features::FP, Features::FP),
+    (anzu_interp::Features::ASIMD, Features::ASIMD),
+    (anzu_interp::Features::FPHP, Features::FEAT_FPHP),
+    (anzu_interp::Features::ASIMDHP, Features::FEAT_ASIMDHP),
+    (anzu_interp::Features::AES, Features::FEAT_AES),
+    (anzu_interp::Features::PMULL, Features::FEAT_PMULL),
+    (anzu_interp::Features::SHA1, Features::FEAT_SHA1),
+    (anzu_interp::Features::SHA2, Features::FEAT_SHA256),
+    (anzu_interp::Features::SHA512, Features::FEAT_SHA512),
+    (anzu_interp::Features::CRC32, Features::FEAT_CRC32),
+    (anzu_interp::Features::LSE, Features::FEAT_LSE),
+    (anzu_interp::Features::ASIMDRDM, Features::FEAT_RDM),
+    (anzu_interp::Features::SHA3, Features::FEAT_SHA3),
+    (anzu_interp::Features::ASIMDDP, Features::FEAT_DOTPROD),
+    (anzu_interp::Features::ASIMDFHM, Features::FEAT_FHM),
+    (anzu_interp::Features::FLAGM, Features::FEAT_FLAGM),
+    (anzu_interp::Features::FLAGM2, Features::FEAT_FLAGM2),
+    (anzu_interp::Features::DIT, Features::FEAT_DIT),
+    (anzu_interp::Features::DCPOP, Features::FEAT_DPB),
+    (anzu_interp::Features::DCPODP, Features::FEAT_DPB2),
+    (anzu_interp::Features::JSCVT, Features::FEAT_JSCVT),
+    (anzu_interp::Features::FCMA, Features::FEAT_FCMA),
+    (anzu_interp::Features::LRCPC, Features::FEAT_LRCPC),
+    (anzu_interp::Features::ILRCPC, Features::FEAT_LRCPC2),
+    (anzu_interp::Features::FRINT, Features::FEAT_FRINTTS),
+    (anzu_interp::Features::SB, Features::FEAT_SB),
+    (anzu_interp::Features::USCAT, Features::FEAT_LSE2),
+    (anzu_interp::Features::BF16, Features::FEAT_BF16),
+    (anzu_interp::Features::I8MM, Features::FEAT_I8MM),
+    (anzu_interp::Features::CSSC, Features::FEAT_CSSC),
+    (anzu_interp::Features::HBC, Features::FEAT_HBC),
+    (anzu_interp::Features::WFXT, Features::FEAT_WFXT),
+    (anzu_interp::Features::ECV, Features::FEAT_ECV),
+];
+
+/// Converts an [`anzu_interp::Features`] bitset into [`Features`] via
+/// [`INTERP_FEATURE_MAP`].
+#[must_use]
+pub const fn from_interp_features(interp: anzu_interp::Features) -> Features {
+    let mut out = 0u64;
+    let mut i = 0;
+    while i < INTERP_FEATURE_MAP.len() {
+        let (src, dst) = INTERP_FEATURE_MAP[i];
+        if interp.contains(src) {
+            out |= dst.bits();
+        }
+        i += 1;
+    }
+    Features(out)
+}
+
+/// Converts a [`Features`] bitset into [`anzu_interp::Features`] via
+/// [`INTERP_FEATURE_MAP`], ignoring host-only and never-advertised flags that
+/// have no interpreter counterpart.
+#[must_use]
+pub const fn to_interp_features(features: Features) -> anzu_interp::Features {
+    let mut out = anzu_interp::Features::NONE;
+    let mut i = 0;
+    while i < INTERP_FEATURE_MAP.len() {
+        let (dst, src) = INTERP_FEATURE_MAP[i];
+        if features.contains(src) {
+            out = out.union(dst);
+        }
+        i += 1;
+    }
+    out
+}
 
 /// `AT_HWCAP` bits that Anzu never advertises by default.
 pub const NEVER_ADVERTISED_HWCAP: u64 = HWCAP_CPUID | HWCAP_SVE | HWCAP_GCS;
@@ -373,10 +409,10 @@ pub struct CpuModel {
 
 impl CpuModel {
     /// Builds the guest CPU model for `host` using the default interpreter
-    /// feature set ([`INTERP_FEATURES`]).
+    /// feature set ([`anzu_interp::INTERP_FEATURES`]).
     #[must_use]
     pub fn from_host(host: HostCpu) -> Self {
-        Self::new(host, INTERP_FEATURES)
+        Self::new(host, from_interp_features(anzu_interp::INTERP_FEATURES))
     }
 
     /// Builds the guest CPU model from the intersection of `host` and
@@ -408,7 +444,11 @@ impl CpuModel {
         host: HostCpu,
         profile: &crate::profile::Profile,
     ) -> Result<Self, crate::profile::ProfileError> {
-        Self::with_profile(host, INTERP_FEATURES, profile)
+        Self::with_profile(
+            host,
+            from_interp_features(anzu_interp::INTERP_FEATURES),
+            profile,
+        )
     }
 
     /// Builds a guest CPU model directly from a resolved effective feature set
@@ -530,7 +570,7 @@ const fn build_sysregs(
     // ID_AA64PFR0_EL1: EL0=1, EL1=1; FP/AdvSIMD signed (0xf=none, 0=base, 1=FP16); DIT.
     // SVE (bits 35:32) stays 0.
     let fp_field: u64 = if f.contains(Features::FP) {
-        if f.contains(Features::FEAT_FP16) {
+        if f.contains(Features::FEAT_FPHP) {
             1
         } else {
             0
@@ -539,7 +579,7 @@ const fn build_sysregs(
         0xf
     };
     let simd_field: u64 = if f.contains(Features::ASIMD) {
-        if f.contains(Features::FEAT_FP16) {
+        if f.contains(Features::FEAT_ASIMDHP) {
             1
         } else {
             0
@@ -676,7 +716,7 @@ const fn build_sysregs(
     };
     let id_aa64pfr1_el1 = ssbs << 4;
 
-    // ID_AA64ISAR2_EL1: WFxT (3:0), RPRES (7:4), BC/HBC (47:44), CSSC (55:52).
+    // ID_AA64ISAR2_EL1: WFxT (3:0), RPRES (7:4), BC/HBC (23:20), CSSC (55:52).
     let wfxt: u64 = if f.contains(Features::FEAT_WFXT) {
         2
     } else {
@@ -693,7 +733,7 @@ const fn build_sysregs(
     } else {
         0
     };
-    let id_aa64isar2_el1 = wfxt | (rpres << 4) | (bc << 44) | (cssc << 52);
+    let id_aa64isar2_el1 = wfxt | (rpres << 4) | (bc << 20) | (cssc << 52);
 
     // ID_AA64MMFR0_EL1: TGran4=0xf, TGran64=0xf, ECV (63:60).
     let ecv: u64 = if f.contains(Features::FEAT_ECV) { 1 } else { 0 };
@@ -858,7 +898,7 @@ const fn derive_hwcaps(r: &SysRegs) -> (u64, u64) {
     if ufield(isar2, 4) >= 1 {
         h2 |= HWCAP2_RPRES;
     }
-    if ufield(isar2, 44) >= 1 {
+    if ufield(isar2, 20) >= 1 {
         h2 |= HWCAP2_HBC;
     }
     if ufield(isar2, 52) >= 1 {
@@ -1091,7 +1131,7 @@ mod tests {
         assert_eq!(m.hwcap(), 0x2FB3_F7FB);
         assert_eq!(
             m.hwcap2(),
-            HWCAP2_DCPODP | HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_BF16 | HWCAP2_I8MM
+            HWCAP2_DCPODP | HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_BF16 | HWCAP2_I8MM | HWCAP2_ECV
         );
         // SME, SME2, BTI, EBF16 must not be advertised.
         assert_eq!(
@@ -1108,12 +1148,20 @@ mod tests {
     }
 
     #[test]
-    fn m5_hides_mte_sme2p1_cssc_hbc_wfxt() {
+    fn m5_hides_mte_sme2p1_and_advertises_cssc_hbc_wfxt() {
         let m = CpuModel::from_host(host_m5());
         assert_eq!(m.hwcap(), 0x2FB3_F7FB);
         assert_eq!(
             m.hwcap2(),
-            HWCAP2_DCPODP | HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_BF16 | HWCAP2_I8MM
+            HWCAP2_DCPODP
+                | HWCAP2_FLAGM2
+                | HWCAP2_FRINT
+                | HWCAP2_BF16
+                | HWCAP2_I8MM
+                | HWCAP2_CSSC
+                | HWCAP2_HBC
+                | HWCAP2_WFXT
+                | HWCAP2_ECV
         );
         assert_eq!(
             m.hwcap2()
@@ -1122,15 +1170,18 @@ mod tests {
                     | HWCAP2_SME
                     | HWCAP2_SME2
                     | HWCAP2_SME2P1
-                    | HWCAP2_CSSC
-                    | HWCAP2_HBC
-                    | HWCAP2_WFXT
-                    | HWCAP2_BTI),
+                    | HWCAP2_BTI
+                    | HWCAP2_EBF16
+                    | HWCAP2_AFP
+                    | HWCAP2_RPRES),
             0
         );
         assert_eq!(m.regs().id_aa64pfr1_el1, 0);
         assert_eq!(m.regs().id_aa64smfr0_el1, 0);
-        assert_eq!(m.regs().id_aa64isar2_el1, 0);
+        assert_eq!(
+            m.regs().id_aa64isar2_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64isar2_el1
+        );
     }
 
     #[test]
@@ -1148,13 +1199,14 @@ mod tests {
         };
 
         // Check every realistic host against the real interpreter, plus the
-        // maximal host against both INTERP_FEATURES and an all-features interp.
-        let interp_model = CpuModel::new(max_host, INTERP_FEATURES);
+        // maximal host against both the interpreter set and an all-features interp.
+        let interp_features = from_interp_features(anzu_interp::INTERP_FEATURES);
+        let interp_model = CpuModel::new(max_host, interp_features);
         for (host, interp) in [
-            (host_m1_vm(), INTERP_FEATURES),
-            (host_m4(), INTERP_FEATURES),
-            (host_m5(), INTERP_FEATURES),
-            (max_host, INTERP_FEATURES),
+            (host_m1_vm(), interp_features),
+            (host_m4(), interp_features),
+            (host_m5(), interp_features),
+            (max_host, interp_features),
             (max_host, all),
         ] {
             let m = CpuModel::new(host, interp);
@@ -1170,7 +1222,7 @@ mod tests {
             assert_eq!(m.hwcap2() & NEVER_ADVERTISED_HWCAP2, 0);
             // For the real interpreter, HWCAP/HWCAP2 are a subset of the
             // interpreter's own maximum HWCAP/HWCAP2.
-            if interp == INTERP_FEATURES {
+            if interp == interp_features {
                 assert_eq!(m.hwcap() & !interp_model.hwcap(), 0);
                 assert_eq!(m.hwcap2() & !interp_model.hwcap2(), 0);
             }
@@ -1183,7 +1235,7 @@ mod tests {
             assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 8), 0); // MTE
             assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 24), 0); // SME
             assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 44), 0); // GCS
-            if interp == INTERP_FEATURES {
+            if interp == interp_features {
                 assert_eq!(m.regs().id_aa64pfr1_el1, 0);
             }
             assert_eq!(m.regs().id_aa64zfr0_el1, 0);
@@ -1238,7 +1290,8 @@ mod tests {
         assert_eq!(r.get(SYSREG_ID_AA64ISAR0_EL1), Some(0x0021_1001_1021_2120));
         assert_eq!(r.get(SYSREG_ID_AA64ISAR1_EL1), Some(0x0010_1011_0021_1002));
         assert_eq!(r.get(SYSREG_ID_AA64MMFR2_EL1), Some(1 << 32));
-        assert_eq!(r.get(SYSREG_ID_AA64MMFR0_EL1), Some(0xFF00_0000));
+        // TGran4/TGran64 not implemented, ECV=1 (the M4 has FEAT_ECV).
+        assert_eq!(r.get(SYSREG_ID_AA64MMFR0_EL1), Some(0x1000_0000_FF00_0000));
         assert_eq!(r.get(SYSREG_ID_AA64DFR0_EL1), Some(0x6));
         assert_eq!(r.get(SYSREG_ID_AA64PFR1_EL1), Some(0));
         assert_eq!(r.get(SYSREG_ID_AA64ZFR0_EL1), Some(0));
@@ -1321,5 +1374,153 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn interp_feature_conversion_round_trips_every_flag() {
+        let mut seen_interp = 0u64;
+        let mut seen_cpu = 0u64;
+
+        for &(interp_flag, cpu_flag) in INTERP_FEATURE_MAP {
+            assert_eq!(
+                interp_flag.bits().count_ones(),
+                1,
+                "expected single-bit anzu_interp::Features flag, got {interp_flag:?}"
+            );
+            assert_eq!(
+                cpu_flag.bits().count_ones(),
+                1,
+                "expected single-bit cpu::Features flag, got {cpu_flag:?}"
+            );
+            assert_eq!(
+                seen_interp & interp_flag.bits(),
+                0,
+                "duplicate anzu_interp::Features flag in INTERP_FEATURE_MAP: {interp_flag:?}"
+            );
+            assert_eq!(
+                seen_cpu & cpu_flag.bits(),
+                0,
+                "duplicate cpu::Features flag in INTERP_FEATURE_MAP: {cpu_flag:?}"
+            );
+            seen_interp |= interp_flag.bits();
+            seen_cpu |= cpu_flag.bits();
+
+            // Round-trip both directions for every mapped flag.
+            assert_eq!(from_interp_features(interp_flag), cpu_flag);
+            assert_eq!(to_interp_features(cpu_flag), interp_flag);
+            assert_eq!(
+                to_interp_features(from_interp_features(interp_flag)),
+                interp_flag
+            );
+            assert_eq!(from_interp_features(to_interp_features(cpu_flag)), cpu_flag);
+        }
+
+        // Every bit advertised by anzu_interp::INTERP_FEATURES must appear in
+        // INTERP_FEATURE_MAP (so adding an extension in anzu-interp fails this
+        // test if the table is not updated).
+        assert_eq!(
+            seen_interp,
+            anzu_interp::INTERP_FEATURES.bits(),
+            "INTERP_FEATURE_MAP does not match anzu_interp::INTERP_FEATURES"
+        );
+        assert_eq!(
+            to_interp_features(from_interp_features(anzu_interp::INTERP_FEATURES)),
+            anzu_interp::INTERP_FEATURES
+        );
+
+        // Host-only and never-advertised cpu::Features flags are disjoint from
+        // the interpreter table and convert to NONE.
+        let host_only = [
+            Features::CPUID,
+            Features::FEAT_PAUTH,
+            Features::FEAT_SSBS,
+            Features::FEAT_BTI,
+            Features::FEAT_SVE,
+            Features::FEAT_SVE2,
+            Features::FEAT_SME,
+            Features::FEAT_SME2,
+            Features::FEAT_SME2P1,
+            Features::FEAT_MTE,
+            Features::FEAT_MTE3,
+            Features::FEAT_MOPS,
+            Features::FEAT_GCS,
+            Features::FEAT_EBF16,
+            Features::FEAT_AFP,
+            Features::FEAT_RPRES,
+        ];
+        let mut all_defined_cpu = seen_cpu;
+        for flag in host_only {
+            assert_eq!(flag.bits().count_ones(), 1);
+            assert_eq!(seen_cpu & flag.bits(), 0);
+            assert_eq!(to_interp_features(flag), anzu_interp::Features::NONE);
+            all_defined_cpu |= flag.bits();
+        }
+        // Every defined single-bit flag in cpu::Features is accounted for
+        // (bits 0..=48, 33 interpreter + 16 host-only/never-advertised).
+        assert_eq!(all_defined_cpu, (1u64 << 49) - 1);
+
+        // FEAT_FP16 is the composite of FEAT_FPHP and FEAT_ASIMDHP.
+        assert_eq!(
+            Features::FEAT_FP16,
+            Features::FEAT_FPHP.union(Features::FEAT_ASIMDHP)
+        );
+        assert_eq!(
+            to_interp_features(Features::FEAT_FP16),
+            anzu_interp::Features::FPHP.union(anzu_interp::Features::ASIMDHP)
+        );
+    }
+
+    #[test]
+    fn interp_id_regs_match_cpu_model_for_maximal_host() {
+        let max_host = HostCpu {
+            features: Features(!0u64),
+            icache_line: 64,
+            dcache_line: 64,
+            cpus: 1,
+            cpu_family: 0,
+        };
+        let m = CpuModel::from_host(max_host);
+        let r = m.regs();
+        assert_eq!(r.midr_el1, anzu_interp::INTERP_ID_REGS.midr_el1);
+        assert_eq!(
+            r.id_aa64pfr0_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64pfr0_el1
+        );
+        assert_eq!(
+            r.id_aa64isar0_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64isar0_el1
+        );
+        assert_eq!(
+            r.id_aa64isar1_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64isar1_el1
+        );
+        assert_eq!(
+            r.id_aa64isar2_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64isar2_el1
+        );
+        assert_eq!(
+            r.id_aa64mmfr2_el1,
+            anzu_interp::INTERP_ID_REGS.id_aa64mmfr2_el1
+        );
+    }
+
+    #[test]
+    fn id_aa64isar2_bc_field_is_bits_23_20_and_drives_hwcap2_hbc() {
+        let host = HostCpu {
+            features: Features::ARMV8_0_BASE.union(Features::FEAT_HBC),
+            icache_line: 64,
+            dcache_line: 64,
+            cpus: 1,
+            cpu_family: 0,
+        };
+        let model = CpuModel::from_features(host, host.features);
+        assert_eq!(model.regs().id_aa64isar2_el1, 1 << 20);
+        assert_ne!(model.hwcap2() & HWCAP2_HBC, 0);
+        assert_eq!(model.regs().id_aa64isar2_el1 & (0xf << 44), 0);
+
+        // Bits 47:44 (PCDPHINT) must not advertise HWCAP2_HBC.
+        let mut pcdphint = *model.regs();
+        pcdphint.id_aa64isar2_el1 = 1 << 44;
+        assert_eq!(derive_hwcaps(&pcdphint).1 & HWCAP2_HBC, 0);
     }
 }

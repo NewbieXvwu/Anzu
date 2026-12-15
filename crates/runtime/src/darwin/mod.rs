@@ -14,6 +14,7 @@ mod ids;
 mod process;
 mod props;
 mod propsock;
+mod sched;
 mod signal;
 mod syscall;
 mod task;
@@ -453,7 +454,7 @@ pub(super) fn can_start(path: &str) -> Result<(), (i64, String)> {
         translated::open(&image_of(path).map_err(noexec)?).map_err(noexec)?;
     if let Some(i) = image.interpreter(&data) {
         // A missing interpreter is ENOENT, as on Linux.
-        if let Err(e) = fs::resolve(&i) {
+        if let Err(e) = process::executable(&i) {
             return Err((e, format!("{i}: guest errno {e}")));
         }
         let isme = image_header(&i).map_err(noexec)?.info.tp_mode == TpMode::Sme;
@@ -557,6 +558,13 @@ fn start_inner(
     let args: Vec<&[u8]> = args.iter().map(AsRef::as_ref).collect();
     let env: Vec<&[u8]> = env.iter().map(AsRef::as_ref).collect();
     let st = crate::stack::build(top, &args, &env, &aux, random, b"aarch64");
+    *task::process().exec.lock().unwrap() = task::Exec {
+        cmdline: args
+            .iter()
+            .flat_map(|a| a.iter().copied().chain([0]))
+            .collect(),
+        start_stack: st.sp,
+    };
     // SAFETY: [sp, top) lies in the stack mapping.
     unsafe {
         std::ptr::copy_nonoverlapping(st.bytes.as_ptr(), st.sp as *mut u8, st.bytes.len());

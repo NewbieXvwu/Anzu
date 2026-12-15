@@ -26,6 +26,22 @@ cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/art && ctest --test-dir build/art
 ```
 
+`bionic/CMakeLists.txt` builds the same runtime for Android's bionic with
+the NDK: `libart.so` and `libopenjdkjvm.so`, which take the place of the
+image's copies in its ART APEX and run translated, with the same heap window
+and Android 17's CMC collector without a read barrier
+([collector](../docs/gc.md)). Native stack dumps report a failed unwind
+there, since a guest unwinder cannot read translated frames. Install them
+stripped: the translator places its stubs after the end of the file, within
+branch range of the code.
+
+```sh
+cmake -S art/bionic -B build/art-bionic -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_shared
+cmake --build build/art-bionic && cmake --install build/art-bionic --prefix out --strip
+```
+
 The `darwin-dalvikvm-*` tests compile `darwin/tests/java/Hello.java` and
 `Opcodes.java`, run each with the switch interpreter and with nterp, and
 check the output; `Opcodes` must match the JVM's exactly. Each also runs

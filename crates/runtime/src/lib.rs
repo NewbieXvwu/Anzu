@@ -20,11 +20,14 @@ pub mod eventfd;
 pub mod fdtable;
 pub mod futex;
 pub mod inotify;
+pub mod interp;
 pub mod mm;
 pub mod netlink;
 pub mod pidfd;
 pub mod procfs;
 pub mod profile;
+#[cfg(any(test, target_vendor = "apple"))]
+mod segment;
 pub mod shmem;
 pub mod signal;
 pub mod signalfd;

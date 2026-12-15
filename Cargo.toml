@@ -7,14 +7,16 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/NewbieXvwu/anzu"
+repository = "https://github.com/ProjectAnzu/Anzu"
 publish = false
 
 [workspace.dependencies]
 anzu-abi = { path = "crates/abi" }
 anzu-binder = { path = "crates/binder" }
 anzu-elf = { path = "crates/elf" }
+anzu-gpu = { path = "crates/gpu" }
 anzu-image = { path = "crates/image" }
+anzu-interp = { path = "crates/interp" }
 anzu-props = { path = "crates/props" }
 anzu-runtime = { path = "crates/runtime" }
 anzu-translate = { path = "crates/translate" }

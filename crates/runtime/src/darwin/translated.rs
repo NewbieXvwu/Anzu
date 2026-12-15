@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anzu_image::{Image, MappedSegment, PAGE, PT_LOAD, ProgramHeader, prot, slot};
+use anzu_image::{Image, MappedSegment, PT_LOAD, ProgramHeader, prot, slot};
 
 /// The output directory of `anzu translate --tree`.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -153,10 +153,7 @@ pub(super) fn mmap(
     let guest = file.path.as_deref()?;
     let fd = file.fd();
     let lib = lib(guest)?;
-    let (_, seg) = lib
-        .loads
-        .iter()
-        .find(|(ph, _)| ph.p_offset & !(PAGE - 1) == off)?;
+    let seg = crate::segment::replacement(&lib.loads, off, prot_ & libc::PROT_EXEC != 0)?;
     if seg.prot & prot::EXECUTE != 0 {
         // SAFETY: the guest owns its address space, as for any mmap.
         let p = unsafe {
@@ -175,9 +172,7 @@ pub(super) fn mmap(
             p as i64
         });
     }
-    if seg.name != "__ANZU_DATA" {
-        return None;
-    }
+    debug_assert_eq!(seg.name, "__ANZU_DATA");
     // The slot segment: map it, then fill in the slots.
     // SAFETY: as above, then the slots are written into the fresh mapping
     // with write access granted for the moment.

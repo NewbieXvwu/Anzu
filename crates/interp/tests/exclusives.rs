@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Arm ARM, Synchronization and semaphores: an exception return clears
+//! the local monitor even if memory still holds the value LDXR observed.
+
+use anzu_interp::{DefaultSysRegs, Dispatcher, Exit, HostMemory, Interpreter};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const LDXR: u32 = 0xc85f_7d42; // ldxr x2, [x10]
+const STXR: u32 = 0xc803_7d42; // stxr w3, x2, [x10]
+
+fn step(cpu: &mut Interpreter, mem: &mut HostMemory, insn: u32) -> Option<Exit> {
+    cpu.step_insn(insn, mem, &mut DefaultSysRegs::default())
+}
+
+#[test]
+fn exception_cancels_exclusive() {
+    for trap in [0xd400_0001, 0xd420_0000, 0, 0xf940_0000] {
+        // svc, brk, udf, ldr x0,[x0]
+        let word = AtomicU64::new(7);
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = word.as_ptr() as u64;
+        // SAFETY: only word is accessed; HostMemory rejects a null address.
+        let mut mem = unsafe { HostMemory::new() };
+        assert_eq!(step(&mut cpu, &mut mem, LDXR), None);
+        assert!(step(&mut cpu, &mut mem, trap).is_some());
+        cpu.x_mut()[2] = 9;
+        assert_eq!(step(&mut cpu, &mut mem, STXR), None);
+        assert_eq!(cpu.x()[3], 1, "trap {trap:#x}");
+        assert_eq!(word.load(Ordering::Relaxed), 7);
+    }
+}
+
+#[test]
+fn fetch_fault_cancels_exclusive() {
+    for pc in [0, 2] {
+        let word = AtomicU64::new(7);
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = word.as_ptr() as u64;
+        // SAFETY: null and unaligned PC are rejected before dereference.
+        let mut mem = unsafe { HostMemory::new() };
+        assert_eq!(step(&mut cpu, &mut mem, LDXR), None);
+        cpu.set_pc(pc);
+        assert!(matches!(
+            cpu.step(&mut mem, &mut DefaultSysRegs::default()),
+            Some(Exit::Fault { .. })
+        ));
+        assert_eq!(step(&mut cpu, &mut mem, STXR), None);
+        assert_eq!(cpu.x()[3], 1);
+    }
+}
+
+#[test]
+fn cached_exception_cancels_exclusive() {
+    let code = [LDXR, 0xd420_0000];
+    let word = AtomicU64::new(7);
+    let mut cpu = Interpreter::new(code.as_ptr() as u64, 0);
+    cpu.x_mut()[10] = word.as_ptr() as u64;
+    // SAFETY: BRK ends the block and [x10] points at word.
+    let mut mem = unsafe { HostMemory::new() };
+    assert_eq!(
+        Dispatcher::new().run_until_translated(
+            &mut cpu,
+            &mut mem,
+            &mut DefaultSysRegs::default(),
+            |_| false,
+            |_, _, _, _| unreachable!()
+        ),
+        Exit::Brk { imm: 0 }
+    );
+    assert_eq!(step(&mut cpu, &mut mem, STXR), None);
+    assert_eq!(cpu.x()[3], 1);
+}
+
+#[test]
+fn monitor_requires_same_address_and_width_and_no_clrex() {
+    let words = [AtomicU64::new(7), AtomicU64::new(7)];
+    // SAFETY: both addresses point to live aligned words, accessed serially.
+    let mut mem = unsafe { HostMemory::new() };
+    for case in 0..4 {
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = words[0].as_ptr() as u64;
+        assert_eq!(step(&mut cpu, &mut mem, LDXR), None);
+        if case == 0 {
+            cpu.x_mut()[10] = words[1].as_ptr() as u64;
+        }
+        if case == 1 {
+            assert_eq!(step(&mut cpu, &mut mem, 0xd503_3f5f), None);
+        }
+        let store = if case == 2 { STXR & !(1 << 30) } else { STXR };
+        assert_eq!(step(&mut cpu, &mut mem, store), None);
+        assert_eq!(cpu.x()[3], u64::from(case != 3));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn native_exclusives_race_interpreted_ldadd() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicU8, AtomicU16, AtomicU32},
+    };
+    // Keep each byte trial below wraparound; many independent starts
+    // make loss visible without relying on a particular scheduling order.
+    macro_rules! race {
+        ($ty:ty, $load:literal, $store:literal, $scale:expr) => {{
+            let word = <$ty>::new(0);
+            let start = Barrier::new(2);
+            let mut cpu = Interpreter::new(0, 0);
+            cpu.x_mut()[10] = word.as_ptr() as u64;
+            cpu.x_mut()[1] = 1;
+            // SAFETY: LDADDAL touches only the aligned, live atomic word.
+            let mut mem = unsafe { HostMemory::new() };
+            for trial in 0..64 {
+                word.store(0, Ordering::Relaxed);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..100 {
+                            // SAFETY: same address and width as the guest atomic.
+                            unsafe {
+                                core::arch::asm!(
+                                    "2:", $load, "add {val}, {val}, #1", $store,
+                                    "cbnz {status:w}, 2b",
+                                    ptr = in(reg) word.as_ptr(),
+                                    val = out(reg) _, status = out(reg) _,
+                                    options(nostack),
+                                );
+                            }
+                        }
+                    });
+                    start.wait();
+                    for _ in 0..100 {
+                        let insn = 0x38e1_015f | ($scale << 30); // ldaddal x1, xzr, [x10]
+                        assert_eq!(step(&mut cpu, &mut mem, insn), None);
+                    }
+                });
+                assert_eq!(word.load(Ordering::Relaxed), 200, "trial {trial}");
+            }
+        }};
+    }
+    race!(
+        AtomicU8,
+        "ldxrb {val:w}, [{ptr}]",
+        "stxrb {status:w}, {val:w}, [{ptr}]",
+        0
+    );
+    race!(
+        AtomicU16,
+        "ldxrh {val:w}, [{ptr}]",
+        "stxrh {status:w}, {val:w}, [{ptr}]",
+        1
+    );
+    race!(
+        AtomicU32,
+        "ldxr {val:w}, [{ptr}]",
+        "stxr {status:w}, {val:w}, [{ptr}]",
+        2
+    );
+    race!(
+        AtomicU64,
+        "ldxr {val}, [{ptr}]",
+        "stxr {status:w}, {val}, [{ptr}]",
+        3
+    );
+}
+
+#[test]
+fn lse2_alignment_and_access_direction() {
+    // FEAT_LSE2: an access spanning two aligned 16-byte granules faults.
+    let mut words = [0u128; 2];
+    let base = words.as_mut_ptr() as u64;
+    // SAFETY: even a faulty implementation can only touch these two granules.
+    let mut mem = unsafe { HostMemory::new() };
+    for (op, write) in [
+        (LDXR, false),
+        (STXR, true),
+        (0xc87f_8d42, false),
+        (0xc826_9544, true), // LDAXP, STLXP
+        (0xc8df_fd42, false),
+        (0xc89f_fd41, true), // LDAR, STLR
+        (0xf8bf_c142, false),
+        (0xf8e1_8142, true), // LDAPR, SWPAL
+        (0xc8e2_fd44, true),
+        (0x4862_fd44, true), // CASAL, CASPAL
+    ] {
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = base + 15;
+        assert_eq!(
+            step(&mut cpu, &mut mem, op),
+            Some(Exit::Fault {
+                addr: base + 15,
+                write,
+                misaligned: true
+            }),
+            "{op:#x}"
+        );
+        assert_eq!(cpu.pc(), 0);
+        assert_eq!(words, [0; 2]);
+    }
+    for offset in [0, 1, 8] {
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = base + offset;
+        cpu.x_mut()[1] = 42;
+        assert_eq!(step(&mut cpu, &mut mem, 0xc89f_fd41), None);
+        assert_eq!(step(&mut cpu, &mut mem, 0xc8df_fd42), None);
+        assert_eq!(cpu.x()[2], 42);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[path = "exclusives/mixed.rs"]
+mod mixed;

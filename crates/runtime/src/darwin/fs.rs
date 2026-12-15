@@ -24,7 +24,9 @@ use crate::vfs::{Resolved, Root};
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
+const AT_NO_AUTOMOUNT: u64 = 0x800;
 const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_STAT_FLAGS: u64 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
 
 /// A directory's entries, read once, and the position in them.
 pub(super) struct Dir {
@@ -175,16 +177,47 @@ impl Fs {
         if let Some(rest) = g.strip_prefix(SELINUXFS) {
             return selinuxfs(rest);
         }
-        let pid = super::task::process().pid().to_string();
-        let rest = g
-            .strip_prefix("/proc/self")
-            .or_else(|| g.strip_prefix("/proc/thread-self"))
-            .or_else(|| g.strip_prefix(&format!("/proc/{pid}")));
-        // /proc/self/task/<tid>/attr is the thread's own, the same here.
-        let rest = rest.map(|r| match r.strip_prefix("/task/") {
-            Some(t) => t.find('/').map_or("", |i| &t[i..]),
-            None => r,
-        });
+        let pid = super::task::process().pid();
+        let mut stat_id = pid;
+        let proc_name = g
+            .strip_prefix("/proc/")
+            .map(|part| part.split_at(part.find('/').unwrap_or(part.len())));
+        // A slash after the alias requires its directory even for lstat.
+        let nofollow = !follow && !path.ends_with('/') && !path.ends_with("/.");
+        let pid_name = pid.to_string();
+        let rest = match proc_name {
+            Some(("thread-self", suffix)) => {
+                stat_id = super::task::current().map_or(pid, |task| task.tid());
+                if suffix.is_empty() && nofollow {
+                    return Ok(Target::Link(format!("{pid}/task/{stat_id}")));
+                }
+                Some(suffix)
+            }
+            Some((name, suffix)) if name == "self" || name == pid_name => {
+                if name == "self" && suffix.is_empty() && nofollow {
+                    return Ok(Target::Link(pid_name));
+                }
+                if suffix == "/task" {
+                    return Ok(Target::Dir);
+                }
+                if let Some(entry) = suffix.strip_prefix("/task/") {
+                    let (id, tail) = entry.split_at(entry.find('/').unwrap_or(entry.len()));
+                    let tid = id.parse::<i32>().map_err(|_| ENOENT)?;
+                    // Keep the task table locked only for the membership check.
+                    if tid <= 0
+                        || id.starts_with(['+', '0'])
+                        || super::task::with_task(Some(pid), tid, |_| ()).is_none()
+                    {
+                        return Err(ENOENT);
+                    }
+                    stat_id = tid;
+                    Some(tail)
+                } else {
+                    Some(suffix)
+                }
+            }
+            _ => None,
+        };
         match rest {
             Some("") | Some("/fd") | Some("/attr") => return Ok(Target::Dir),
             Some("/attr/current") => {
@@ -193,6 +226,16 @@ impl Fs {
                 c.push(0);
                 return Ok(Target::Text(c));
             }
+            Some("/maps") => {
+                let maps = super::task::process().maps.lock().unwrap().proc_maps();
+                return Ok(Target::Text(maps.into_bytes()));
+            }
+            Some("/cmdline") => {
+                let exec = super::task::process().exec.lock().unwrap();
+                return Ok(Target::Text(exec.cmdline.clone()));
+            }
+            Some("/comm") => return Ok(Target::Text(format!("{}\n", self.comm()).into_bytes())),
+            Some("/stat") => return Ok(Target::Text(self.stat(stat_id).into_bytes())),
             Some("/exe") => {
                 return if follow {
                     self.root.resolve("/", &self.exe, true).map(Target::File)
@@ -216,6 +259,36 @@ impl Fs {
             None => {}
         }
         self.root.resolve(&base, path, follow).map(Target::File)
+    }
+}
+
+impl Fs {
+    /// The program's name as Linux keeps it: the last part of its path,
+    /// at most 15 bytes.
+    fn comm(&self) -> String {
+        let name = self.exe.rsplit('/').next().unwrap_or_default();
+        let mut end = name.len().min(15);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name[..end].to_string()
+    }
+
+    /// The process or selected task's stat record.
+    fn stat(&self, stat_id: i32) -> String {
+        let p = super::task::process();
+        let maps = p.maps.lock().unwrap();
+        crate::procfs::stat(&crate::procfs::Stat {
+            pid: stat_id,
+            comm: self.comm(),
+            ppid: p.ppid.load(std::sync::atomic::Ordering::Relaxed),
+            pgrp: p.pid(),
+            session: p.pid(),
+            num_threads: p.thread_count() as i64,
+            vsize: maps.iter().map(|(s, r)| r.end - s).sum(),
+            startstack: p.exec.lock().unwrap().start_stack,
+            ..Default::default()
+        })
     }
 }
 
@@ -403,13 +476,15 @@ pub fn pipe2(fds: u64, flags: u64) -> i64 {
 }
 
 pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
+    if flags & !AT_STAT_FLAGS != 0 {
+        return -EINVAL;
+    }
     stat_at(dirfd, path, buf, flags, linux_stat)
 }
 
 pub fn statx(dirfd: i32, path: u64, flags: u64, mask: u64, buf: u64) -> i64 {
     const AT_STATX_SYNC_TYPE: u64 = 0x6000;
-    const AT_NO_AUTOMOUNT: u64 = 0x800;
-    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE) != 0
+    if flags & !(AT_STAT_FLAGS | AT_STATX_SYNC_TYPE) != 0
         || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
         || mask & 0x80000000 != 0
     {
@@ -450,11 +525,14 @@ fn linux_statx(s: &libc::stat, buf: u64) -> i64 {
 
 fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u64) -> i64) -> i64 {
     let path = match guest::path(path) {
+        Ok(p) if p.is_empty() && flags & AT_EMPTY_PATH == 0 => return -ENOENT,
+        // AT_FDCWD names the guest working directory, not a table entry.
+        Ok(p) if p.is_empty() && dirfd == AT_FDCWD => ".".to_owned(),
         Ok(p) => p,
         Err(e) => return -e,
     };
     let mut s: libc::stat = unsafe { std::mem::zeroed() };
-    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    if path.is_empty() {
         let file = match files::get(dirfd) {
             Ok(f) => f,
             Err(e) => return -e,

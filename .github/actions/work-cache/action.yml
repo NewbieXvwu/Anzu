@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Restores a cache a Linux job saved (an unpacked guest root). A self-hosted
+# runner keeps each key in a persistent directory and clones it from there
+# (APFS copy-on-write), so it downloads from the Actions cache only once.
+name: work-cache
+description: Restore a large cache, from a persistent directory on self-hosted runners
+inputs:
+  path:
+    description: Directory to restore into
+    required: true
+  key:
+    description: Cache key
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: local
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      env:
+        P: ${{ inputs.path }}
+        KEY: ${{ inputs.key }}
+      run: |
+        store=${ANZU_CACHE_DIR:-$HOME/anzu-cache}/$KEY
+        echo "store=$store" >> "$GITHUB_OUTPUT"
+        if [ -d "$store" ]; then
+          rm -rf "$P"; mkdir -p "$(dirname "$P")"
+          cp -cR "$store" "$P"
+          touch "$store"
+          echo hit=true >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.local.outputs.hit != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        enableCrossOsArchive: true
+        fail-on-cache-miss: true
+    - if: runner.environment == 'self-hosted' && steps.local.outputs.hit != 'true'
+      shell: bash
+      env:
+        P: ${{ inputs.path }}
+        STORE: ${{ steps.local.outputs.store }}
+      run: |
+        mkdir -p "$(dirname "$STORE")"
+        tmp=$STORE.tmp.$$
+        cp -cR "$P" "$tmp"
+        # Another runner may have stored the same key meanwhile.
+        mv "$tmp" "$STORE" 2>/dev/null || rm -rf "$tmp"

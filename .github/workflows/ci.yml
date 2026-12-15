@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The guest workflow starts after the Linux Rust checks. The full image
-# survey runs independently. Pull requests run macOS 26, macOS 15 runs daily.
+# survey runs independently. The macOS jobs run on the runner docs/ci.md
+# describes; macOS 15 runs daily on GitHub's runners.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    # ready_for_review: draft pull requests skip the macOS jobs.
+    types: [opened, synchronize, reopened, ready_for_review]
+  # The merge queue runs the full set, without the self-hosted SME job.
+  merge_group:
   # 03:47 UTC: night in the Americas and Europe, where most macOS runner use
   # is; an odd minute, since scheduled runs bunch up at the top of the hour.
   schedule:
@@ -33,12 +38,16 @@ env:
 
 jobs:
   # Whether the pull request touches anything but documentation and
-  # templates. Everything else always counts as code.
+  # templates (code), which GitHub macOS runner its macOS jobs use (mac,
+  # empty to skip them) and which self-hosted runner the SME step uses (sme,
+  # empty to skip it). See docs/ci.md.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      mac: ${{ steps.diff.outputs.mac }}
+      sme: ${{ steps.diff.outputs.sme }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -47,16 +56,45 @@ jobs:
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          RUNNER: ${{ vars.ANZU_MAC_RUNNER }}
+          DISPATCH: ${{ inputs.macos }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
-            echo code=true >> "$GITHUB_OUTPUT"; exit 0
-          fi
+          own='["self-hosted","macOS","ARM64","anzu-mac"]'
+          [ "$RUNNER" = github ] && own=
+          case "$GITHUB_EVENT_NAME" in
+            schedule) echo code=true mac=macos-15 sme= ;;
+            workflow_dispatch) echo code=true mac="$DISPATCH" sme= ;;
+            push) echo code=true mac=macos-26 sme="$own" ;;
+            merge_group) echo code=true mac=macos-26 sme= ;;
+          esac | tr ' ' '\n' >> "$GITHUB_OUTPUT"
+          [ "$GITHUB_EVENT_NAME" = pull_request ] || exit 0
           git diff --name-only "$BASE"...HEAD > "$RUNNER_TEMP/changed"
           cat "$RUNNER_TEMP/changed"
           if grep -Ev '(\.md$|^docs/|^LICENSES/|^LICENSE$|^\.github/ISSUE_TEMPLATE/)' "$RUNNER_TEMP/changed" >/dev/null; then
             echo code=true >> "$GITHUB_OUTPUT"
           else
             echo code=false >> "$GITHUB_OUTPUT"
+          fi
+          # Files that cannot change what the macOS jobs build or run.
+          linux_only='(\.md$|^docs/|^LICENSES/|^LICENSE$|^\.github/ISSUE_TEMPLATE/|^experiments/|^tests/guest/run\.sh$|^tools/(isa-scan|gen-uapi|gen-syscalls)\.py$|^\.github/workflows/(isa|uapi|[a-z]+-probe)\.yml$)'
+          if [ "$DRAFT" = true ] || ! grep -Ev "$linux_only" "$RUNNER_TEMP/changed" >/dev/null; then
+            echo mac= >> "$GITHUB_OUTPUT"
+            echo sme= >> "$GITHUB_OUTPUT"
+          elif [ "$SAME_REPO" = true ]; then
+            echo mac=macos-26 >> "$GITHUB_OUTPUT"
+            # Pull requests run guest / sme only when they touch code that
+            # handles the thread pointer; main runs it on every push.
+            sme_paths='^(crates/(translate|interp|elf)/|crates/runtime/src/(cpu\.rs|darwin/(entry|signal|mod|fork|task|translated)\.rs)|tests/guest/|\.github/workflows/(ci|guest)\.yml$)'
+            if grep -E "$sme_paths" "$RUNNER_TEMP/changed" >/dev/null; then
+              echo "sme=$own" >> "$GITHUB_OUTPUT"
+            else
+              echo sme= >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo mac=macos-26 >> "$GITHUB_OUTPUT"
+            echo sme= >> "$GITHUB_OUTPUT"
           fi
 
   rust:
@@ -74,12 +112,23 @@ jobs:
       - run: cargo test
       - run: python3 -m py_compile tools/*.py
 
+  interp-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo test -p anzu-interp --test exclusives
+      # Interpreted CNTVCT_EL0/CNTFRQ_EL0 reads agree with native ones.
+      - run: "cargo test -p anzu-runtime --lib interp::"
+
   guest:
-    needs: [changes, rust]
+    needs: [changes, rust, interp-arm64]
     if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/guest.yml
     with:
-      macos: ${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}
+      macos: ${{ needs.changes.outputs.mac }}
+      sme: ${{ needs.changes.outputs.sme }}
 
   image:
     needs: changes

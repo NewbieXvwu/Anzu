@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths: ['art/**', '!art/**/*.md', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: ['art/**', '!art/**/*.md', 'tools/fetch-art-sources.py', 'tools/fetch-system-image.py', '.github/workflows/art.yml']
   # macOS 15 once a day; see ci.yml for the time.
   schedule:
@@ -81,41 +82,51 @@ jobs:
 
   macos:
     # After the Linux jobs: a series that no longer applies never queues for
-    # a Mac. Pull requests and main run macOS 26, the daily run macOS 15.
+    # a Mac. Draft pull requests skip it; docs/ci.md says which runner.
     needs: [sources, boot-root]
-    strategy:
-      matrix:
-        os: ["${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}"]
-    runs-on: ${{ matrix.os }}
+    if: ${{ !github.event.pull_request.draft }}
+    # GitHub's runners only until #247 is fixed: host ART hangs at heap start-up
+    # on the self-hosted macOS 27 runners.
+    runs-on: ${{ github.event_name == 'schedule' && 'macos-15' || github.event_name == 'workflow_dispatch' && inputs.macos || 'macos-26' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache/restore@v4
+      - uses: ./.github/actions/work-cache
+        timeout-minutes: 15
         with:
           path: work/boot-root
           key: boot-root-aosp-${{ hashFiles('tools/fetch-system-image.py') }}
-          enableCrossOsArchive: true
-          fail-on-cache-miss: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
+      # A self-hosted runner keeps its downloads in its own directory.
       - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 10
         with:
           path: work/downloads
           key: art-downloads-${{ hashFiles('art/sources.json') }}
           enableCrossOsArchive: true
       - name: Fetch sources and apply patches
-        run: python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache work/downloads
+        run: |
+          dl=work/downloads
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            dl=${ANZU_CACHE_DIR:-$HOME/anzu-cache}/art-downloads
+          fi
+          python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache "$dl"
       - name: Install Ninja and ccache
         run: |
           command -v ninja || brew install ninja
           command -v ccache || brew install ccache
+      # A self-hosted runner keeps its own ccache between runs.
       - uses: actions/cache/restore@v4
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 10
         with:
           path: ~/Library/Caches/ccache
-          key: ccache-art-${{ matrix.os }}-${{ github.sha }}
-          restore-keys: ccache-art-${{ matrix.os }}-
+          key: ccache-art-${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}-${{ github.sha }}
+          restore-keys: ccache-art-${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}-
       - name: Configure
         run: |
           cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -127,11 +138,11 @@ jobs:
           cmake --build build/art -- -k 0
           ccache --show-stats
       # Saved even when the build or a test fails, so the next run reuses it.
-      - if: always()
+      - if: always() && runner.environment == 'github-hosted'
         uses: actions/cache/save@v4
         with:
           path: ~/Library/Caches/ccache
-          key: ccache-art-${{ matrix.os }}-${{ github.sha }}
+          key: ccache-art-${{ github.event_name == 'schedule' && 'macos-15' || inputs.macos || 'macos-26' }}-${{ github.sha }}
       - name: Test
         env:
           ANZU_IMAGE_ROOTFS: ${{ github.workspace }}/work/boot-root

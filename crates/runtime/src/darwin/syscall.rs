@@ -206,6 +206,39 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
     }
 }
 
+/// `msync`: `ENOMEM` when part of the range is not the guest's, which
+/// ART's low-memory allocator relies on to find free pages; the host
+/// writes shared file pages back.
+fn msync(addr: u64, len: u64, flags: u64) -> i64 {
+    const ASYNC: u64 = 1;
+    const INVALIDATE: u64 = 2;
+    const SYNC: u64 = 4;
+    if flags & !(ASYNC | INVALIDATE | SYNC) != 0
+        || flags & ASYNC != 0 && flags & SYNC != 0
+        || !addr.is_multiple_of(0x4000)
+    {
+        return -EINVAL;
+    }
+    let len = vm::pages(len);
+    if len == 0 {
+        return 0;
+    }
+    let maps = vm::maps();
+    if !maps.covers(addr, len) {
+        return -ENOMEM;
+    }
+    let mut host = if flags & SYNC != 0 {
+        libc::MS_SYNC
+    } else {
+        libc::MS_ASYNC
+    };
+    if flags & INVALIDATE != 0 {
+        host |= libc::MS_INVALIDATE;
+    }
+    // SAFETY: the range is the guest's own mapping.
+    ret(unsafe { libc::msync(addr as *mut _, len as usize, host) }.into())
+}
+
 fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
     const MAYMOVE: u64 = 1;
     const FIXED: u64 = 2;
@@ -373,6 +406,74 @@ fn prctl(a: [u64; 6]) -> i64 {
     }
 }
 
+/// All three arm64 resource-limit calls use the same pair of u64s.
+/// The guest process owns the limits, independently of the host process.
+fn prlimit(pid: i32, resource: u64, new: u64, old: u64) -> i64 {
+    use anzu_abi::uapi::rlimit64;
+    use mach2::traps::mach_task_self;
+    use mach2::vm::{mach_vm_read_overwrite, mach_vm_write};
+
+    let process = super::task::process();
+    if pid != 0 && pid != process.pid() {
+        return -ESRCH;
+    }
+    let size = size_of::<rlimit64>();
+    let requested = if new == 0 {
+        None
+    } else {
+        let mut pair = rlimit64 {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let mut copied = 0;
+        // SAFETY: Mach checks the guest source. The local UAPI pair has no
+        // padding or invalid bit patterns, and is live for the whole call.
+        let kr = unsafe {
+            mach_vm_read_overwrite(
+                mach_task_self(),
+                new,
+                size as u64,
+                std::ptr::addr_of_mut!(pair) as u64,
+                &mut copied,
+            )
+        };
+        if kr != 0 || copied != size as u64 {
+            return -EFAULT;
+        }
+        Some(pair)
+    };
+    let privileged = requested.is_some()
+        && process
+            .creds
+            .lock()
+            .unwrap()
+            .capable(crate::attrs::CAP_SYS_RESOURCE);
+    let previous = match process.attrs.lock().unwrap().rlimits.prlimit64(
+        resource as u32,
+        requested,
+        privileged,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return -e,
+    };
+    if old != 0 {
+        // SAFETY: Mach checks the guest destination. The previous pair
+        // remains live until the copy finishes, outside the process lock.
+        let kr = unsafe {
+            mach_vm_write(
+                mach_task_self(),
+                old,
+                std::ptr::addr_of!(previous) as usize,
+                size as u32,
+            )
+        };
+        if kr != 0 {
+            return -EFAULT;
+        }
+    }
+    0
+}
+
 fn sched_getaffinity(len: u64, mask: u64) -> i64 {
     // Linux returns the kernel's cpumask size; one u64 covers any Apple chip.
     if len < 8 {
@@ -397,6 +498,43 @@ fn clock(id: u64) -> Option<libc::clockid_t> {
         3 => libc::CLOCK_THREAD_CPUTIME_ID,  // THREAD_CPUTIME_ID
         _ => return None,
     })
+}
+
+/// Both Linux sleeps use one deadline. A masked signal or a fork wake
+/// must neither expose EINTR nor start the original interval over.
+fn sleep(id: u64, flags: u64, req: u64, rem: u64) -> i64 {
+    use std::time::Duration;
+
+    let clock = match id {
+        0 | 1 | 7 => clock(id).unwrap(),
+        4..=6 => return -EOPNOTSUPP,
+        _ => return -EINVAL,
+    };
+    let mut delay = match super::futex::timespec(req).and_then(|t| t.to_duration()) {
+        Ok(d) => d,
+        Err(e) => return -e,
+    };
+    let absolute = flags & 1 != 0;
+    if absolute {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock is supported and now is writable.
+        unsafe { libc::clock_gettime(clock, &mut now) };
+        delay = delay.saturating_sub(Duration::new(now.tv_sec as u64, now.tv_nsec as u32));
+    }
+    let Some(left) = super::signal::wait_for_signal(Some(delay)) else {
+        return 0;
+    };
+    if !absolute && rem != 0 {
+        // SAFETY: the guest supplied a writable arm64 timespec.
+        unsafe {
+            (rem as *mut [i64; 2])
+                .write_unaligned([left.as_secs() as i64, left.subsec_nanos().into()])
+        };
+    }
+    -EINTR
 }
 
 /// Writes a Linux arm64 `struct stat` (128 bytes) for a Darwin one.
@@ -544,6 +682,7 @@ pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
                 | nr::EPOLL_PWAIT
                 | nr::PPOLL
                 | nr::FUTEX
+                | nr::WAITID
                 | nr::WAIT4
                 | nr::READ
                 | nr::NANOSLEEP
@@ -666,6 +805,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => send(nr, a),
             nr::EXECVE => super::process::execve(a[0], a[1], a[2]),
             nr::EXECVEAT => super::process::execveat(a[0] as i32, a[1], a[2], a[3], a[4]),
+            nr::WAITID => super::process::waitid(a),
             nr::WAIT4 => super::process::wait4(a[0], a[1], a[2], a[3]),
             nr::UNAME => {
                 let u = crate::uname::utsname("localhost");
@@ -688,7 +828,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::GETTIMEOFDAY => {
                 ret(libc::gettimeofday(a[0] as *mut _, std::ptr::null_mut()).into())
             }
-            nr::NANOSLEEP => ret(libc::nanosleep(a[0] as *const _, a[1] as *mut _).into()),
+            nr::NANOSLEEP => sleep(1, 0, a[0], a[1]),
+            nr::CLOCK_NANOSLEEP => sleep(a[0], a[1], a[2], a[3]),
             nr::SCHED_YIELD => {
                 libc::sched_yield();
                 0
@@ -726,12 +867,18 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                 }
                 r
             }
+            nr::MSYNC => msync(a[0], a[1], a[2]),
             nr::MADVISE => madvise(a[0], a[1], a[2]),
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
             nr::FUTEX => super::futex::syscall(a),
-            nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
+            nr::SCHED_GETSCHEDULER => super::sched::sched_getscheduler(a[0]),
+            nr::SCHED_GETPARAM => super::sched::sched_getparam(a[0], a[1]),
+            nr::GETPRIORITY => super::sched::getpriority(a[0], a[1]),
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
+            nr::GETRLIMIT => prlimit(0, a[0], 0, a[1]),
+            nr::SETRLIMIT => prlimit(0, a[0], a[1], 0),
+            nr::PRLIMIT64 => prlimit(a[0] as i32, a[1], a[2], a[3]),
             nr::PRCTL => prctl(a),
             nr::IOCTL => match files::get(a[0] as i32) {
                 Ok(f) => super::uffd::ioctl(&f, a[1], a[2])

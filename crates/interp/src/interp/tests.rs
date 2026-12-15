@@ -2209,7 +2209,7 @@ fn id_registers_match_advertised_features() {
     assert_eq!(mrs(0xD538_0400), 0x0001_0000_0011_0011); // id_aa64pfr0_el1
     assert_eq!(mrs(0xD538_0740), 1 << 32); // id_aa64mmfr2_el1: AT (LSE2)
     assert_eq!(mrs(0xD538_0000), 0x410F_D0C0); // midr_el1
-    assert_eq!(mrs(0xD538_0700), 0xFF00_0000); // id_aa64mmfr0_el1
+    assert_eq!(mrs(0xD538_0700), 0x1000_0000_FF00_0000); // id_aa64mmfr0_el1: ECV
     assert_eq!(mrs(0xD53B_00E0), 4); // dczid_el0: 64-byte DC ZVA
 }
 
@@ -2298,5 +2298,28 @@ fn sri_from_go_runtime() {
             expect(0x1234_5678, 0xFFFF_FFFF),
             expect(0xFFFF_FFFF, 0x8000_0000)
         ]
+    );
+}
+
+#[test]
+fn strip_pac_follows_apple_tcr_layout() {
+    // TTBR0 data pointer: TBI keeps bits 63:56, clears 55:47.
+    assert_eq!(
+        strip_pac(0x5a7f_8000_1234_5678, true),
+        0x5a00_0000_1234_5678
+    );
+    // TTBR0 instruction pointer: TBID0 = 1, so bit 55 is sign-extended.
+    assert_eq!(
+        strip_pac(0x5a7f_8000_1234_5678, false),
+        0x0000_0000_1234_5678
+    );
+    // Upper half (bit 55 set), data and instruction: sign-extended.
+    assert_eq!(
+        strip_pac(0xc6c6_af9d_f29c_7da5, true),
+        0xffff_af9d_f29c_7da5
+    );
+    assert_eq!(
+        strip_pac(0x0080_0000_0000_1000, false),
+        0xffff_8000_0000_1000
     );
 }
