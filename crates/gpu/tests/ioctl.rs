@@ -769,12 +769,79 @@ fn unknown_ioctls_and_struct_size_compatibility() {
     assert_eq!(get_i32(&short_buf, 4), DRIVER_MINOR);
     assert_eq!(get_i32(&short_buf, 8), DRIVER_PATCHLEVEL);
 
-    // Larger user struct size in request (newer ABI): trailing output bytes zero-padded.
+    // Larger user struct size in a bidirectional (read/write) request:
+    // Linux `drm_ioctl` (`drivers/gpu/drm/drm_ioctl.c`, v6.12) copies all
+    // `in_size` bytes in, zero-initializes only `ksize - in_size`, and copies
+    // `out_size` bytes back, preserving user extension bytes beyond `drv_size`.
     let long_getcap_cmd = (3u32 << 30) | (24u32 << 16) | (u32::from(DRM_IOCTL_BASE) << 8) | 0x0c;
     let mut long_buf = [0xeeu8; 24];
     put_u64(&mut long_buf, 0, u64::from(DRM_CAP_TIMESTAMP_MONOTONIC));
     file.ioctl(long_getcap_cmd, &mut long_buf, &mut NoMemory)
         .unwrap();
     assert_eq!(get_u64(&long_buf, 8), 1);
-    assert_eq!(&long_buf[16..24], &[0u8; 8]);
+    assert_eq!(&long_buf[16..24], &[0xeeu8; 8]);
+
+    // Oversized bidirectional request larger than the 128-byte stack scratch
+    // buffer (`stack_kdata[128]`): heap fallback preserves extension bytes too.
+    let huge_getcap_cmd = (3u32 << 30) | (160u32 << 16) | (u32::from(DRM_IOCTL_BASE) << 8) | 0x0c;
+    let mut huge_buf = [0xabu8; 160];
+    put_u64(&mut huge_buf, 0, u64::from(DRM_CAP_TIMESTAMP_MONOTONIC));
+    file.ioctl(huge_getcap_cmd, &mut huge_buf, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_u64(&huge_buf, 8), 1);
+    assert_eq!(&huge_buf[16..160], &[0xabu8; 144]);
+
+    // Pure output request (`IOC_OUT` only, `in_size == 0`): Linux `drm_ioctl`
+    // zero-fills the entire `ksize` buffer before dispatch, so bytes beyond
+    // `drv_size` are zeroed on copy-back.
+    let pure_out_version_cmd = (2u32 << 30) | (72u32 << 16) | (u32::from(DRM_IOCTL_BASE) << 8);
+    let mut out_buf = [0xeeu8; 72];
+    file.ioctl(pure_out_version_cmd, &mut out_buf, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_i32(&out_buf, 0), DRIVER_MAJOR);
+    assert_eq!(get_i32(&out_buf, 4), DRIVER_MINOR);
+    assert_eq!(get_i32(&out_buf, 8), DRIVER_PATCHLEVEL);
+    assert_eq!(&out_buf[64..72], &[0u8; 8]);
+
+    // Short input on a bidirectional request: missing input bytes are zero-extended
+    // before dispatch and output is truncated to `out_size`.
+    let short_getcap_cmd = (3u32 << 30) | (8u32 << 16) | (u32::from(DRM_IOCTL_BASE) << 8) | 0x0c;
+    let mut short_cap_buf = [0xffu8; 8];
+    put_u64(
+        &mut short_cap_buf,
+        0,
+        u64::from(DRM_CAP_TIMESTAMP_MONOTONIC),
+    );
+    file.ioctl(short_getcap_cmd, &mut short_cap_buf, &mut NoMemory)
+        .unwrap();
+    assert_eq!(
+        get_u64(&short_cap_buf, 0),
+        u64::from(DRM_CAP_TIMESTAMP_MONOTONIC)
+    );
+
+    // Error copyback (`drm_ioctl` always copies `out_size` bytes back even when
+    // the handler fails): an oversized failing `GET_CAP` preserves the sentinel
+    // extension bytes, and a failing `MODE_CREATE_DUMB` zeroes its output fields
+    // while keeping trailing extension bytes intact.
+    let mut err_cap_buf = [0xccu8; 24];
+    put_u64(&mut err_cap_buf, 0, 0xdead_beef);
+    assert_eq!(
+        file.ioctl(long_getcap_cmd, &mut err_cap_buf, &mut NoMemory),
+        Err(EINVAL)
+    );
+    assert_eq!(get_u64(&err_cap_buf, 0), 0xdead_beef);
+    assert_eq!(&err_cap_buf[16..24], &[0xccu8; 8]);
+
+    let long_create_dumb_cmd =
+        (3u32 << 30) | (40u32 << 16) | (u32::from(DRM_IOCTL_BASE) << 8) | 0xb2;
+    let mut err_dumb_buf = [0xdd; 40];
+    put_u32(&mut err_dumb_buf, 0, 64); // height
+    put_u32(&mut err_dumb_buf, 4, 64); // width
+    put_u32(&mut err_dumb_buf, 8, 16); // unsupported bpp -> EINVAL after zeroing out fields
+    assert_eq!(
+        file.ioctl(long_create_dumb_cmd, &mut err_dumb_buf, &mut NoMemory),
+        Err(EINVAL)
+    );
+    assert_eq!(&err_dumb_buf[16..32], &[0u8; 16]);
+    assert_eq!(&err_dumb_buf[32..40], &[0xddu8; 8]);
 }
