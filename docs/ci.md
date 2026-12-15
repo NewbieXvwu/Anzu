@@ -60,6 +60,9 @@ A self-hosted runner keeps large inputs in `ANZU_CACHE_DIR` (default
 - `target-<runner name>/`: Cargo's build output, linked as `target/`;
 - `art-downloads/`: the pinned ART source archives.
 
+`Swatinem/rust-cache` runs only on GitHub-hosted runners: its post step
+prunes `~/.cargo/bin`, which on a persistent runner deletes `rustup` itself.
+
 Each use touches the entry, so a cleanup may delete entries untouched for a
 week; the next run fetches or rebuilds what is missing.
 
