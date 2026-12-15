@@ -34,7 +34,9 @@
 //!   `RTM_DELLINK`, `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE` and
 //!   `RTM_DELROUTE` to the `RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR`,
 //!   `RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV4_ROUTE` and `RTNLGRP_IPV6_ROUTE`
-//!   multicast groups, with sequence number and port ID 0.
+//!   multicast groups, with sequence number and port ID 0. A change and its
+//!   broadcasts are serialized, so writers publish in commit order; a rename
+//!   re-announces IPv4 addresses whose implicit label followed the link name.
 //!
 //! Messages and attributes are padded to `NLMSG_ALIGNTO`/`RTA_ALIGNTO` with
 //! zero bytes and lengths include the padding, as Linux's `nlmsg_end` does.
@@ -660,6 +662,12 @@ fn link_msg(link: &Link, ty: u32, flags: u32, seq: u32, pid: u32, change: u32) -
     m.finish()
 }
 
+/// The `IFA_LABEL` a dump sends for `a` on a link named `link_name`: the
+/// address's explicit label, or the link's name when it has none.
+fn effective_label<'a>(a: &'a Address, link_name: &'a str) -> &'a str {
+    a.label.as_deref().unwrap_or(link_name)
+}
+
 /// `RTM_NEWADDR`/`RTM_DELADDR` in Linux's attribute order:
 /// `inet_fill_ifaddr` for IPv4, `inet6_fill_ifaddr` for IPv6.
 fn addr_msg(a: &Address, link_name: &str, ty: u32, flags: u32, seq: u32, pid: u32) -> Vec<u8> {
@@ -684,7 +692,7 @@ fn addr_msg(a: &Address, link_name: &str, ty: u32, flags: u32, seq: u32, pid: u3
             if let Some(b) = a.broadcast {
                 m.attr_ip(IFA_BROADCAST, b.into());
             }
-            m.attr_str(IFA_LABEL, a.label.as_deref().unwrap_or(link_name));
+            m.attr_str(IFA_LABEL, effective_label(a, link_name));
             m.attr_u32(IFA_FLAGS, a.flags);
             if a.proto != 0 {
                 m.attr_u8(IFA_PROTO, a.proto);
@@ -846,6 +854,12 @@ pub struct RouteNetlink {
     model: Mutex<RouteModel>,
     hub: Weak<NetlinkHub>,
     dump_size: usize,
+    /// Test-only one-shot hook that [`update`](Self::update) runs after it
+    /// commits a change and before it publishes the notifications, with the
+    /// model lock held. It lets the two-writer test pause the first writer in
+    /// the commit-to-publish window the review flagged.
+    #[cfg(test)]
+    before_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl RouteNetlink {
@@ -866,6 +880,8 @@ impl RouteNetlink {
             model: Mutex::new(model),
             hub: Arc::downgrade(hub),
             dump_size,
+            #[cfg(test)]
+            before_publish: Mutex::new(None),
         });
         hub.register_protocol(
             NETLINK_ROUTE,
@@ -885,15 +901,35 @@ impl RouteNetlink {
     /// ones for a new link), `RTM_DELADDR` and `RTM_DELROUTE` for what went
     /// away, `RTM_DELLINK` for removed links, then `RTM_NEWADDR` and
     /// `RTM_NEWROUTE` for new and changed entries. Links are matched by
-    /// index, addresses by link index and address, routes by value.
+    /// index, addresses by link index and address, routes by value. An IPv4
+    /// address whose effective `IFA_LABEL` changed (an implicit label follows
+    /// its link's name, so a rename relabels it) is announced again as
+    /// `RTM_NEWADDR`, as `inetdev_changename` does in Linux.
+    ///
+    /// The model lock is held from the change through all broadcasts, so
+    /// updates are atomic with their announcements: two writers publish in
+    /// the order they committed, and the last notification a socket receives
+    /// matches the model and a fresh dump. Lock order is the model lock →
+    /// `NetlinkHub`'s protocol-table lock → each socket's state lock. The hub
+    /// releases its table lock before taking a socket lock, and each socket
+    /// lock is released before the next socket; no path takes the model lock
+    /// while holding a hub or socket lock (requests are dispatched after the
+    /// hub lock is released and sockets never hold their state lock while
+    /// queuing).
     pub fn update(&self, f: impl FnOnce(&mut RouteModel)) {
-        let notes = {
-            let mut model = self.model.lock().unwrap();
-            let old = model.clone();
-            f(&mut model);
-            diff(&old, &model)
-        };
-        let Some(hub) = self.hub.upgrade() else {
+        let hub = self.hub.upgrade();
+        let mut model = self.model.lock().unwrap();
+        let old = model.clone();
+        f(&mut model);
+        let notes = diff(&old, &model);
+        #[cfg(test)]
+        {
+            let hook = self.before_publish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let Some(hub) = hub else {
             return;
         };
         for (group, msg) in notes {
@@ -1139,6 +1175,12 @@ fn diff(old: &RouteModel, new: &RouteModel) -> Vec<(u32, Vec<u8>)> {
         }
     };
     let same_addr = |a: &Address, b: &Address| a.index == b.index && a.address == b.address;
+    // The label a dump shows for an address on `model`'s link: an explicit
+    // label as stored, else the link's name.
+    let label_of = |model: &RouteModel, a: &Address| {
+        let name = model.link(a.index).map_or("", |l| l.name.as_str());
+        effective_label(a, name).to_owned()
+    };
 
     for l in &new.links {
         let change = match old.link(l.index) {
@@ -1165,7 +1207,16 @@ fn diff(old: &RouteModel, new: &RouteModel) -> Vec<(u32, Vec<u8>)> {
         }
     }
     for a in &new.addresses {
-        if !old.addresses.contains(a) {
+        let old_a = old.addresses.iter().find(|b| same_addr(a, b));
+        // Linux's `inetdev_changename` rewrites the label of every IPv4
+        // address on a renamed link and sends `rtmsg_ifa(RTM_NEWADDR, ifa,
+        // NULL, 0)` for each. Here an implicit label is the link's name, so
+        // it changes with a rename and the address is announced again; an
+        // explicit label is stored literally and stays put, so a rename
+        // sends nothing for that address.
+        let relabelled =
+            a.address.is_ipv4() && old_a.is_some_and(|o| label_of(old, o) != label_of(new, a));
+        if old_a.is_none_or(|o| o != a || relabelled) {
             let name = new.link(a.index).map_or("", |l| l.name.as_str());
             out.push((addr_group(a), addr_msg(a, name, RTM_NEWADDR, 0, 0, 0)));
         }
@@ -1335,6 +1386,22 @@ mod tests {
             assert_eq!(r.sender.nl_pid, 0);
             assert_eq!(r.flags & MSG_TRUNC, 0);
             out.push(buf[..r.len].to_vec());
+        }
+        out
+    }
+
+    /// Reads every queued notification: `(group, message type, body)`. Each
+    /// datagram holds one message with null sequence number and port ID.
+    fn recv_notes(sock: &NetlinkSocket) -> Vec<(u32, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut buf = vec![0; 8192];
+        while let Ok(r) = sock.recvmsg(&mut buf, MSG_DONTWAIT, None) {
+            assert_eq!(r.sender.nl_pid, 0);
+            let msgs = parse(&buf[..r.len]);
+            assert_eq!(msgs.len(), 1);
+            let m = &msgs[0];
+            assert_eq!((m.flags, m.seq, m.pid), (0, 0, 0));
+            out.push((r.sender.nl_groups, u32::from(m.ty), m.body.clone()));
         }
         out
     }
@@ -2113,19 +2180,7 @@ mod tests {
             .setsockopt_u32(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, RTNLGRP_IPV6_IFADDR)
             .unwrap();
 
-        let recv = |s: &NetlinkSocket| {
-            let mut out = Vec::new();
-            let mut buf = vec![0; 8192];
-            while let Ok(r) = s.recvmsg(&mut buf, MSG_DONTWAIT, None) {
-                assert_eq!(r.sender.nl_pid, 0);
-                let msgs = parse(&buf[..r.len]);
-                assert_eq!(msgs.len(), 1);
-                let m = &msgs[0];
-                assert_eq!((m.flags, m.seq, m.pid), (0, 0, 0));
-                out.push((r.sender.nl_groups, u32::from(m.ty), m.body.clone()));
-            }
-            out
-        };
+        let recv = recv_notes;
 
         // Carrier loss: RTM_NEWLINK with the changed flags.
         assert!(rt.set_carrier(2, false));
@@ -2193,6 +2248,257 @@ mod tests {
         );
         assert_eq!(recv(&v6addr).len(), 1);
         assert!(recv(&requester).is_empty());
+    }
+
+    /// Two writers change the same link's carrier at the same time. The first
+    /// writer is paused after committing its change and before publishing it:
+    /// the window in which the review found a second writer could commit,
+    /// publish and finish while the first still had a stale notification to
+    /// send. Holding the model lock across the broadcasts makes the second
+    /// writer wait for the first, so both subscribers see the updates in
+    /// commit order and the last notification agrees with the model and a
+    /// fresh dump.
+    #[test]
+    fn concurrent_carrier_updates_publish_in_commit_order() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (hub, rt, requester) = setup();
+        let bound = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        bound.bind(nl_addr(0, RTMGRP_LINK), 200).unwrap();
+        let joined = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        joined.bind(nl_addr(0, 0), 201).unwrap();
+        joined
+            .setsockopt_u32(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, RTNLGRP_LINK)
+            .unwrap();
+
+        let (paused_tx, paused_rx) = channel();
+        let (attempting_tx, attempting_rx) = channel::<()>();
+        let (done_tx, done_rx) = channel::<()>();
+
+        // One-shot hook, run by the first writer while it holds the model
+        // lock. Tell the test to start the second writer, wait for it to
+        // reach `update`, then see whether it can finish while the first has
+        // not published yet.
+        rt.before_publish.lock().unwrap().replace(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            attempting_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the second writer never started");
+            if done_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+                panic!(
+                    "the second writer committed and published while the first still \
+                         had not published"
+                );
+            }
+        }));
+
+        let first = {
+            let rt = Arc::clone(&rt);
+            std::thread::spawn(move || assert!(rt.set_carrier(2, false)))
+        };
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first writer never reached publication");
+        let second = {
+            let rt = Arc::clone(&rt);
+            std::thread::spawn(move || {
+                attempting_tx.send(()).unwrap();
+                let found = rt.set_carrier(2, true);
+                // If the first writer still holds the model lock, the hook
+                // has already given up waiting and this send fails.
+                let _ = done_tx.send(());
+                assert!(found);
+            })
+        };
+        first.join().unwrap();
+        second.join().unwrap();
+
+        // Both subscribers see the commits in order: down, then up.
+        let connected = IFF_RUNNING | IFF_LOWER_UP;
+        let mut last_bodies = Vec::new();
+        for sock in [&bound, &joined] {
+            let notes = recv_notes(sock);
+            assert_eq!(notes.len(), 2, "one notification per update");
+            for (i, (groups, ty, body)) in notes.iter().enumerate() {
+                let up = i == 1;
+                assert_eq!(*groups, RTMGRP_LINK);
+                assert_eq!(*ty, RTM_NEWLINK);
+                assert_eq!(i32_at(body, 4), 2);
+                assert_eq!(u32_of(&body[12..16]), connected, "ifi_change");
+                let flags = u32_of(&body[8..12]);
+                assert_eq!(flags & connected, if up { connected } else { 0 });
+                let attrs = parse_attrs(&body[16..]);
+                assert_eq!(get(&attrs, IFLA_CARRIER)[0] != 0, up);
+                assert_eq!(
+                    get(&attrs, IFLA_OPERSTATE)[0],
+                    if up {
+                        IF_OPER_UP as u8
+                    } else {
+                        IF_OPER_DOWN as u8
+                    }
+                );
+            }
+            last_bodies.push(notes[1].2.clone());
+        }
+
+        // The model and a fresh dump are in the state of the last
+        // notification: carrier up, the second writer's change.
+        let model = rt.model();
+        let link = model.link(2).expect("uplink");
+        assert!(link.carrier());
+        assert_eq!(link.operstate, IF_OPER_UP as u8);
+        assert_eq!(link.flags & connected, connected);
+
+        send(
+            &requester,
+            &msg(
+                RTM_GETLINK,
+                NLM_F_REQUEST | NLM_F_DUMP,
+                77,
+                &[AF_UNSPEC as u8],
+            ),
+        );
+        let dumped = check_dump(&recv_all(&requester), RTM_NEWLINK, 77);
+        let fresh = dumped
+            .iter()
+            .find(|m| i32_at(&m.body, 4) == 2)
+            .expect("uplink in dump");
+        assert_eq!(u32_of(&fresh.body[8..12]), link.flags);
+        let fresh_attrs = parse_attrs(&fresh.body[16..]);
+        assert_eq!(get(&fresh_attrs, IFLA_OPERSTATE)[0], link.operstate);
+        assert_eq!(get(&fresh_attrs, IFLA_CARRIER)[0], u8::from(link.carrier()));
+        for last in &last_bodies {
+            let last_attrs = parse_attrs(&last[16..]);
+            assert_eq!(u32_of(&last[8..12]), u32_of(&fresh.body[8..12]));
+            assert_eq!(
+                get(&last_attrs, IFLA_IFNAME),
+                get(&fresh_attrs, IFLA_IFNAME)
+            );
+            assert_eq!(
+                get(&last_attrs, IFLA_OPERSTATE),
+                get(&fresh_attrs, IFLA_OPERSTATE)
+            );
+            assert_eq!(
+                get(&last_attrs, IFLA_CARRIER),
+                get(&fresh_attrs, IFLA_CARRIER)
+            );
+        }
+    }
+
+    /// Renaming a link changes the implicit `IFA_LABEL` of every IPv4 address
+    /// on it. Linux's `inetdev_changename` rewrites the labels and sends
+    /// `rtmsg_ifa(RTM_NEWADDR, ifa, NULL, 0)` for each address, while
+    /// `rtnetlink_event` sends `RTM_NEWLINK` for the rename itself. An
+    /// IPv4-only subscriber gets the address again with its new label; an
+    /// IPv6-only subscriber gets nothing (IPv6 addresses carry no
+    /// `IFA_LABEL`); a fresh dump matches the notification. An explicit label
+    /// does not follow the link name, so renaming again changes nothing for
+    /// that address: no notification and the dump keeps the explicit label.
+    #[test]
+    fn rename_relabels_implicit_ipv4_addresses_only() {
+        let (hub, rt, requester) = setup();
+        let v4 = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        v4.bind(nl_addr(0, RTMGRP_IPV4_IFADDR), 200).unwrap();
+        let v6 = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        v6.bind(nl_addr(0, 0), 201).unwrap();
+        v6.setsockopt_u32(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, RTNLGRP_IPV6_IFADDR)
+            .unwrap();
+        let links = hub.socket(SOCK_RAW, NETLINK_ROUTE).unwrap();
+        links.bind(nl_addr(0, RTMGRP_LINK), 202).unwrap();
+
+        let rename = |to: &str| {
+            rt.update(|m| {
+                m.links
+                    .iter_mut()
+                    .find(|l| l.index == 2)
+                    .expect("uplink")
+                    .name = to.to_owned();
+            });
+        };
+        let mut seq = 0;
+        let mut dump = |req: u32, reply: u32| {
+            seq += 1;
+            send(
+                &requester,
+                &msg(req, NLM_F_REQUEST | NLM_F_DUMP, seq, &[AF_UNSPEC as u8]),
+            );
+            check_dump(&recv_all(&requester), reply, seq)
+        };
+
+        // eth0 -> wlan0: the implicit label of 10.0.2.15 changes.
+        rename("wlan0");
+        let got = recv_notes(&v4);
+        assert_eq!(got.len(), 1);
+        let (groups, ty, addr_body) = &got[0];
+        assert_eq!((*groups, *ty), (RTMGRP_IPV4_IFADDR, RTM_NEWADDR));
+        assert_eq!(addr_body[0], AF_INET as u8);
+        assert_eq!(i32_at(addr_body, 4), 2);
+        let attrs = parse_attrs(&addr_body[8..]);
+        assert_eq!(get(&attrs, IFA_ADDRESS), [10, 0, 2, 15]);
+        assert_eq!(get(&attrs, IFA_BROADCAST), [10, 0, 2, 255]);
+        assert_eq!(get(&attrs, IFA_LABEL), b"wlan0\0");
+
+        let got = recv_notes(&links);
+        assert_eq!(got.len(), 1);
+        let (groups, ty, link_body) = &got[0];
+        assert_eq!((*groups, *ty), (RTMGRP_LINK, RTM_NEWLINK));
+        assert_eq!(i32_at(link_body, 4), 2);
+        assert_eq!(u32_of(&link_body[12..16]), 0, "only the name changed");
+        assert_eq!(get(&parse_attrs(&link_body[16..]), IFLA_IFNAME), b"wlan0\0");
+        assert!(recv_notes(&v6).is_empty(), "IPv6 carries no IFA_LABEL");
+        assert!(recv_notes(&requester).is_empty(), "not subscribed");
+
+        // The fresh dumps agree with what the subscribers were told.
+        let dumps = dump(RTM_GETADDR, RTM_NEWADDR);
+        let addr = dumps
+            .iter()
+            .find(|m| m.body[0] == AF_INET as u8 && i32_at(&m.body, 4) == 2)
+            .expect("uplink IPv4 address in dump");
+        assert_eq!(&addr.body, addr_body);
+        let dumps = dump(RTM_GETLINK, RTM_NEWLINK);
+        let link = dumps
+            .iter()
+            .find(|m| i32_at(&m.body, 4) == 2)
+            .expect("uplink in dump");
+        assert_eq!(get(&parse_attrs(&link.body[16..]), IFLA_IFNAME), b"wlan0\0");
+
+        // Give the address an explicit label: this changes its effective
+        // label once, from wlan0 to mgmt, so it is announced again.
+        rt.update(|m| {
+            m.addresses
+                .iter_mut()
+                .find(|a| a.address == IpAddr::V4(Ipv4Addr::new(10, 0, 2, 15)))
+                .expect("uplink IPv4 address")
+                .label = Some("mgmt".to_owned());
+        });
+        let got = recv_notes(&v4);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, RTM_NEWADDR);
+        assert_eq!(get(&parse_attrs(&got[0].2[8..]), IFA_LABEL), b"mgmt\0");
+        assert!(recv_notes(&links).is_empty());
+        assert!(recv_notes(&v6).is_empty());
+
+        // wlan0 -> usb0: the explicit label stays mgmt, so no RTM_NEWADDR.
+        rename("usb0");
+        assert!(recv_notes(&v4).is_empty(), "explicit label unchanged");
+        assert!(recv_notes(&v6).is_empty());
+        let got = recv_notes(&links);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, RTM_NEWLINK);
+        assert_eq!(get(&parse_attrs(&got[0].2[16..]), IFLA_IFNAME), b"usb0\0");
+        let dumps = dump(RTM_GETADDR, RTM_NEWADDR);
+        let addr = dumps
+            .iter()
+            .find(|m| m.body[0] == AF_INET as u8 && i32_at(&m.body, 4) == 2)
+            .expect("uplink IPv4 address in dump");
+        assert_eq!(get(&parse_attrs(&addr.body[8..]), IFA_LABEL), b"mgmt\0");
+        let dumps = dump(RTM_GETLINK, RTM_NEWLINK);
+        let link = dumps
+            .iter()
+            .find(|m| i32_at(&m.body, 4) == 2)
+            .expect("uplink in dump");
+        assert_eq!(get(&parse_attrs(&link.body[16..]), IFLA_IFNAME), b"usb0\0");
     }
 
     // ---- Clients -------------------------------------------------------------
