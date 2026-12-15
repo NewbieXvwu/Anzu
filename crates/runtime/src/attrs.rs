@@ -248,9 +248,13 @@ pub enum PrctlRequest {
 /// Decodes raw 6-argument `prctl(option, arg2, arg3, arg4, arg5, _)` syscall
 /// registers into a typed [`PrctlRequest`].
 ///
+/// Linux `kernel/sys.c` declares `option` as `int` and `arg2`..`arg5` as
+/// `unsigned long`, so only the low 32 bits of `option` select it and the
+/// trailing arguments keep all 64 bits.
+///
 /// Unknown options return `EINVAL` as on Linux (never `0`).
 pub fn decode_prctl(args: [u64; 6]) -> Result<PrctlRequest, i64> {
-    let option = u32::try_from(args[0]).map_err(|_| EINVAL)?;
+    let option = args[0] as u32;
     let arg2 = args[1];
     let arg3 = args[2];
     let arg4 = args[3];

@@ -376,16 +376,20 @@ fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
     if hole { -ENOMEM } else { 0 }
 }
 
+// linux/prctl.h
+const PR_SET_TAGGED_ADDR_CTRL: u32 = 55;
+const PR_GET_TAGGED_ADDR_CTRL: u32 = 56;
+const PR_SET_VMA: u32 = 0x5356_4d41;
+const PR_SET_VMA_ANON_NAME: u64 = 0;
+
 fn prctl(a: [u64; 6]) -> i64 {
-    // linux/prctl.h
-    const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
-    const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
-    const PR_SET_VMA: u64 = 0x5356_4d41;
-    const PR_SET_VMA_ANON_NAME: u64 = 0;
+    // Linux `kernel/sys.c` declares `option` as `int`: only its low 32 bits
+    // select the operation, while arg2..arg5 keep all 64 bits.
+    let option = a[0] as u32;
     if let Some(r) = super::ids::prctl(a) {
         return r;
     }
-    match a[0] {
+    match option {
         PR_SET_VMA if a[1] == PR_SET_VMA_ANON_NAME => {
             // SAFETY: a guest string, or none to clear the name.
             let name = (a[4] != 0)
@@ -398,10 +402,12 @@ fn prctl(a: [u64; 6]) -> i64 {
                 -EINVAL
             }
         }
+        // Linux rejects any other PR_SET_VMA subcommand with EINVAL.
+        PR_SET_VMA => -EINVAL,
         // Darwin's system calls reject tagged pointers with EFAULT, so the
         // guest gets no tagged-address ABI and bionic leaves pointers plain.
         PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => -EINVAL,
-        // Naming mappings and the like: accepted and ignored for now.
+        // Other options: accepted and ignored for now.
         _ => 0,
     }
 }
@@ -934,9 +940,6 @@ mod tests {
 
     // linux/prctl.h
     const PR_CAPBSET_READ: u32 = 23;
-    const PR_SET_TAGGED_ADDR_CTRL: u32 = 55;
-    const PR_GET_TAGGED_ADDR_CTRL: u32 = 56;
-    const PR_SET_VMA: u32 = 0x5356_4d41;
 
     /// Linux `kernel/sys.c` declares prctl's `option` as `int` and arg2..arg5
     /// as `unsigned long`: upper option bits are ignored, while the trailing
