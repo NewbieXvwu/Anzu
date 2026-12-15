@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // fcntl_locking(2), flock(2). The translated runner supplies an executable
 // guest path for the helper so parent and child can run concurrently.
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -62,8 +63,19 @@ int main(int argc, char **argv) {
         child(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     char path[] = "locks-XXXXXX";
     int fd = mkstemp(path), other = open(path, O_RDWR), copy = dup(fd);
+    int separate = open(path, O_RDWR);
     unlink(path);
     if (fd < 0 || other < 0 || copy < 0) return 1;
+    struct flock relative = {.l_type=F_WRLCK, .l_whence=SEEK_CUR, .l_start=-2, .l_len=2};
+    int cur = lseek(fd, 4, SEEK_SET) == 4 && !fcntl(fd, F_OFD_SETLK, &relative);
+    relative.l_type = F_RDLCK;
+    relative.l_whence = SEEK_END;
+    relative.l_start = -2;
+    check("relative OFD conflict", cur && !ftruncate(fd, 4) &&
+          !fcntl(other, F_OFD_GETLK, &relative) && relative.l_pid == -1 &&
+          relative.l_type == F_WRLCK && relative.l_whence == SEEK_SET &&
+          relative.l_start == 2 && relative.l_len == 2);
+    if (set(fd, F_OFD_SETLK, F_UNLCK, 0, 0)) return 1;
     int got = !set(fd, F_SETLK, F_WRLCK, 4, -4);
     check("negative length", got && !set(fd, F_SETLK, F_UNLCK, 1, 2));
     int a[2], b[2];
@@ -99,6 +111,7 @@ int main(int argc, char **argv) {
     check("exit releases locks", waitpid(pid, &status, 0) == pid && !status && owner(fd, 0) == 0);
     copy = dup(fd);
     int ofd = !set(fd, F_OFD_SETLK, F_WRLCK, 2, 0);
+    close(separate);
     close(fd);
     check("OFD survives dup", ofd && owner(other, 2) == -1 &&
           !set(copy, F_OFD_SETLK, F_WRLCK, 2, 1));
@@ -106,7 +119,7 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, NULL);
     pthread_t t;
     main_thread = pthread_self();
-    pthread_create(&t, NULL, interrupt, NULL);
+    if (pthread_create(&t, NULL, interrupt, NULL)) return 1;
     int interrupted = set(other, F_SETLKW, F_WRLCK, 2, 1) < 0 && errno == EINTR;
     done = 1;
     pthread_join(t, NULL);

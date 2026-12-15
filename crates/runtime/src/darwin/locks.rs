@@ -61,37 +61,24 @@ pub(super) fn whole(fd: i32, op: u32) -> Result<i64, i64> {
 }
 
 // AArch64 bionic struct flock, with natural padding around the off_t pair.
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Record {
-    kind: i16,
-    whence: i16,
-    start: i64,
-    len: i64,
-    // POSIX callers need not initialize the output PID.
-    pid: std::mem::MaybeUninit<i32>,
-}
-const _: () = assert!(size_of::<Record>() == 32);
-
 pub(super) fn record(fd: i32, cmd: u64, addr: u64) -> Result<i64, i64> {
     let f = files::get(fd)?;
-    if addr == 0 {
+    let mut bytes = [0; 32];
+    if files::guest::read(addr, &mut bytes) != bytes.len() {
         return Err(EFAULT);
     }
-    let ptr = addr as *mut Record;
-    // SAFETY: guest fcntl argument points to the UAPI record.
-    let mut arg = unsafe { ptr.read_unaligned() };
+    let kind = i16::from_le_bytes(bytes[..2].try_into().unwrap());
+    let whence = i16::from_le_bytes(bytes[2..4].try_into().unwrap());
+    let start = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let len = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
     let ofd = cmd >= 36;
     let get = matches!(cmd, 5 | 36);
-    // SAFETY: Linux requires l_pid as an input for OFD commands only.
-    if !(0..=2).contains(&arg.kind)
-        || (get && arg.kind == 2)
-        || (ofd && unsafe { arg.pid.assume_init() } != 0)
-    {
+    // Linux requires l_pid as an input for OFD commands only.
+    if !(0..=2).contains(&kind) || (get && kind == 2) || (ofd && bytes[24..28] != [0; 4]) {
         return Err(EINVAL);
     }
     let st = stat(&f)?;
-    let base = match arg.whence {
+    let base = match whence {
         0 => 0,
         1 => {
             // SAFETY: plain offset query on the retained descriptor.
@@ -110,32 +97,35 @@ pub(super) fn record(fd: i32, cmd: u64, addr: u64) -> Result<i64, i64> {
         } else {
             Owner::Process(task::process().pid())
         },
-        range: Range::new(base, arg.start, arg.len)?,
-        write: arg.kind == 1,
+        range: Range::new(base, start, len)?,
+        write: kind == 1,
     };
     let k = key(&st);
     if get {
         if let Some(l) = LOCKS.conflict(k, req) {
-            arg.kind = i16::from(l.write);
-            arg.whence = 0;
-            arg.start = l.range.first;
-            arg.len = if l.range.last == i64::MAX {
+            bytes[..2].copy_from_slice(&i16::from(l.write).to_le_bytes());
+            bytes[2..4].fill(0); // SEEK_SET
+            bytes[8..16].copy_from_slice(&l.range.first.to_le_bytes());
+            let len = if l.range.last == i64::MAX {
                 0
             } else {
                 l.range.last - l.range.first + 1
             };
-            arg.pid.write(match l.owner {
+            bytes[16..24].copy_from_slice(&len.to_le_bytes());
+            let pid = match l.owner {
                 Owner::Process(pid) => pid,
                 _ => -1,
-            });
+            };
+            bytes[24..28].copy_from_slice(&pid.to_le_bytes());
         } else {
-            arg.kind = 2;
+            bytes[..2].copy_from_slice(&2i16.to_le_bytes());
         }
-        // SAFETY: same in/out buffer as the read above.
-        unsafe { ptr.write_unaligned(arg) };
+        if files::guest::write(addr, &bytes) != bytes.len() {
+            return Err(EFAULT);
+        }
         return Ok(0);
     }
-    if arg.kind != 2 {
+    if kind != 2 {
         // SAFETY: plain flag query.
         let flags = unsafe { libc::fcntl(f.fd(), libc::F_GETFL) };
         if flags < 0 {
@@ -146,9 +136,9 @@ pub(super) fn record(fd: i32, cmd: u64, addr: u64) -> Result<i64, i64> {
             return Err(EBADF);
         }
     }
-    apply(k, req, arg.kind == 2, matches!(cmd, 7 | 38))?;
+    apply(k, req, kind == 2, matches!(cmd, 7 | 38))?;
     // A concurrent close may have already run its release hook during a wait.
-    if !ofd && arg.kind != 2 && !files::get(fd).is_ok_and(|now| Arc::ptr_eq(&now, &f)) {
+    if !ofd && kind != 2 && !files::get(fd).is_ok_and(|now| Arc::ptr_eq(&now, &f)) {
         LOCKS.release(Some(k), req.owner);
         return Err(EBADF);
     }

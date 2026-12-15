@@ -160,7 +160,7 @@ const LINUX_O_NONBLOCK: u64 = 0o4000;
 const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 
 fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
-    if matches!(cmd,5..=7|36..=38) {
+    if matches!(cmd, 5..=7 | 36..=38) {
         return super::locks::record(fd, cmd, arg).unwrap_or_else(|e| -e);
     }
     let min = i32::try_from(arg).unwrap_or(-1);
