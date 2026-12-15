@@ -11,7 +11,7 @@
 use super::crypto::{AES_INV_SBOX, AES_SBOX, pack_u32_lanes, u32_lanes};
 use super::*;
 use crate::mem::{AtomicRmwOp, AtomicSize, HostMemory, MemOrder, Memory};
-use crate::sysreg::DefaultSysRegs;
+use crate::sysreg::{DefaultSysRegs, SysRegHandler};
 
 const PAGE_SIZE: u64 = 4096;
 const CTR_EL0_VAL: u64 = crate::features::DEFAULT_CTR_EL0;
@@ -2248,6 +2248,26 @@ fn nzcv_fpcr_fpsr_roundtrip_and_masking() {
     exec(&mut c, 0xD51B_4421, &mut m); // msr fpsr, x1
     exec(&mut c, 0xD53B_4422, &mut m); // mrs x2, fpsr
     assert_eq!(c.x[2], 0x0800_009F);
+}
+
+/// `FPCR.{FIZ, AH}` are writable only when the handler's CPU model reports
+/// `ID_AA64MMFR1_EL1.AFP` (bits 47:44); otherwise RES0. `NEP` stays RES0.
+#[test]
+fn fpcr_fiz_ah_need_afp() {
+    struct Afp(u64);
+    impl SysRegHandler for Afp {
+        fn read(&mut self, reg: u32) -> Option<u64> {
+            (reg == crate::sysreg::ID_AA64MMFR1_EL1).then_some(self.0 << 44)
+        }
+    }
+    for (afp, want) in [(0, 0x07C8_0000), (1, 0x07C8_0003)] {
+        let (mut c, mut m) = (cpu(), scratch());
+        c.x[1] = u64::MAX;
+        let mut sys = Afp(afp);
+        c.exec(0xD51B_4401, &mut m, &mut sys); // msr fpcr, x1
+        c.exec(0xD53B_4402, &mut m, &mut sys); // mrs x2, fpcr
+        assert_eq!(c.x[2], want, "AFP={afp}");
+    }
 }
 
 /// `CLREX` closes the exclusive monitor, so a following store-exclusive
