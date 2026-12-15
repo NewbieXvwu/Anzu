@@ -385,6 +385,19 @@ fn prctl(a: [u64; 6]) -> i64 {
     if let Some(r) = super::ids::prctl(a) {
         return r;
     }
+    // SVE, SME and PAuth, from the process's CPU model.
+    if let Some(req) = crate::attrs::decode_cpu_prctl(a) {
+        return match req.and_then(|req| {
+            crate::attrs::apply_cpu_prctl(
+                super::cpu().hwcap(),
+                crate::attrs::GUEST_PAC_ENABLED_KEYS,
+                req,
+            )
+        }) {
+            Ok(v) => v,
+            Err(e) => -e,
+        };
+    }
     match a[0] {
         PR_SET_VMA if a[1] == PR_SET_VMA_ANON_NAME => {
             // SAFETY: a guest string, or none to clear the name.
