@@ -46,6 +46,7 @@ const VALID_CREATE_FLAGS: u32 = TFD_NONBLOCK | TFD_CLOEXEC;
 const VALID_SETTIME_FLAGS: u32 = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
 const EXPIRATION_BYTES: usize = std::mem::size_of::<u64>();
 const NANOS_PER_SEC: i64 = 1_000_000_000;
+const KTIME_MAX: Duration = Duration::from_nanos(i64::MAX as u64);
 
 /// Linux arm64 `struct itimerspec`, composed from `anzu_abi::uapi::timespec`.
 #[repr(C)]
@@ -162,6 +163,11 @@ fn validate_timespec(ts: timespec) -> Result<Duration, i64> {
     if ts.tv_sec < 0 || !(0..NANOS_PER_SEC).contains(&ts.tv_nsec) {
         return Err(EINVAL);
     }
+    // Linux ktime_set saturates at the whole-second threshold, even
+    // when the nanoseconds of that last second would still fit.
+    if ts.tv_sec >= i64::MAX / NANOS_PER_SEC {
+        return Ok(KTIME_MAX);
+    }
     Ok(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
 }
 
@@ -172,6 +178,7 @@ fn duration_to_timespec(d: Duration) -> timespec {
     }
 }
 
+#[derive(Clone)]
 struct TimerState {
     /// Next expiration instant on the monotonic timeline, if armed.
     next_expiry: Option<Instant>,
@@ -421,10 +428,13 @@ impl TimerFd {
         };
 
         let (old, schedule_next, notify_now) = {
-            let mut st = self.inner.state.lock().unwrap();
-            if st.closed {
+            let mut current = self.inner.state.lock().unwrap();
+            if current.closed {
                 return Err(EBADF);
             }
+            // Prepare the entire replacement before publishing a new
+            // generation. A failed host conversion must keep the old arm.
+            let mut st = current.clone();
             let old = st.current_itimerspec(now_mono);
 
             // Re-arming or disarming resets the unread expiration count and
@@ -432,7 +442,7 @@ impl TimerFd {
             st.generation = st.generation.wrapping_add(1);
             st.expirations = 0;
 
-            if value.is_zero() {
+            let replacement = if value.is_zero() {
                 st.next_expiry = None;
                 st.interval = Duration::ZERO;
                 (old, None, false)
@@ -444,7 +454,7 @@ impl TimerFd {
                         let target_sys = UNIX_EPOCH.checked_add(value).ok_or(EINVAL)?;
                         match target_sys.duration_since(sys_now) {
                             Ok(rem) if !rem.is_zero() => {
-                                st.next_expiry = now_mono.checked_add(rem);
+                                st.next_expiry = Some(now_mono.checked_add(rem).ok_or(EINVAL)?);
                             }
                             Ok(_) => {
                                 st.next_expiry = Some(now_mono);
@@ -466,7 +476,8 @@ impl TimerFd {
                                         u64::try_from(rem / 1_000_000_000).unwrap_or(u64::MAX),
                                         (rem % 1_000_000_000) as u32,
                                     );
-                                    st.next_expiry = now_mono.checked_add(rem_dur);
+                                    st.next_expiry =
+                                        Some(now_mono.checked_add(rem_dur).ok_or(EINVAL)?);
                                     fired_immediately = true;
                                 }
                             }
@@ -477,12 +488,23 @@ impl TimerFd {
                         fired_immediately = st.advance(now_mono);
                     }
                 } else {
-                    st.next_expiry = now_mono.checked_add(value);
+                    // Relative realtime timers run on the monotonic base.
+                    // Saturate the sum, not just the requested duration.
+                    let base = if self.inner.clock.is_realtime() {
+                        Clock::Monotonic
+                    } else {
+                        self.inner.clock
+                    };
+                    let elapsed = validate_timespec(clock_now(base))?;
+                    let delay = value.min(KTIME_MAX.saturating_sub(elapsed));
+                    st.next_expiry = Some(now_mono.checked_add(delay).ok_or(EINVAL)?);
                 }
 
                 let sched = st.next_expiry.map(|exp| (exp, st.generation));
                 (old, sched, fired_immediately)
-            }
+            };
+            *current = st;
+            replacement
         };
 
         if let Some((deadline, epoch)) = schedule_next {
