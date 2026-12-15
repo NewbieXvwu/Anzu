@@ -412,6 +412,16 @@ impl<B: Backend + 'static> DrmFile<B> {
             _ => return Err(EINVAL),
         };
 
+        // Staging buffer sizing and copy semantics follow `drm_ioctl` in
+        // `drivers/gpu/drm/drm_ioctl.c` (Linux v6.12):
+        // - `ksize = max(in_size, out_size, drv_size)`
+        // - copy `in_size` bytes from `arg` into `kbuf` and zero-fill only
+        //   `kbuf[in_size..ksize]` (so oversized read/write structs keep their
+        //   user extension bytes while pure-output and short requests zero-fill
+        //   the uncopied tail)
+        // - dispatch the handler on `kbuf[..drv_size]`
+        // - copy `out_size` bytes back to `arg` even if the handler returns an
+        //   error.
         let drv_size = ioc_size(canonical);
         debug_assert!(drv_size <= MAX_IOCTL_ARG_SIZE);
 
@@ -431,9 +441,19 @@ impl<B: Backend + 'static> DrmFile<B> {
             return Err(EINVAL);
         }
 
-        let mut kbuf = [0u8; MAX_IOCTL_ARG_SIZE];
-        let copy_in = in_size.min(drv_size);
-        kbuf[..copy_in].copy_from_slice(&arg[..copy_in]);
+        let ksize = in_size.max(out_size).max(drv_size);
+        let mut stack_kbuf = [0u8; MAX_IOCTL_ARG_SIZE];
+        let mut heap_kbuf = if ksize > MAX_IOCTL_ARG_SIZE {
+            vec![0u8; ksize]
+        } else {
+            Vec::new()
+        };
+        let kbuf: &mut [u8] = if ksize <= MAX_IOCTL_ARG_SIZE {
+            &mut stack_kbuf[..ksize]
+        } else {
+            &mut heap_kbuf[..ksize]
+        };
+        kbuf[..in_size].copy_from_slice(&arg[..in_size]);
 
         let result = match canonical {
             DRM_IOCTL_VERSION => self.ioctl_version(&mut kbuf[..drv_size], mem),
@@ -473,11 +493,7 @@ impl<B: Backend + 'static> DrmFile<B> {
         };
 
         if out_size > 0 {
-            let copy_out = out_size.min(drv_size);
-            arg[..copy_out].copy_from_slice(&kbuf[..copy_out]);
-            if out_size > drv_size {
-                arg[drv_size..out_size].fill(0);
-            }
+            arg[..out_size].copy_from_slice(&kbuf[..out_size]);
         }
 
         result
