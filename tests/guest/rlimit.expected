@@ -5,6 +5,7 @@ prlimit64 returns the old pair: ok
 prlimit64 with neither pair: ok
 soft above hard is EINVAL: ok
 an unknown resource is EINVAL: ok
+bits above 32 in the resource are ignored: ok
 getrlimit to a null pointer is EFAULT: ok
 setrlimit from a null pointer is EFAULT: ok
 an infinite hard RLIMIT_NOFILE is EPERM: ok
@@ -34,3 +35,14 @@ and is not handed out again: ok
 raise the soft limit again: ok
 open works again: ok
 dup2 below the limit: ok
+set a zero soft limit: ok
+the open descriptor stays open at zero: ok
+open at zero is EMFILE: ok
+dup at zero is EMFILE: ok
+pipe at zero is EMFILE: ok
+socket at zero is EMFILE: ok
+F_DUPFD at zero is EINVAL: ok
+dup3 at zero is EBADF: ok
+dup2 at zero is EBADF: ok
+raise the soft limit from zero: ok
+open works after zero: ok

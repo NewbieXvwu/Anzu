@@ -31,17 +31,18 @@ static void check(const char *what, int ok) {
 
 static long sys(long r) { return r < 0 ? -errno : r; }
 
-// The raw calls, so that bionic's wrappers do not pick the call.
-static long get(int resource, struct rlimit *rl) {
+// The raw calls, so that bionic's wrappers do not pick the call. The
+// resource is a long so that bits above 32 reach the kernel.
+static long get(long resource, struct rlimit *rl) {
     return sys(syscall(SYS_getrlimit, resource, rl));
 }
 
-static long set(int resource, rlim_t cur, rlim_t max) {
+static long set(long resource, rlim_t cur, rlim_t max) {
     struct rlimit rl = {cur, max};
     return sys(syscall(SYS_setrlimit, resource, &rl));
 }
 
-static long pr(pid_t pid, int resource, const struct rlimit *new, struct rlimit *old) {
+static long pr(pid_t pid, long resource, const struct rlimit *new, struct rlimit *old) {
     return sys(syscall(SYS_prlimit64, pid, resource, new, old));
 }
 
@@ -72,6 +73,13 @@ static void limits(rlim_t max) {
     check("an unknown resource is EINVAL",
           get(RLIM_NLIMITS, &rl) == -EINVAL && set(RLIM_NLIMITS, 1, 1) == -EINVAL &&
               pr(0, RLIM_NLIMITS, NULL, &rl) == -EINVAL);
+    // The kernel declares the resource as unsigned int, so bits above 32
+    // are dropped before the range check.
+    long high = (long)((1ULL << 32) | RLIMIT_NOFILE);
+    check("bits above 32 in the resource are ignored",
+          get(high, &rl) == 0 && is(&rl, 100, max) &&
+              set(high, 100, max) == 0 && pr(0, high, NULL, &rl) == 0 && is(&rl, 100, max) &&
+              pr(0, (long)((1ULL << 32) | RLIM_NLIMITS), NULL, &rl) == -EINVAL);
     check("getrlimit to a null pointer is EFAULT", get(RLIMIT_NOFILE, NULL) == -EFAULT);
     check("setrlimit from a null pointer is EFAULT",
           sys(syscall(SYS_setrlimit, RLIMIT_NOFILE, NULL)) == -EFAULT);
@@ -174,6 +182,36 @@ static void nofile(rlim_t max) {
     close(fd);
 }
 
+// A zero soft limit hands out no descriptor at all (fs/file.c alloc_fd: the
+// first free slot is at or above the bound, so EMFILE), while calls that name
+// a descriptor at or above the bound fail with EINVAL or EBADF first. The
+// descriptor already open stays usable.
+static void zero_limit(rlim_t max) {
+    struct rlimit rl;
+    int keep = opendir_fd();
+    if (keep < 0) {
+        check("open", 0);
+        return;
+    }
+    check("set a zero soft limit", set(RLIMIT_NOFILE, 0, max) == 0 &&
+                                        get(RLIMIT_NOFILE, &rl) == 0 && is(&rl, 0, max));
+    check("the open descriptor stays open at zero", fcntl(keep, F_GETFD) >= 0);
+    check("open at zero is EMFILE", sys(opendir_fd()) == -EMFILE);
+    check("dup at zero is EMFILE", sys(dup(keep)) == -EMFILE);
+    int p[2];
+    check("pipe at zero is EMFILE", sys(pipe(p)) == -EMFILE);
+    check("socket at zero is EMFILE", sys(socket(AF_UNIX, SOCK_STREAM, 0)) == -EMFILE);
+    check("F_DUPFD at zero is EINVAL",
+          sys(fcntl(keep, F_DUPFD, 0)) == -EINVAL &&
+              sys(fcntl(keep, F_DUPFD_CLOEXEC, 0)) == -EINVAL);
+    check("dup3 at zero is EBADF", sys(dup3(keep, 1, 0)) == -EBADF);
+    check("dup2 at zero is EBADF", sys(dup2(keep, 1)) == -EBADF);
+    check("raise the soft limit from zero", set(RLIMIT_NOFILE, 100, max) == 0);
+    close(keep);
+    check("open works after zero", opendir_fd() == keep);
+    close(keep);
+}
+
 int main(void) {
     struct rlimit saved;
     if (get(RLIMIT_NOFILE, &saved) != 0 || saved.rlim_max < 128) {
@@ -185,6 +223,7 @@ int main(void) {
     fork_child(max);
     unprivileged(max);
     nofile(max);
+    zero_limit(max);
     set(RLIMIT_NOFILE, saved.rlim_cur, max);
     return failures != 0;
 }

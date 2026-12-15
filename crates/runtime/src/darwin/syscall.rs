@@ -481,8 +481,9 @@ fn rlimit(
         Some(p)
     };
     let process = target.as_deref().unwrap_or_else(|| super::task::process());
-    // Resources past RLIM_NLIMITS are EINVAL there.
-    let resource = u32::try_from(resource).unwrap_or(u32::MAX);
+    // The kernel takes the resource as `unsigned int`: bits above 32 are
+    // ignored, and only then checked against RLIM_NLIMITS.
+    let resource = resource as u32;
     process.prlimit(resource, new, privileged)
 }
 
@@ -965,7 +966,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::RENAMEAT => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], 0),
             nr::RENAMEAT2 => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], a[4]),
             nr::SYMLINKAT => fs::symlinkat(a[0], a[1] as i32, a[2]),
-            nr::DUP => files::dup(a[0] as i32, 0, false),
+            nr::DUP => files::dup_lowest(a[0] as i32, false),
             nr::DUP3 => fs::dup3(a[0] as i32, a[1] as i32, a[2]),
             nr::PIPE2 => fs::pipe2(a[0], a[1]),
             nr::SOCKET => super::propsock::socket(a),

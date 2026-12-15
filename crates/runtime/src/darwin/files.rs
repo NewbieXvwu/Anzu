@@ -167,8 +167,21 @@ pub fn close(fd: i32) -> i64 {
     }
 }
 
-/// `dup` and `F_DUPFD`: `fd`'s file at the lowest free descriptor not
-/// below `min`.
+/// `dup(fd)`: `fd`'s file at the lowest free descriptor; `EMFILE` when
+/// none is below the `RLIMIT_NOFILE` bound.
+pub fn dup_lowest(fd: i32, cloexec: bool) -> i64 {
+    let r = with(|t| {
+        let f = t.get(fd).cloned().ok_or(EBADF)?;
+        t.insert(f, cloexec)
+    });
+    match r {
+        Ok(n) => n.into(),
+        Err(e) => -e,
+    }
+}
+
+/// `F_DUPFD`: `fd`'s file at the lowest free descriptor not below `min`;
+/// `EINVAL` when `min` is at or above the `RLIMIT_NOFILE` bound.
 pub fn dup(fd: i32, min: i32, cloexec: bool) -> i64 {
     let r = with(|t| {
         let f = t.get(fd).cloned().ok_or(EBADF)?;
