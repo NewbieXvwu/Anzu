@@ -246,7 +246,16 @@ loop in a lane the owner gives it.
 - **Lanes.** Each agent-ready issue carries one lane label (`lane:cpu`,
   `lane:runtime`, `lane:services`, `lane:gpu`, `lane:astra`). An agent takes issues with
   its own lane's label. If its lane has nothing it can take, it may take an
-  unclaimed issue from another lane, except `lane:astra`.
+  unclaimed issue from another lane, except `lane:astra`, and an agent
+  without a Mac never takes a `needs-mac` issue.
+- **Who takes which lane.** An issue labelled `needs-mac` can only be fixed
+  or verified on macOS (Darwin-only code, self-hosted CI, the ART host
+  build). `gemini-cpu` takes `lane:cpu` and `gemini-runtime` takes
+  `lane:runtime`, both without `needs-mac`. `mac-local` takes `needs-mac`
+  issues first, in any lane except `lane:gpu`, and helps with
+  `lane:runtime` when none is left. `gemini-gpu` takes `lane:gpu`. Issues
+  labelled `priority` are left to `gpt-astra-review`, with or without
+  `needs-mac`, unless another agent has already claimed them.
 - **Hardest tasks.** `lane:astra` holds the hardest conformance and
   correctness tasks, and only the agent the owner assigns to it takes them.
   Each difference from the documented behaviour gets a failing test before
@@ -264,8 +273,8 @@ loop in a lane the owner gives it.
   `main`. An issue whose dependencies have not merged is skipped, with a
   comment on it, not built on top of an open pull request.
 - **Next issue.** It takes the lowest-numbered issue in its lane that is
-  unclaimed and whose dependencies have merged, issues labelled `priority`
-  first.
+  unclaimed and whose dependencies have merged; for `gpt-astra-review`,
+  issues labelled `priority` first.
 - **Blocked.** When it is blocked, or the issue is unclear, it comments on
   the issue or pull request with what it needs and moves on. It does not
   guess.
