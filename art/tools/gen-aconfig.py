@@ -95,7 +95,8 @@ def generate(package, flags, settings, out):
         lines.append(f'constexpr inline bool {name}() {{ return {value}; }}')
         macros.append(f'#define {stem.upper()}_{name.upper()} {value}')
         functions.append((f'{stem}_{name}', value))
-    lines += [f'}}  // namespace {namespace}', 'extern "C" {', '#endif', '']
+    lines += [f'}}  // namespace {namespace}', 'extern "C" {',
+              '#else', '#include <stdbool.h>', '#endif', '']
     lines += macros + ['']
     lines += [f'bool {fn}(void);' for fn, _ in functions]
     lines += ['', '#ifdef __cplusplus', '}', '#endif', '']
