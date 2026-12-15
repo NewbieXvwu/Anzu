@@ -54,6 +54,7 @@ jobs:
             target/guest/binder
             target/guest/threads
             target/guest/pthreads
+            target/guest/forks
             target/guest/pifutex
             target/guest/creds
             target/guest/events
@@ -331,6 +332,105 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: art-linux-log
+          path: |
+            target/guest/art.out
+            target/guest/art.err
+            target/guest/art.strace
+
+  art-boot:
+    # Host SS avoids Darwin userfaultfd compaction. The guest CMC loader
+    # checks the read-barrier key, not the writer process's collector.
+    needs: [art-image, art-bionic, qemu]
+    runs-on: ${{ inputs.macos || 'macos-26' }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/art-root
+          key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache@v4
+        with:
+          path: work/downloads
+          key: art-downloads-${{ hashFiles('art/sources.json') }}
+          enableCrossOsArchive: true
+      - name: Fetch sources and apply patches
+        run: python3 tools/fetch-art-sources.py fetch --out work/art-src --download-cache work/downloads
+      - name: Install Ninja and ccache
+        run: |
+          command -v ninja || brew install ninja
+          command -v ccache || brew install ccache
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-guest-writer-${{ runner.os }}-${{ inputs.macos }}-${{ github.sha }}
+          restore-keys: ccache-guest-writer-${{ runner.os }}-${{ inputs.macos }}-
+      - name: Configure
+        run: |
+          cmake -S art -B build/art -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build
+        env:
+          CCACHE_MAXSIZE: 2G
+        run: |
+          cmake --build build/art --target dex2oat
+          ccache --show-stats
+      # Saved even when the build or a test fails, so the next run reuses it.
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-guest-writer-${{ runner.os }}-${{ inputs.macos }}-${{ github.sha }}
+      - name: Write the interpreter-only guest image
+        env:
+          ANZU_IMAGE_ROOTFS: ${{ github.workspace }}/work/art-root
+          ANZU_DALVIKVM_REQUIRED: '1'
+        run: |
+          python3 art/darwin/tests/make_boot_image.py --guest \
+            --dex2oat build/art/bin/dex2oat --out build/guest-boot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-boot
+          path: build/guest-boot/arm64/boot.*
+          if-no-files-found: error
+
+  # Keep the imageless reference independent for translated-run comparisons.
+  art-linux-image:
+    needs: [build, art-image, art-bionic, art-boot]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: target/guest
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-bionic
+          path: target/art-bionic
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/art-root
+          key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-boot
+          path: target/guest-boot
+      - run: command -v strace || sudo apt-get install -y strace
+      - name: Run the image's dalvikvm64 on ART for bionic, natively
+        timeout-minutes: 10
+        run: |
+          tests/guest/check-art.sh --libs target/art-bionic --image target/guest-boot --native \
+            target/guest/hello.dex work/art-root
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: art-linux-image-log
           path: |
             target/guest/art.out
             target/guest/art.err

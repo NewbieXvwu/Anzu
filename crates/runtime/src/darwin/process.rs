@@ -105,25 +105,36 @@ fn guest_strings(mut p: u64) -> Result<Vec<CString>, i64> {
     }
 }
 
+/// execve(2): lookup and execute permission precede format detection,
+/// including a script's interpreter and an ELF PT_INTERP. The VFS allows
+/// a missing final component for creation, so resolution alone is insufficient.
+pub(super) fn executable(path: &str) -> Result<crate::vfs::Resolved, i64> {
+    let r = fs::resolve_cwd(path)?;
+    if !r.host.metadata().map_err(io_errno)?.is_file() {
+        return Err(EACCES);
+    }
+    let host = CString::new(r.host.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
+    // SAFETY: a valid C string.
+    if unsafe { libc::access(host.as_ptr(), libc::X_OK) } != 0 {
+        return Err(-super::syscall::errno());
+    }
+    Ok(r)
+}
+
+fn io_errno(e: std::io::Error) -> i64 {
+    crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))
+}
+
 /// Works out what `execve(path, argv)` runs: the program's guest path and
 /// the argument vector, after `#!` lines.
 fn program(path: &str, mut argv: Vec<CString>) -> Result<(String, Vec<CString>), i64> {
     let mut path = path.to_owned();
     for _ in 0..4 {
-        let r = fs::resolve_cwd(&path)?;
-        if r.host.is_dir() {
-            return Err(EACCES);
-        }
-        let host = CString::new(r.host.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
-        // SAFETY: a valid C string.
-        if unsafe { libc::access(host.as_ptr(), libc::X_OK) } != 0 {
-            // A missing file is ENOENT, a file without the bit EACCES.
-            return Err(-super::syscall::errno());
-        }
+        let r = executable(&path)?;
         let mut head = [0u8; 256];
         let n = std::fs::File::open(&r.host)
             .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
-            .map_err(|_| EACCES)?;
+            .map_err(io_errno)?;
         let head = &head[..n];
         if head.starts_with(b"\x7fELF") {
             if translated::image_path(&r.guest).is_none() {
@@ -171,7 +182,10 @@ pub(super) fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u64) 
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(e) => return -e,
     };
-    let full = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    if p.is_empty() && flags & AT_EMPTY_PATH == 0 {
+        return -ENOENT;
+    }
+    let full = if p.is_empty() {
         match fs::guest_path(dirfd) {
             Some(g) => g,
             None => return -EBADF,
@@ -200,10 +214,6 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         (Ok(a), Ok(e)) => (a, e),
         _ => return -EFAULT,
     };
-    if !translated::is_set() {
-        // Without a translated root there is nothing to run.
-        return -ENOEXEC;
-    }
     let (program, argv) = match program(&path, argv) {
         Ok(p) => p,
         Err(e) => return -e,

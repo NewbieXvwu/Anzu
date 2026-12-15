@@ -4,7 +4,7 @@
 # art-root.py, with DEX's Hello class, the switch interpreter and no boot
 # image, and checks what it prints.
 #   tests/guest/check-art.sh [--libs DIR] ANZU DEX ROOT
-#   tests/guest/check-art.sh [--libs DIR] --native DEX ROOT
+#   tests/guest/check-art.sh [--libs DIR] [--image DIR] --native DEX ROOT
 # --libs copies DIR's libraries over the ART APEX's own, as for the bionic
 # build of art/bionic. ANZU runs the root translated on an Apple host;
 # --native runs it in a chroot on a Linux arm64 host as the reference, with
@@ -17,6 +17,13 @@ if [ "$1" = --libs ]; then
     libs_dir=$(cd "$2" && pwd)
     shift 2
 fi
+boot_dir=
+image=/data/none/boot.art
+if [ "$1" = --image ]; then
+    boot_dir=$(cd "$2" && pwd)
+    image=/data/boot/boot.art
+    shift 2
+fi
 anzu=
 if [ "$1" != --native ]; then
     anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -24,6 +31,12 @@ fi
 dex=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 root=$(cd "$3" && pwd)
 dir=$(dirname "$dex")
+if [ -n "$boot_dir" ]; then
+    mkdir -p "$root/data/boot/arm64"
+    for ext in art oat vdex; do
+        cp "$boot_dir/boot.$ext" "$root/data/boot/arm64/"
+    done
+fi
 cp "$dex" "$root/data/local/tmp/hello.dex"
 if [ -n "$libs_dir" ]; then
     for lib in "$libs_dir"/*.so; do
@@ -40,7 +53,7 @@ script="export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_ART_ROOT=/apex/co
 script="$script ANDROID_I18N_ROOT=/apex/com.android.i18n ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"
 script="$script LD_LIBRARY_PATH=$libs"
 script="$script; exec /apex/com.android.art/bin/dalvikvm64 -Xbootclasspath:$jars"
-script="$script -Ximage:/data/none/boot.art -Xnoimage-dex2oat -Xint -Xusejit:false"
+script="$script -Ximage:$image -Xnoimage-dex2oat -Xint -Xusejit:false"
 script="$script -Xms16m -Xmx128m -cp /data/local/tmp/hello.dex Hello"
 status=0
 if [ -n "$anzu" ]; then
@@ -71,6 +84,10 @@ if [ -n "$anzu" ]; then
 elif [ -f "$dir/art.strace" ]; then
     echo "system calls: $(wc -l < "$dir/art.strace")"
     tail -n 60 "$dir/art.strace"
+fi
+if [ -n "$boot_dir" ] && grep -Eq 'Attempting to fall back to imageless|Could not create image space' "$dir/art.err"; then
+    echo "ART rejected $image" >&2
+    exit 1
 fi
 expected="Hello from ART on Linux: 2 3 5 7 11 13 17 19 23 29"
 [ "$status" = 0 ] && [ "$(cat "$dir/art.out")" = "$expected" ]
