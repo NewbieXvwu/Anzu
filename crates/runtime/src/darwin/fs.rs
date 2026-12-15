@@ -177,16 +177,47 @@ impl Fs {
         if let Some(rest) = g.strip_prefix(SELINUXFS) {
             return selinuxfs(rest);
         }
-        let pid = super::task::process().pid().to_string();
-        let rest = g
-            .strip_prefix("/proc/self")
-            .or_else(|| g.strip_prefix("/proc/thread-self"))
-            .or_else(|| g.strip_prefix(&format!("/proc/{pid}")));
-        // /proc/self/task/<tid>/attr is the thread's own, the same here.
-        let rest = rest.map(|r| match r.strip_prefix("/task/") {
-            Some(t) => t.find('/').map_or("", |i| &t[i..]),
-            None => r,
-        });
+        let pid = super::task::process().pid();
+        let mut stat_id = pid;
+        let proc_name = g
+            .strip_prefix("/proc/")
+            .map(|part| part.split_at(part.find('/').unwrap_or(part.len())));
+        // A slash after the alias requires its directory even for lstat.
+        let nofollow = !follow && !path.ends_with('/') && !path.ends_with("/.");
+        let pid_name = pid.to_string();
+        let rest = match proc_name {
+            Some(("thread-self", suffix)) => {
+                stat_id = super::task::current().map_or(pid, |task| task.tid());
+                if suffix.is_empty() && nofollow {
+                    return Ok(Target::Link(format!("{pid}/task/{stat_id}")));
+                }
+                Some(suffix)
+            }
+            Some((name, suffix)) if name == "self" || name == pid_name => {
+                if name == "self" && suffix.is_empty() && nofollow {
+                    return Ok(Target::Link(pid_name));
+                }
+                if suffix == "/task" {
+                    return Ok(Target::Dir);
+                }
+                if let Some(entry) = suffix.strip_prefix("/task/") {
+                    let (id, tail) = entry.split_at(entry.find('/').unwrap_or(entry.len()));
+                    let tid = id.parse::<i32>().map_err(|_| ENOENT)?;
+                    // Keep the task table locked only for the membership check.
+                    if tid <= 0
+                        || id.starts_with(['+', '0'])
+                        || super::task::with_task(Some(pid), tid, |_| ()).is_none()
+                    {
+                        return Err(ENOENT);
+                    }
+                    stat_id = tid;
+                    Some(tail)
+                } else {
+                    Some(suffix)
+                }
+            }
+            _ => None,
+        };
         match rest {
             Some("") | Some("/fd") | Some("/attr") => return Ok(Target::Dir),
             Some("/attr/current") => {
@@ -204,7 +235,7 @@ impl Fs {
                 return Ok(Target::Text(exec.cmdline.clone()));
             }
             Some("/comm") => return Ok(Target::Text(format!("{}\n", self.comm()).into_bytes())),
-            Some("/stat") => return Ok(Target::Text(self.stat().into_bytes())),
+            Some("/stat") => return Ok(Target::Text(self.stat(stat_id).into_bytes())),
             Some("/exe") => {
                 return if follow {
                     self.root.resolve("/", &self.exe, true).map(Target::File)
@@ -243,12 +274,12 @@ impl Fs {
         name[..end].to_string()
     }
 
-    /// `/proc/self/stat`, with what the runtime knows.
-    fn stat(&self) -> String {
+    /// The process or selected task's stat record.
+    fn stat(&self, stat_id: i32) -> String {
         let p = super::task::process();
         let maps = p.maps.lock().unwrap();
         crate::procfs::stat(&crate::procfs::Stat {
-            pid: p.pid(),
+            pid: stat_id,
             comm: self.comm(),
             ppid: p.ppid.load(std::sync::atomic::Ordering::Relaxed),
             pgrp: p.pid(),
