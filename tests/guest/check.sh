@@ -28,6 +28,7 @@ case " $selected " in
         # The guest separately rejects a leaked stub PC. Only a raw
         # host sample can prove coverage once delivery normalises the PC.
         if ! grep -E '^anzu: SIGUSR1 stub samples: [1-9][0-9]*$' "$dir/stub_signals.err"; then
+            grep "stub samples" "$dir/stub_signals.err" >&2 || true
             echo "stub_signals: no interrupted PC in __ANZU_STUBS" >&2
             status=1
         fi ;;

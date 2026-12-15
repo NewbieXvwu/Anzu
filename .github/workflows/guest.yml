@@ -8,9 +8,10 @@ name: guest
 on:
   workflow_call:
     inputs:
+      # A runner label, or a JSON list of labels; empty skips the macOS jobs.
       macos:
         type: string
-        default: macos-26
+        default: ''
   workflow_dispatch:
     inputs:
       macos:
@@ -139,25 +140,23 @@ jobs:
 
   macos:
     needs: [build, image, qemu]
-    strategy:
-      matrix:
-        os: ["${{ inputs.macos || 'macos-26' }}"]
-    runs-on: ${{ matrix.os }}
+    if: inputs.macos != ''
+    runs-on: ${{ startsWith(inputs.macos, '[') && fromJSON(inputs.macos) || inputs.macos }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-target
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: guest
           path: target/guest
-      - uses: actions/cache/restore@v4
+      - uses: ./.github/actions/work-cache
+        timeout-minutes: 15
         with:
           path: work/mini-root
           key: mini-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tools/fetch-system-image.py') }}
-          enableCrossOsArchive: true
-          fail-on-cache-miss: true
       # The Darwin-only code the Linux job cannot build or test.
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -167,6 +166,15 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
+      - name: Run translated programs with the SME thread pointer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          if [ "$(sysctl -n hw.optional.arm.FEAT_SME 2>/dev/null)" != 1 ]; then
+            echo "no FEAT_SME on this runner; skipped"
+            exit 0
+          fi
+          tests/guest/check.sh target/debug/anzu target/guest --tp sme
       - name: Run programs from the system image through linker64
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -255,23 +263,25 @@ jobs:
     continue-on-error: true
     # Translated on macOS, once the Linux arm64 reference has passed.
     needs: [build, art-image, art-bionic, art-linux]
-    runs-on: ${{ inputs.macos || 'macos-26' }}
+    if: inputs.macos != ''
+    runs-on: ${{ startsWith(inputs.macos, '[') && fromJSON(inputs.macos) || inputs.macos }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-target
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: guest
           path: target/guest
-      - uses: actions/cache/restore@v4
+      - uses: ./.github/actions/work-cache
+        timeout-minutes: 15
         with:
           path: work/art-root
           key: art-root-aosp-${{ hashFiles('tests/guest/mini-root.sh', 'tests/guest/art-root.py', 'tools/fetch-system-image.py') }}
-          enableCrossOsArchive: true
-          fail-on-cache-miss: true
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: art-bionic
           path: target/art-bionic

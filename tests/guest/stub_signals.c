@@ -59,8 +59,8 @@ __attribute__((noinline)) static void batch(void) {
         "mov x10, #1024\n mov x11, sp\n str x11, [%[stack]]\n"
         "mov w12, #1\n str w12, [%[flag]]\n"
         "sample_start:\n"
-        "mrs x9, tpidr_el0\n"
-        "tst x10, #63\n b.ne 1f\n svc #0\n"
+        ".rept 32\n mrs x9, tpidr_el0\n .endr\n"
+        "tst x10, #255\n b.ne 1f\n svc #0\n"
         "1: subs x10, x10, #1\n b.ne sample_start\n"
         "recover_pc:\n sample_end:\n str wzr, [%[flag]]\n"
         :
