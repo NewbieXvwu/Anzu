@@ -23,6 +23,8 @@ pub mod inotify;
 pub mod interp;
 pub mod mm;
 pub mod netlink;
+#[cfg(any(test, target_vendor = "apple"))]
+mod pending;
 pub mod pidfd;
 pub mod procfs;
 pub mod profile;

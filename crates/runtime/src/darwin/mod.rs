@@ -15,7 +15,7 @@ mod process;
 mod props;
 mod propsock;
 mod sched;
-mod signal;
+pub(crate) mod signal;
 mod syscall;
 mod task;
 mod translated;
