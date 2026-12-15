@@ -11,6 +11,8 @@ level-triggered stays ready: ok
 edge-triggered reports once: ok
 epoll inside epoll: ok
 the outer epoll sees the inner one ready: ok
+absolute CLOCK_MONOTONIC uses the guest clock: ok
+absolute CLOCK_BOOTTIME uses the guest clock: ok
 timerfd_create: ok
 timerfd_settime: ok
 timerfd_gettime while armed: ok
