@@ -1,0 +1,47 @@
+readv iovcnt=-1: ok
+readv iovcnt=1025: ok
+writev iovcnt=1025: ok
+preadv iovcnt=1025: ok
+pwritev iovcnt=1025: ok
+readv iovcnt=0: ok
+writev iovcnt=0: ok
+readv bad iov: ok
+writev bad iov: ok
+preadv bad iov: ok
+pwritev bad iov: ok
+readv len overflow: ok
+writev len overflow: ok
+preadv len overflow: ok
+pwritev len overflow: ok
+preadv neg off: ok
+pwritev neg off: ok
+readv zero-len bad: ok
+readv bad first: ok
+readv good then bad: ok
+readv good then ro: ok
+readv split page: ok
+writev bad first: ok
+writev good then bad: ok
+writev split page: ok
+preadv bad first: ok
+preadv good then bad: ok
+preadv split page: ok
+pwritev bad first: ok
+pwritev good then bad: ok
+pwritev split page: ok
+file contents: ok
+connect bad addr: ok
+sendto unconnected bad buf: ok
+sendto bad dest: ok
+sendmsg bad msg: ok
+recvmsg bad msg: ok
+sendmsg iovlen=1025: ok
+recvmsg iovlen=1025: ok
+sendmsg bad iov: ok
+recvmsg bad iov: ok
+sendmsg len overflow: ok
+recvmsg len overflow: ok
+sendmsg bad msg_name: ok
+sendmsg bad msg_control: ok
+sendmsg null msg_control: ok
+sendmsg unconnected bad iov_base: ok

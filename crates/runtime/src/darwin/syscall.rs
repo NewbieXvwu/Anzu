@@ -760,20 +760,11 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::READ | nr::WRITE => on_file(a[0], |f| {
                 files::transfer(f, a[1], a[2], None, nr == nr::READ)
             }),
-            nr::WRITEV => on_file(a[0], |f| {
-                if let Some(files::Object::PropSock(p)) = &f.object {
-                    return super::propsock::writev(p, a[1], a[2]);
-                }
-                if f.object.is_some() {
-                    return -EINVAL;
-                }
-                ret(libc::writev(f.fd(), a[1] as *const _, a[2] as i32) as i64)
+            nr::READV | nr::WRITEV => on_file(a[0], |f| {
+                super::propsock::vectored(f, a[1], a[2], None, nr == nr::READV)
             }),
-            nr::READV => on_file(a[0], |f| {
-                if f.object.is_some() {
-                    return -EINVAL;
-                }
-                ret(libc::readv(f.fd(), a[1] as *const _, a[2] as i32) as i64)
+            nr::PREADV | nr::PWRITEV => on_file(a[0], |f| {
+                super::propsock::vectored(f, a[1], a[2], Some(a[3] as i64), nr == nr::PREADV)
             }),
             nr::EVENTFD2 => super::events::eventfd2(a[0], a[1]),
             nr::USERFAULTFD => super::uffd::userfaultfd(a[0]),
@@ -923,6 +914,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::CONNECT => super::propsock::connect(a),
             nr::SENDTO => super::propsock::sendto(a),
             nr::RECVFROM => super::propsock::recvfrom(a),
+            nr::SENDMSG => super::propsock::sendmsg(a),
+            nr::RECVMSG => super::propsock::recvmsg(a),
             _ => not_implemented(nr),
         }
     }

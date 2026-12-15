@@ -65,6 +65,7 @@ jobs:
             target/guest/memory
             target/guest/faults
             target/guest/efault
+            target/guest/efault_iov
             target/guest/uffd
             target/guest/sysregs
             target/guest/dynamic
@@ -139,9 +140,9 @@ jobs:
       - name: Run natively
         timeout-minutes: 5
         run: |
-          chmod +x target/guest/memory target/guest/faults target/guest/efault target/guest/uffd
+          chmod +x target/guest/memory target/guest/faults target/guest/efault target/guest/efault_iov target/guest/uffd
           uname -r
-          GUEST_TESTS='memory:0 faults:0 efault:0 uffd:0' tests/guest/run.sh target/guest env
+          GUEST_TESTS='memory:0 faults:0 efault:0 efault_iov:0 uffd:0' tests/guest/run.sh target/guest env
 
   macos:
     needs: [build, image, qemu]
