@@ -523,6 +523,8 @@ pub(super) fn zap_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
     }
     let t = this();
     let pid = p.pid();
+    // Robust words still contain the pre-exec TID.
+    super::futex::owner_exit(t);
     let old = t.tid();
     t.tid.store(pid, Ordering::Relaxed);
     t.clear_tid.store(0, Ordering::Relaxed);
@@ -645,6 +647,7 @@ pub(super) fn exit(status: i32) {
     let t = this();
     // Its clear_tid word is guest memory, which a stop keeps unchanged.
     wait_while_stopped(t);
+    super::futex::owner_exit(t);
     let clear = t.clear_tid.load(Ordering::Relaxed);
     if clear != 0 {
         // SAFETY: the guest gave this address for the thread id.
