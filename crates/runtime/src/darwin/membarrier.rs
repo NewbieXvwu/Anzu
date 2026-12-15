@@ -19,15 +19,28 @@ use std::mem::size_of;
 use std::sync::atomic::{Ordering, fence};
 
 use anzu_abi::errno::{EIO, ENOMEM};
-use mach2::kern_return::{KERN_RESOURCE_SHORTAGE, KERN_SUCCESS};
+use mach2::kern_return::{KERN_RESOURCE_SHORTAGE, KERN_SUCCESS, KERN_TERMINATED, kern_return_t};
 use mach2::mach_port::mach_port_deallocate;
 use mach2::mach_types::{thread_act_array_t, thread_act_t};
-use mach2::message::mach_msg_type_number_t;
+use mach2::message::{MACH_SEND_INVALID_DEST, mach_msg_type_number_t};
 use mach2::task::task_threads;
 use mach2::thread_state::thread_get_register_pointer_values;
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
 use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+use crate::membarrier::{ThreadQuery, flush_threads};
+
+fn classify_register_query(kr: kern_return_t) -> ThreadQuery {
+    match kr {
+        KERN_SUCCESS => ThreadQuery::Ok,
+        // Confirmed thread exit after `task_threads()` snapshotted the list:
+        // a terminated thread is already off-core.
+        KERN_TERMINATED | MACH_SEND_INVALID_DEST => ThreadQuery::Exited,
+        KERN_RESOURCE_SHORTAGE => ThreadQuery::Failed(ENOMEM),
+        _ => ThreadQuery::Failed(EIO),
+    }
+}
 
 fn flush_process_write_buffers() -> Result<(), i64> {
     fence(Ordering::SeqCst);
@@ -55,15 +68,16 @@ fn flush_process_write_buffers() -> Result<(), i64> {
         // SAFETY: `task_threads` succeeded with `count` valid `thread_act_t` entries.
         let list = unsafe { std::slice::from_raw_parts(threads, count as usize) };
         let mut values = [0usize; 64];
-        for &thread in list {
-            if thread != self_thread {
+        let byte_len = (count as usize).saturating_mul(size_of::<thread_act_t>());
+        flush_threads(
+            list,
+            self_thread,
+            |thread| {
                 let mut sp: usize = 0;
                 let mut len: usize = values.len();
                 // SAFETY: `thread` is a valid send right returned by `task_threads`
-                // and `sp`/`len`/`values` point to valid stack storage. A thread
-                // that exited after `task_threads` may return an error, which is
-                // harmless: a terminated thread is already off-core.
-                let _ = unsafe {
+                // and `sp`/`len`/`values` point to valid stack storage.
+                let kr = unsafe {
                     thread_get_register_pointer_values(
                         thread,
                         &mut sp,
@@ -71,22 +85,26 @@ fn flush_process_write_buffers() -> Result<(), i64> {
                         values.as_mut_ptr(),
                     )
                 };
-            }
-            // SAFETY: every entry in `list` (including `self_thread`) holds a
-            // send right acquired by `task_threads` and must be released.
-            unsafe {
-                mach_port_deallocate(task, thread);
-            }
-        }
-        let byte_len = (count as usize).saturating_mul(size_of::<thread_act_t>());
-        // SAFETY: `threads` was VM-allocated by `task_threads` with `byte_len` bytes.
-        unsafe {
-            mach_vm_deallocate(
-                task,
-                threads as mach_vm_address_t,
-                byte_len as mach_vm_size_t,
-            );
-        }
+                classify_register_query(kr)
+            },
+            |thread| {
+                // SAFETY: every entry in `list` (including `self_thread`) holds a
+                // send right acquired by `task_threads` and must be released.
+                unsafe {
+                    mach_port_deallocate(task, thread);
+                }
+            },
+            || {
+                // SAFETY: `threads` was VM-allocated by `task_threads` with `byte_len` bytes.
+                unsafe {
+                    mach_vm_deallocate(
+                        task,
+                        threads as mach_vm_address_t,
+                        byte_len as mach_vm_size_t,
+                    );
+                }
+            },
+        )?;
     }
 
     fence(Ordering::SeqCst);

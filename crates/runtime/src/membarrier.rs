@@ -138,6 +138,45 @@ impl MembarrierState {
     }
 }
 
+/// Outcome of forcing one sibling thread off-core during a barrier flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadQuery {
+    /// The register query succeeded and serialized the sibling thread.
+    Ok,
+    /// The sibling thread had already exited before the query ran.
+    Exited,
+    /// The query failed unexpectedly with a positive Linux errno.
+    Failed(i64),
+}
+
+/// Queries every thread in `threads` other than `self_thread`, always releases
+/// every thread handle via `release_port` and the backing list via
+/// `release_array`, and returns the first unexpected failure (exempting only
+/// confirmed [`ThreadQuery::Exited`] threads).
+pub fn flush_threads<T: Copy + Eq>(
+    threads: &[T],
+    self_thread: T,
+    mut query: impl FnMut(T) -> ThreadQuery,
+    mut release_port: impl FnMut(T),
+    release_array: impl FnOnce(),
+) -> Result<(), i64> {
+    let mut err = None;
+    for &thread in threads {
+        if thread != self_thread && err.is_none() {
+            match query(thread) {
+                ThreadQuery::Ok | ThreadQuery::Exited => {}
+                ThreadQuery::Failed(e) => err = Some(e),
+            }
+        }
+        release_port(thread);
+    }
+    release_array();
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -336,5 +375,80 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(flushes.load(Ordering::SeqCst), 64);
+    }
+
+    #[test]
+    fn flush_threads_exempts_confirmed_exits_and_releases_all_resources() {
+        let mut queried = Vec::new();
+        let mut released = Vec::new();
+        let mut array_freed = false;
+        let res = flush_threads(
+            &[10u32, 20, 30, 40],
+            20,
+            |t| {
+                queried.push(t);
+                if t == 30 {
+                    ThreadQuery::Exited
+                } else {
+                    ThreadQuery::Ok
+                }
+            },
+            |t| released.push(t),
+            || array_freed = true,
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(queried, [10, 30, 40]);
+        assert_eq!(released, [10, 20, 30, 40]);
+        assert!(array_freed);
+    }
+
+    #[test]
+    fn flush_threads_propagates_unexpected_failure_after_releasing_all_resources() {
+        use anzu_abi::errno::{EIO, ENOMEM};
+
+        let state = MembarrierState::new();
+        state
+            .call(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0, || Ok(()))
+            .unwrap();
+
+        let mut released = Vec::new();
+        let mut array_freed = false;
+        let err = state.call(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0, || {
+            flush_threads(
+                &[1u32, 2, 3, 4],
+                1,
+                |t| {
+                    if t == 3 {
+                        ThreadQuery::Failed(EIO)
+                    } else {
+                        ThreadQuery::Ok
+                    }
+                },
+                |t| released.push(t),
+                || array_freed = true,
+            )
+        });
+        assert_eq!(err, Err(EIO));
+        assert_eq!(released, [1, 2, 3, 4]);
+        assert!(array_freed);
+
+        let mut released2 = Vec::new();
+        let mut array_freed2 = false;
+        let err2 = flush_threads(
+            &[7u32, 8, 9],
+            7,
+            |t| {
+                if t == 8 {
+                    ThreadQuery::Failed(ENOMEM)
+                } else {
+                    ThreadQuery::Ok
+                }
+            },
+            |t| released2.push(t),
+            || array_freed2 = true,
+        );
+        assert_eq!(err2, Err(ENOMEM));
+        assert_eq!(released2, [7, 8, 9]);
+        assert!(array_freed2);
     }
 }
