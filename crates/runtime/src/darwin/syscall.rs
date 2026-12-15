@@ -376,16 +376,20 @@ fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
     if hole { -ENOMEM } else { 0 }
 }
 
+// linux/prctl.h
+const PR_SET_TAGGED_ADDR_CTRL: u32 = 55;
+const PR_GET_TAGGED_ADDR_CTRL: u32 = 56;
+const PR_SET_VMA: u32 = 0x5356_4d41;
+const PR_SET_VMA_ANON_NAME: u64 = 0;
+
 fn prctl(a: [u64; 6]) -> i64 {
-    // linux/prctl.h
-    const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
-    const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
-    const PR_SET_VMA: u64 = 0x5356_4d41;
-    const PR_SET_VMA_ANON_NAME: u64 = 0;
+    // Linux `kernel/sys.c` declares `option` as `int`: only its low 32 bits
+    // select the operation, while arg2..arg5 keep all 64 bits.
+    let option = a[0] as u32;
     if let Some(r) = super::ids::prctl(a) {
         return r;
     }
-    match a[0] {
+    match option {
         PR_SET_VMA if a[1] == PR_SET_VMA_ANON_NAME => {
             // SAFETY: a guest string, or none to clear the name.
             let name = (a[4] != 0)
@@ -398,10 +402,12 @@ fn prctl(a: [u64; 6]) -> i64 {
                 -EINVAL
             }
         }
+        // Linux rejects any other PR_SET_VMA subcommand with EINVAL.
+        PR_SET_VMA => -EINVAL,
         // Darwin's system calls reject tagged pointers with EFAULT, so the
         // guest gets no tagged-address ABI and bionic leaves pointers plain.
         PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => -EINVAL,
-        // Naming mappings and the like: accepted and ignored for now.
+        // Other options: accepted and ignored for now.
         _ => 0,
     }
 }
@@ -925,5 +931,52 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::RECVFROM => super::propsock::recvfrom(a),
             _ => not_implemented(nr),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // linux/prctl.h
+    const PR_CAPBSET_READ: u32 = 23;
+
+    /// Linux `kernel/sys.c` declares prctl's `option` as `int` and arg2..arg5
+    /// as `unsigned long`: upper option bits are ignored, while the trailing
+    /// arguments keep all 64 bits.
+    #[test]
+    fn prctl_option_keeps_low_32_bits() {
+        const HIGH: u64 = 1 << 32;
+
+        // The credential path in ids::prctl reads the same bounding-set bit.
+        assert_eq!(prctl([u64::from(PR_CAPBSET_READ), 0, 0, 0, 0, 0]), 1);
+        assert_eq!(prctl([HIGH | u64::from(PR_CAPBSET_READ), 0, 0, 0, 0, 0]), 1);
+
+        // Tagged-address controls stay EINVAL through the high-bit option.
+        for option in [PR_SET_TAGGED_ADDR_CTRL, PR_GET_TAGGED_ADDR_CTRL] {
+            assert_eq!(prctl([u64::from(option), 0, 0, 0, 0, 0]), -EINVAL);
+            assert_eq!(prctl([HIGH | u64::from(option), 0, 0, 0, 0, 0]), -EINVAL);
+        }
+
+        // PR_SET_VMA with no mapping at 0x1000 is EINVAL either way.
+        assert_eq!(
+            prctl([u64::from(PR_SET_VMA), 0, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_VMA), 0, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
+
+        // A high bit in arg2 is not PR_SET_VMA_ANON_NAME: the subcommand keeps
+        // all 64 bits and is rejected, with or without option upper bits.
+        assert_eq!(
+            prctl([u64::from(PR_SET_VMA), HIGH, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_VMA), HIGH, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
     }
 }

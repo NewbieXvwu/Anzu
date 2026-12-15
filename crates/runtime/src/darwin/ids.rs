@@ -194,18 +194,22 @@ pub(super) fn syscall(n: u32, a: [u64; 6]) -> Option<i64> {
     })
 }
 
+// linux/prctl.h
+const PR_GET_KEEPCAPS: u32 = 7;
+const PR_SET_KEEPCAPS: u32 = 8;
+const PR_CAPBSET_READ: u32 = 23;
+const PR_CAPBSET_DROP: u32 = 24;
+const PR_GET_SECUREBITS: u32 = 27;
+const PR_SET_SECUREBITS: u32 = 28;
+const PR_CAP_AMBIENT: u32 = 47;
+
 /// The `prctl` options about credentials; `None` for any other.
 pub(super) fn prctl(a: [u64; 6]) -> Option<i64> {
-    // linux/prctl.h
-    const PR_GET_KEEPCAPS: u64 = 7;
-    const PR_SET_KEEPCAPS: u64 = 8;
-    const PR_CAPBSET_READ: u64 = 23;
-    const PR_CAPBSET_DROP: u64 = 24;
-    const PR_GET_SECUREBITS: u64 = 27;
-    const PR_SET_SECUREBITS: u64 = 28;
-    const PR_CAP_AMBIENT: u64 = 47;
+    // Linux `kernel/sys.c` declares `option` as `int`: only its low 32 bits
+    // select the operation, while arg2..arg5 keep all 64 bits.
+    let option = a[0] as u32;
     let cap = |v: u64| u32::try_from(v).ok().filter(|&c| c <= CAP_LAST_CAP);
-    Some(match a[0] {
+    Some(match option {
         PR_GET_KEEPCAPS => with(|c| c.securebits & SECBIT_KEEP_CAPS != 0).into(),
         PR_SET_KEEPCAPS if a[1] > 1 => -EINVAL,
         PR_SET_KEEPCAPS => result(with(|c| c.set_keepcaps(a[1] == 1))),
@@ -236,4 +240,43 @@ pub(super) fn prctl(a: [u64; 6]) -> Option<i64> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux `kernel/sys.c` declares prctl's `option` as `int`: only the low
+    /// 32 bits select the operation, while arg2..arg5 keep all 64 bits.
+    #[test]
+    fn prctl_option_keeps_low_32_bits() {
+        const HIGH: u64 = 1 << 32;
+        let chown = u64::from(crate::cred::CAP_CHOWN);
+
+        // The high-bit option reads the same bounding-set bit as the plain one.
+        assert_eq!(
+            prctl([u64::from(PR_CAPBSET_READ), chown, 0, 0, 0, 0]),
+            Some(1)
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_CAPBSET_READ), chown, 0, 0, 0, 0]),
+            Some(1)
+        );
+
+        // A setter with upper option bits still runs; a high bit in arg2 stays
+        // above the accepted range.
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_KEEPCAPS), 2, 0, 0, 0, 0]),
+            Some(-EINVAL)
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_KEEPCAPS), 1, 0, 0, 0, 0]),
+            Some(0)
+        );
+        assert_eq!(prctl([u64::from(PR_GET_KEEPCAPS), 0, 0, 0, 0, 0]), Some(1));
+        assert_eq!(prctl([u64::from(PR_SET_KEEPCAPS), 0, 0, 0, 0, 0]), Some(0));
+
+        // An unknown low word stays unknown when upper bits are set.
+        assert_eq!(prctl([HIGH | 0xdead, 0, 0, 0, 0, 0]), None);
+    }
 }

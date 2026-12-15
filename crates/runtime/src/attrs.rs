@@ -248,9 +248,13 @@ pub enum PrctlRequest {
 /// Decodes raw 6-argument `prctl(option, arg2, arg3, arg4, arg5, _)` syscall
 /// registers into a typed [`PrctlRequest`].
 ///
+/// Linux `kernel/sys.c` declares `option` as `int` and `arg2`..`arg5` as
+/// `unsigned long`, so only the low 32 bits of `option` select it and the
+/// trailing arguments keep all 64 bits.
+///
 /// Unknown options return `EINVAL` as on Linux (never `0`).
 pub fn decode_prctl(args: [u64; 6]) -> Result<PrctlRequest, i64> {
-    let option = u32::try_from(args[0]).map_err(|_| EINVAL)?;
+    let option = args[0] as u32;
     let arg2 = args[1];
     let arg3 = args[2];
     let arg4 = args[3];
@@ -1775,6 +1779,51 @@ mod tests {
         assert_eq!(child_thread.name_bytes(), b"very-long-andro");
         assert_eq!(child_thread.timerslack_ns, 77_777);
         assert_eq!(child_thread.default_timerslack_ns, 77_777);
+    }
+
+    /// Linux `kernel/sys.c` declares prctl's `option` as `int` and arg2..arg5
+    /// as `unsigned long`: upper option bits are ignored, while the trailing
+    /// arguments keep all 64 bits.
+    #[test]
+    fn prctl_decoder_ignores_upper_option_bits() {
+        // PR_GET_NAME: high option bits still decode; the buffer pointer keeps
+        // all 64 bits.
+        for option in [(1 << 32), 1 << 63] {
+            assert_eq!(
+                decode_prctl([option | u64::from(PR_GET_NAME), 0x1_0000_1000, 0, 0, 0, 0]),
+                Ok(PrctlRequest::GetName {
+                    buf_ptr: 0x1_0000_1000
+                })
+            );
+            assert_eq!(
+                decode_prctl([option | u64::from(PR_GET_DUMPABLE), 0, 0, 0, 0, 0]),
+                Ok(PrctlRequest::GetDumpable)
+            );
+        }
+
+        // PR_SET_DUMPABLE: the value argument keeps all 64 bits too.
+        assert_eq!(
+            decode_prctl([
+                (1 << 32) | u64::from(PR_SET_DUMPABLE),
+                0x1_0000_0001,
+                0,
+                0,
+                0,
+                0
+            ]),
+            Ok(PrctlRequest::SetDumpable(0x1_0000_0001))
+        );
+
+        // An unknown low word stays unknown whatever upper bits are set.
+        assert_eq!(decode_prctl([1 << 32, 0, 0, 0, 0, 0]), Err(EINVAL));
+        assert_eq!(
+            decode_prctl([(1 << 32) | 0x7777, 0, 0, 0, 0, 0]),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            decode_prctl([(1 << 63) | 0xdead, 0, 0, 0, 0, 0]),
+            Err(EINVAL)
+        );
     }
 
     #[test]
