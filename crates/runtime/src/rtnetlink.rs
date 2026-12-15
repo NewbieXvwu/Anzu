@@ -1,0 +1,1175 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Host-neutral `NETLINK_ROUTE` protocol handler.
+//!
+//! Anzu has no network stack of its own: guest sockets map onto host
+//! sockets. The guest still asks the kernel about interfaces through
+//! `NETLINK_ROUTE` (bionic's `getifaddrs`, `netd`, toybox `ip`, Java's
+//! `NetworkInterface`), so this module answers from a small model that the
+//! runtime fills: links, their IPv4 and IPv6 addresses, and routes.
+//!
+//! [`RouteNetlink`] plugs into [`NetlinkHub`] as the handler for
+//! `NETLINK_ROUTE` and answers as Linux does (`man 7 rtnetlink`,
+//! `man 7 netlink`, `net/core/rtnetlink.c` and `net/netlink/af_netlink.c`
+//! read for semantics, checked against Linux 7.2 on arm64):
+//!
+//! - `RTM_GETLINK`, `RTM_GETADDR` and `RTM_GETROUTE` with `NLM_F_DUMP` reply
+//!   with `NLM_F_MULTI` messages that carry the request's sequence number and
+//!   the requester's port ID, followed by `NLMSG_DONE`. `NLMSG_DONE` comes in
+//!   its own datagram, except after an `AF_INET6`-only address dump, where
+//!   Linux appends it to the last one.
+//! - A single `RTM_GETLINK` looks up `ifi_index` when it is positive, else
+//!   `IFLA_IFNAME` or `IFLA_ALT_IFNAME` (`EINVAL` with neither, `ENODEV`
+//!   when nothing matches). A single `AF_INET6` `RTM_GETADDR` looks up
+//!   `IFA_ADDRESS` or `IFA_LOCAL`.
+//! - `NLM_F_ACK` produces `NLMSG_ERROR` with error 0, `NLM_F_CAPPED` and
+//!   only the request header. Errors echo the whole request.
+//! - Changes (`RTM_NEW*`, `RTM_DEL*`, `RTM_SET*`) need `CAP_NET_ADMIN` in
+//!   Linux; every guest is treated as unprivileged, so they fail with
+//!   `EPERM`. Unknown message types fail with `EOPNOTSUPP`.
+//! - [`RouteNetlink::update`] changes the model and sends `RTM_NEWLINK`,
+//!   `RTM_DELLINK`, `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE` and
+//!   `RTM_DELROUTE` to the `RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR`,
+//!   `RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV4_ROUTE` and `RTNLGRP_IPV6_ROUTE`
+//!   multicast groups, with sequence number and port ID 0.
+//!
+//! Messages and attributes are padded to `NLMSG_ALIGNTO`/`RTA_ALIGNTO` with
+//! zero bytes and lengths include the padding, as Linux's `nlmsg_end` does.
+
+use std::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, Weak};
+
+use anzu_abi::errno::{EADDRNOTAVAIL, EINVAL, ENODEV, EOPNOTSUPP, EPERM};
+use anzu_abi::uapi::{
+    __RTM_MAX, AF_INET, AF_INET6, AF_UNSPEC, ARPHRD_ETHER, ARPHRD_LOOPBACK, IF_LINK_MODE_DEFAULT,
+    IF_OPER_DOWN, IF_OPER_UNKNOWN, IF_OPER_UP, IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO,
+    IFA_F_PERMANENT, IFA_FLAGS, IFA_LABEL, IFA_LOCAL, IFA_PROTO, IFAPROT_KERNEL_LO, IFF_BROADCAST,
+    IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST, IFF_RUNNING, IFF_UP, IFLA_ADDRESS, IFLA_ALT_IFNAME,
+    IFLA_BROADCAST, IFLA_CARRIER, IFLA_CARRIER_CHANGES, IFLA_GROUP, IFLA_IFNAME, IFLA_LINKMODE,
+    IFLA_MAX_MTU, IFLA_MIN_MTU, IFLA_MTU, IFLA_NUM_RX_QUEUES, IFLA_NUM_TX_QUEUES, IFLA_OPERSTATE,
+    IFLA_PROMISCUITY, IFLA_PROTO_DOWN, IFLA_QDISC, IFLA_STATS, IFLA_STATS64, IFLA_TXQLEN,
+    NETLINK_ROUTE, NLM_F_ACK, NLM_F_CAPPED, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REQUEST, NLMSG_ALIGNTO,
+    NLMSG_DONE, NLMSG_ERROR, NLMSG_MIN_TYPE, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE,
+    RT_TABLE_COMPAT, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTA_ALIGNTO, RTA_CACHEINFO, RTA_DST,
+    RTA_GATEWAY, RTA_OIF, RTA_PREF, RTA_PREFSRC, RTA_PRIORITY, RTA_TABLE, RTM_BASE, RTM_DELADDR,
+    RTM_DELLINK, RTM_DELROUTE, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK,
+    RTM_NEWROUTE, RTN_BROADCAST, RTN_LOCAL, RTN_UNICAST, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE,
+    RTNLGRP_IPV6_IFADDR, RTNLGRP_IPV6_ROUTE, RTNLGRP_LINK, RTPROT_BOOT, RTPROT_KERNEL,
+    ifa_cacheinfo, ifaddrmsg, ifinfomsg, nlmsgerr, nlmsghdr, rta_cacheinfo, rtattr, rtgenmsg,
+    rtmsg, rtnl_link_stats, rtnl_link_stats64,
+};
+
+use crate::netlink::{KERNEL_UCRED, NetlinkHub, NetlinkProtocol};
+
+/// Largest dump datagram [`RouteNetlink::register`] builds: one 4 KiB page.
+///
+/// Linux sizes each dump buffer from `NLMSG_GOODSIZE` (a page, less socket
+/// buffer overhead) and the largest buffer the reader passed to `recvmsg`.
+/// The netlink core builds every reply when the request is sent, before any
+/// read, so this handler packs dumps into datagrams of a fixed size that a
+/// reader using a page-sized buffer (glibc) or bionic's 8 KiB buffer accepts.
+pub const DEFAULT_DUMP_SIZE: usize = 4096;
+
+/// `INFINITY_LIFE_TIME` from `net/ipv4/devinet.c`/`include/net/addrconf.h`:
+/// the lifetime of a permanent address in `IFA_CACHEINFO`.
+pub const INFINITY_LIFE_TIME: u32 = u32::MAX;
+
+const NLMSG_HDRLEN: usize = size_of::<nlmsghdr>();
+const RTA_HDRLEN: usize = size_of::<rtattr>();
+const RTM_MAX: u32 = __RTM_MAX - 1;
+
+const fn nlmsg_align(len: usize) -> usize {
+    let a = NLMSG_ALIGNTO as usize;
+    (len + a - 1) & !(a - 1)
+}
+
+const fn rta_align(len: usize) -> usize {
+    let a = RTA_ALIGNTO as usize;
+    (len + a - 1) & !(a - 1)
+}
+
+/// One network interface as `RTM_NEWLINK` describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    /// Interface index (`ifi_index`), unique and positive.
+    pub index: u32,
+    /// Interface name (`IFLA_IFNAME`), shorter than `IFNAMSIZ`.
+    pub name: String,
+    /// Hardware type, an `ARPHRD_*` value (`ifi_type`).
+    pub hw_type: u16,
+    /// `IFF_*` flags (`ifi_flags`).
+    pub flags: u32,
+    /// `IFLA_MTU`.
+    pub mtu: u32,
+    /// `IFLA_MIN_MTU`.
+    pub min_mtu: u32,
+    /// `IFLA_MAX_MTU`.
+    pub max_mtu: u32,
+    /// `IFLA_TXQLEN`.
+    pub txqlen: u32,
+    /// RFC 2863 operational state, an `IF_OPER_*` value (`IFLA_OPERSTATE`).
+    pub operstate: u8,
+    /// Hardware address (`IFLA_ADDRESS`); empty for links without one, which
+    /// then carry neither `IFLA_ADDRESS` nor `IFLA_BROADCAST`, as in Linux.
+    pub address: Vec<u8>,
+    /// Hardware broadcast address (`IFLA_BROADCAST`).
+    pub broadcast: Vec<u8>,
+}
+
+impl Link {
+    /// Linux's loopback device: `lo`, index 1, MTU 65536, all-zero
+    /// addresses, flags `UP|LOOPBACK|RUNNING|LOWER_UP` and operational
+    /// state `UNKNOWN` (`drivers/net/loopback.c`).
+    pub fn loopback() -> Self {
+        Self {
+            index: 1,
+            name: "lo".to_owned(),
+            hw_type: ARPHRD_LOOPBACK as u16,
+            flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP,
+            mtu: 65536,
+            min_mtu: 0,
+            max_mtu: 0,
+            txqlen: 1000,
+            operstate: IF_OPER_UNKNOWN as u8,
+            address: vec![0; 6],
+            broadcast: vec![0; 6],
+        }
+    }
+
+    /// An Ethernet device with carrier (`ether_setup` defaults): flags
+    /// `UP|BROADCAST|RUNNING|MULTICAST|LOWER_UP`, operational state `UP`,
+    /// MTU 1500 (68 to 65535), queue length 1000 and broadcast address
+    /// `ff:ff:ff:ff:ff:ff`.
+    pub fn ethernet(index: u32, name: &str, mac: [u8; 6]) -> Self {
+        Self {
+            index,
+            name: name.to_owned(),
+            hw_type: ARPHRD_ETHER as u16,
+            flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
+            mtu: 1500,
+            min_mtu: 68,
+            max_mtu: 65535,
+            txqlen: 1000,
+            operstate: IF_OPER_UP as u8,
+            address: mac.to_vec(),
+            broadcast: vec![0xff; 6],
+        }
+    }
+
+    fn carrier(&self) -> bool {
+        self.flags & IFF_LOWER_UP != 0
+    }
+}
+
+/// One interface address as `RTM_NEWADDR` describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    /// Index of the link that holds the address (`ifa_index`).
+    pub index: u32,
+    /// The address (`IFA_ADDRESS` and, for IPv4, `IFA_LOCAL`).
+    pub address: IpAddr,
+    /// Prefix length (`ifa_prefixlen`).
+    pub prefix_len: u8,
+    /// `RT_SCOPE_*` value (`ifa_scope`).
+    pub scope: u8,
+    /// `IFA_F_*` flags (`IFA_FLAGS`; the low eight bits also in
+    /// `ifa_flags`).
+    pub flags: u32,
+    /// IPv4 broadcast address (`IFA_BROADCAST`).
+    pub broadcast: Option<Ipv4Addr>,
+    /// IPv4 label (`IFA_LABEL`); `None` uses the link's name. Linux sends no
+    /// label with IPv6 addresses.
+    pub label: Option<String>,
+    /// `IFAPROT_*` origin (`IFA_PROTO`), sent when not zero.
+    pub proto: u8,
+    /// Preferred lifetime in seconds (`ifa_prefered`).
+    pub preferred_lft: u32,
+    /// Valid lifetime in seconds (`ifa_valid`).
+    pub valid_lft: u32,
+    /// Creation time in hundredths of a second since boot (`cstamp`).
+    pub created: u32,
+    /// Last update time in hundredths of a second since boot (`tstamp`).
+    pub updated: u32,
+}
+
+impl Address {
+    /// A permanent address (`IFA_F_PERMANENT`, infinite lifetimes) with no
+    /// broadcast address or label override.
+    pub fn permanent(index: u32, address: IpAddr, prefix_len: u8, scope: u8) -> Self {
+        Self {
+            index,
+            address,
+            prefix_len,
+            scope,
+            flags: IFA_F_PERMANENT,
+            broadcast: None,
+            label: None,
+            proto: 0,
+            preferred_lft: INFINITY_LIFE_TIME,
+            valid_lft: INFINITY_LIFE_TIME,
+            created: 0,
+            updated: 0,
+        }
+    }
+
+    fn family(&self) -> u8 {
+        family_of(self.address)
+    }
+}
+
+/// One route as `RTM_NEWROUTE` describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// Destination (`RTA_DST`, sent when `dst_len` is not zero). Its family
+    /// is the route's family.
+    pub dst: IpAddr,
+    /// Destination prefix length (`rtm_dst_len`).
+    pub dst_len: u8,
+    /// Next hop (`RTA_GATEWAY`).
+    pub gateway: Option<IpAddr>,
+    /// Preferred source address (`RTA_PREFSRC`).
+    pub prefsrc: Option<IpAddr>,
+    /// Output interface index (`RTA_OIF`), 0 for none.
+    pub oif: u32,
+    /// Routing table (`RTA_TABLE`; `rtm_table` holds `RT_TABLE_COMPAT` for
+    /// tables above 255).
+    pub table: u32,
+    /// `RTPROT_*` origin (`rtm_protocol`).
+    pub protocol: u8,
+    /// `RT_SCOPE_*` value (`rtm_scope`).
+    pub scope: u8,
+    /// `RTN_*` route type (`rtm_type`).
+    pub kind: u8,
+    /// Metric (`RTA_PRIORITY`; Linux sends it for IPv4 only when not zero
+    /// and always for IPv6).
+    pub priority: u32,
+}
+
+impl Route {
+    fn family(&self) -> u8 {
+        family_of(self.dst)
+    }
+}
+
+/// The interfaces, addresses and routes the guest sees.
+///
+/// Dumps list links in vector order, then addresses by family (IPv4 first)
+/// in vector order, then routes by family in vector order; the default model
+/// keeps Linux's order (by index, and for routes the main table before the
+/// local one, each by destination).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteModel {
+    pub links: Vec<Link>,
+    pub addresses: Vec<Address>,
+    pub routes: Vec<Route>,
+}
+
+/// IPv4 configuration of the uplink interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Config {
+    pub address: Ipv4Addr,
+    pub prefix_len: u8,
+    pub gateway: Option<Ipv4Addr>,
+}
+
+/// IPv6 configuration of the uplink interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6Config {
+    pub address: Ipv6Addr,
+    pub prefix_len: u8,
+    pub gateway: Option<Ipv6Addr>,
+}
+
+/// The virtual interface that stands for the host's network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UplinkConfig {
+    pub name: String,
+    pub mac: [u8; 6],
+    pub mtu: u32,
+    pub ipv4: Option<Ipv4Config>,
+    pub ipv6: Option<Ipv6Config>,
+}
+
+impl RouteModel {
+    /// `lo` (index 1, `127.0.0.1/8`, `::1/128`) and the uplink (index 2,
+    /// normally `eth0`) with its addresses, plus the routes Linux creates for
+    /// them: in the main table the uplink's subnet (`proto kernel scope
+    /// link`) and default route (`proto boot`), and in the local table the
+    /// local and broadcast routes of each IPv4 address and the local route
+    /// of each IPv6 address.
+    pub fn default_model(uplink: &UplinkConfig) -> Self {
+        const LO: u32 = 1;
+        const UPLINK: u32 = 2;
+        let lo4 = Ipv4Addr::LOCALHOST;
+        let mut eth = Link::ethernet(UPLINK, &uplink.name, uplink.mac);
+        eth.mtu = uplink.mtu;
+        let mut m = Self {
+            links: vec![Link::loopback(), eth],
+            ..Self::default()
+        };
+
+        m.addresses
+            .push(Address::permanent(LO, lo4.into(), 8, RT_SCOPE_HOST as u8));
+        if let Some(v4) = uplink.ipv4 {
+            let mut a = Address::permanent(
+                UPLINK,
+                v4.address.into(),
+                v4.prefix_len,
+                RT_SCOPE_UNIVERSE as u8,
+            );
+            a.broadcast = ipv4_broadcast(v4.address, v4.prefix_len);
+            m.addresses.push(a);
+        }
+        let mut lo6 = Address::permanent(LO, Ipv6Addr::LOCALHOST.into(), 128, RT_SCOPE_HOST as u8);
+        lo6.proto = IFAPROT_KERNEL_LO as u8;
+        m.addresses.push(lo6);
+        if let Some(v6) = uplink.ipv6 {
+            m.addresses.push(Address::permanent(
+                UPLINK,
+                v6.address.into(),
+                v6.prefix_len,
+                RT_SCOPE_UNIVERSE as u8,
+            ));
+        }
+
+        let route = |dst: IpAddr, dst_len, table, protocol, scope, kind, oif| Route {
+            dst,
+            dst_len,
+            gateway: None,
+            prefsrc: None,
+            oif,
+            table,
+            protocol,
+            scope,
+            kind,
+            priority: 0,
+        };
+        let kernel = RTPROT_KERNEL as u8;
+        let (unicast, local, broadcast) = (RTN_UNICAST as u8, RTN_LOCAL as u8, RTN_BROADCAST as u8);
+        let (universe, link, host) = (
+            RT_SCOPE_UNIVERSE as u8,
+            RT_SCOPE_LINK as u8,
+            RT_SCOPE_HOST as u8,
+        );
+
+        // IPv4, main table.
+        if let Some(v4) = uplink.ipv4 {
+            if let Some(gw) = v4.gateway {
+                let mut r = route(
+                    Ipv4Addr::UNSPECIFIED.into(),
+                    0,
+                    RT_TABLE_MAIN,
+                    RTPROT_BOOT as u8,
+                    universe,
+                    unicast,
+                    UPLINK,
+                );
+                r.gateway = Some(gw.into());
+                m.routes.push(r);
+            }
+            let mut r = route(
+                ipv4_network(v4.address, v4.prefix_len).into(),
+                v4.prefix_len,
+                RT_TABLE_MAIN,
+                kernel,
+                link,
+                unicast,
+                UPLINK,
+            );
+            r.prefsrc = Some(v4.address.into());
+            m.routes.push(r);
+        }
+        // IPv4, local table.
+        let mut v4_local = vec![
+            (Ipv4Addr::new(127, 0, 0, 0), 8, local, host, LO, lo4),
+            (lo4, 32, local, host, LO, lo4),
+            (
+                Ipv4Addr::new(127, 255, 255, 255),
+                32,
+                broadcast,
+                link,
+                LO,
+                lo4,
+            ),
+        ];
+        if let Some(v4) = uplink.ipv4 {
+            v4_local.push((v4.address, 32, local, host, UPLINK, v4.address));
+            if let Some(b) = ipv4_broadcast(v4.address, v4.prefix_len) {
+                v4_local.push((b, 32, broadcast, link, UPLINK, v4.address));
+            }
+        }
+        for (dst, len, kind, scope, oif, src) in v4_local {
+            let mut r = route(dst.into(), len, RT_TABLE_LOCAL, kernel, scope, kind, oif);
+            r.prefsrc = Some(src.into());
+            m.routes.push(r);
+        }
+        // IPv6: main table, then local table.
+        if let Some(v6) = uplink.ipv6 {
+            if let Some(gw) = v6.gateway {
+                let mut r = route(
+                    Ipv6Addr::UNSPECIFIED.into(),
+                    0,
+                    RT_TABLE_MAIN,
+                    RTPROT_BOOT as u8,
+                    universe,
+                    unicast,
+                    UPLINK,
+                );
+                r.gateway = Some(gw.into());
+                r.priority = 1024;
+                m.routes.push(r);
+            }
+            let mut r = route(
+                ipv6_network(v6.address, v6.prefix_len).into(),
+                v6.prefix_len,
+                RT_TABLE_MAIN,
+                kernel,
+                universe,
+                unicast,
+                UPLINK,
+            );
+            r.priority = 256;
+            m.routes.push(r);
+        }
+        m.routes.push(route(
+            Ipv6Addr::LOCALHOST.into(),
+            128,
+            RT_TABLE_LOCAL,
+            kernel,
+            universe,
+            local,
+            LO,
+        ));
+        if let Some(v6) = uplink.ipv6 {
+            m.routes.push(route(
+                v6.address.into(),
+                128,
+                RT_TABLE_LOCAL,
+                kernel,
+                universe,
+                local,
+                UPLINK,
+            ));
+        }
+        m
+    }
+
+    fn link(&self, index: u32) -> Option<&Link> {
+        self.links.iter().find(|l| l.index == index)
+    }
+}
+
+fn family_of(addr: IpAddr) -> u8 {
+    match addr {
+        IpAddr::V4(_) => AF_INET as u8,
+        IpAddr::V6(_) => AF_INET6 as u8,
+    }
+}
+
+fn ipv4_network(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(prefix_len.min(32)))
+        .unwrap_or(0);
+    Ipv4Addr::from(u32::from(addr) & mask)
+}
+
+/// Subnet broadcast address, which Linux's `ip addr add … brd +` and DHCP
+/// clients set; /31 and /32 networks have none.
+fn ipv4_broadcast(addr: Ipv4Addr, prefix_len: u8) -> Option<Ipv4Addr> {
+    if prefix_len >= 31 {
+        return None;
+    }
+    let host = u32::MAX >> prefix_len;
+    Some(Ipv4Addr::from(u32::from(addr) | host))
+}
+
+fn ipv6_network(addr: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
+    let mask = u128::MAX
+        .checked_shl(128 - u32::from(prefix_len.min(128)))
+        .unwrap_or(0);
+    Ipv6Addr::from(u128::from(addr) & mask)
+}
+
+fn ip_octets(addr: IpAddr) -> Vec<u8> {
+    match addr {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    }
+}
+
+// ---- Message encoding ----------------------------------------------------
+
+fn put_nlmsghdr(buf: &mut Vec<u8>, h: &nlmsghdr) {
+    buf.extend_from_slice(&h.nlmsg_len.to_ne_bytes());
+    buf.extend_from_slice(&h.nlmsg_type.to_ne_bytes());
+    buf.extend_from_slice(&h.nlmsg_flags.to_ne_bytes());
+    buf.extend_from_slice(&h.nlmsg_seq.to_ne_bytes());
+    buf.extend_from_slice(&h.nlmsg_pid.to_ne_bytes());
+}
+
+fn read_nlmsghdr(b: &[u8]) -> Option<nlmsghdr> {
+    let b = b.get(..NLMSG_HDRLEN)?;
+    Some(nlmsghdr {
+        nlmsg_len: u32::from_ne_bytes(b[0..4].try_into().ok()?),
+        nlmsg_type: u16::from_ne_bytes(b[4..6].try_into().ok()?),
+        nlmsg_flags: u16::from_ne_bytes(b[6..8].try_into().ok()?),
+        nlmsg_seq: u32::from_ne_bytes(b[8..12].try_into().ok()?),
+        nlmsg_pid: u32::from_ne_bytes(b[12..16].try_into().ok()?),
+    })
+}
+
+/// Builds one netlink message: header, fixed family header, attributes.
+struct MsgBuilder {
+    buf: Vec<u8>,
+}
+
+impl MsgBuilder {
+    fn new(ty: u32, flags: u32, seq: u32, pid: u32) -> Self {
+        let mut buf = Vec::with_capacity(256);
+        put_nlmsghdr(
+            &mut buf,
+            &nlmsghdr {
+                nlmsg_len: 0,
+                nlmsg_type: ty as u16,
+                nlmsg_flags: flags as u16,
+                nlmsg_seq: seq,
+                nlmsg_pid: pid,
+            },
+        );
+        Self { buf }
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+        self.buf.resize(nlmsg_align(self.buf.len()), 0);
+    }
+
+    fn attr(&mut self, ty: u32, data: &[u8]) {
+        let hdr = rtattr {
+            rta_len: (RTA_HDRLEN + data.len()) as u16,
+            rta_type: ty as u16,
+        };
+        self.buf.extend_from_slice(&hdr.rta_len.to_ne_bytes());
+        self.buf.extend_from_slice(&hdr.rta_type.to_ne_bytes());
+        self.buf.extend_from_slice(data);
+        self.buf.resize(rta_align(self.buf.len()), 0);
+    }
+
+    fn attr_u8(&mut self, ty: u32, v: u8) {
+        self.attr(ty, &[v]);
+    }
+
+    fn attr_u32(&mut self, ty: u32, v: u32) {
+        self.attr(ty, &v.to_ne_bytes());
+    }
+
+    fn attr_str(&mut self, ty: u32, s: &str) {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        self.attr(ty, &v);
+    }
+
+    fn attr_ip(&mut self, ty: u32, addr: IpAddr) {
+        self.attr(ty, &ip_octets(addr));
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let len = self.buf.len() as u32;
+        self.buf[0..4].copy_from_slice(&len.to_ne_bytes());
+        self.buf
+    }
+}
+
+fn ifinfomsg_bytes(m: &ifinfomsg) -> Vec<u8> {
+    let mut b = Vec::with_capacity(size_of::<ifinfomsg>());
+    b.push(m.ifi_family);
+    b.push(m.__ifi_pad);
+    b.extend_from_slice(&m.ifi_type.to_ne_bytes());
+    b.extend_from_slice(&m.ifi_index.to_ne_bytes());
+    b.extend_from_slice(&m.ifi_flags.to_ne_bytes());
+    b.extend_from_slice(&m.ifi_change.to_ne_bytes());
+    b
+}
+
+fn ifaddrmsg_bytes(m: &ifaddrmsg) -> Vec<u8> {
+    let mut b = vec![m.ifa_family, m.ifa_prefixlen, m.ifa_flags, m.ifa_scope];
+    b.extend_from_slice(&m.ifa_index.to_ne_bytes());
+    b
+}
+
+fn rtmsg_bytes(m: &rtmsg) -> Vec<u8> {
+    let mut b = vec![
+        m.rtm_family,
+        m.rtm_dst_len,
+        m.rtm_src_len,
+        m.rtm_tos,
+        m.rtm_table,
+        m.rtm_protocol,
+        m.rtm_scope,
+        m.rtm_type,
+    ];
+    b.extend_from_slice(&m.rtm_flags.to_ne_bytes());
+    b
+}
+
+fn ifa_cacheinfo_bytes(c: &ifa_cacheinfo) -> Vec<u8> {
+    [c.ifa_prefered, c.ifa_valid, c.cstamp, c.tstamp]
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect()
+}
+
+/// `RTM_NEWLINK`/`RTM_DELLINK` for `link`, with the subset of Linux's
+/// attributes the model knows, in Linux's order (`rtnl_fill_ifinfo`).
+/// Statistics are zero.
+fn link_msg(link: &Link, ty: u32, flags: u32, seq: u32, pid: u32, change: u32) -> Vec<u8> {
+    let mut m = MsgBuilder::new(ty, flags, seq, pid);
+    m.bytes(&ifinfomsg_bytes(&ifinfomsg {
+        ifi_family: AF_UNSPEC as u8,
+        __ifi_pad: 0,
+        ifi_type: link.hw_type,
+        ifi_index: link.index as i32,
+        ifi_flags: link.flags,
+        ifi_change: change,
+    }));
+    m.attr_str(IFLA_IFNAME, &link.name);
+    m.attr_u32(IFLA_TXQLEN, link.txqlen);
+    m.attr_u8(IFLA_OPERSTATE, link.operstate);
+    m.attr_u8(IFLA_LINKMODE, IF_LINK_MODE_DEFAULT as u8);
+    m.attr_u32(IFLA_MTU, link.mtu);
+    m.attr_u32(IFLA_MIN_MTU, link.min_mtu);
+    m.attr_u32(IFLA_MAX_MTU, link.max_mtu);
+    m.attr_u32(IFLA_GROUP, 0);
+    m.attr_u32(IFLA_PROMISCUITY, 0);
+    m.attr_u32(IFLA_NUM_TX_QUEUES, 1);
+    m.attr_u32(IFLA_NUM_RX_QUEUES, 1);
+    m.attr_u8(IFLA_CARRIER, u8::from(link.carrier()));
+    m.attr_u32(IFLA_CARRIER_CHANGES, 0);
+    m.attr_u8(IFLA_PROTO_DOWN, 0);
+    if !link.address.is_empty() {
+        m.attr(IFLA_ADDRESS, &link.address);
+        m.attr(IFLA_BROADCAST, &link.broadcast);
+    }
+    m.attr(IFLA_STATS64, &[0; size_of::<rtnl_link_stats64>()]);
+    m.attr(IFLA_STATS, &[0; size_of::<rtnl_link_stats>()]);
+    m.attr_str(IFLA_QDISC, "noqueue");
+    m.finish()
+}
+
+/// `RTM_NEWADDR`/`RTM_DELADDR` in Linux's attribute order:
+/// `inet_fill_ifaddr` for IPv4, `inet6_fill_ifaddr` for IPv6.
+fn addr_msg(a: &Address, link_name: &str, ty: u32, flags: u32, seq: u32, pid: u32) -> Vec<u8> {
+    let mut m = MsgBuilder::new(ty, flags, seq, pid);
+    m.bytes(&ifaddrmsg_bytes(&ifaddrmsg {
+        ifa_family: a.family(),
+        ifa_prefixlen: a.prefix_len,
+        ifa_flags: a.flags as u8,
+        ifa_scope: a.scope,
+        ifa_index: a.index,
+    }));
+    let cache = ifa_cacheinfo_bytes(&ifa_cacheinfo {
+        ifa_prefered: a.preferred_lft,
+        ifa_valid: a.valid_lft,
+        cstamp: a.created,
+        tstamp: a.updated,
+    });
+    match a.address {
+        IpAddr::V4(_) => {
+            m.attr_ip(IFA_ADDRESS, a.address);
+            m.attr_ip(IFA_LOCAL, a.address);
+            if let Some(b) = a.broadcast {
+                m.attr_ip(IFA_BROADCAST, b.into());
+            }
+            m.attr_str(IFA_LABEL, a.label.as_deref().unwrap_or(link_name));
+            m.attr_u32(IFA_FLAGS, a.flags);
+            if a.proto != 0 {
+                m.attr_u8(IFA_PROTO, a.proto);
+            }
+            m.attr(IFA_CACHEINFO, &cache);
+        }
+        IpAddr::V6(_) => {
+            m.attr_ip(IFA_ADDRESS, a.address);
+            m.attr(IFA_CACHEINFO, &cache);
+            m.attr_u32(IFA_FLAGS, a.flags);
+            if a.proto != 0 {
+                m.attr_u8(IFA_PROTO, a.proto);
+            }
+        }
+    }
+    m.finish()
+}
+
+/// `RTM_NEWROUTE`/`RTM_DELROUTE` in Linux's attribute order:
+/// `fib_dump_info` for IPv4, `rt6_fill_node` for IPv6.
+fn route_msg(r: &Route, ty: u32, flags: u32, seq: u32, pid: u32) -> Vec<u8> {
+    let mut m = MsgBuilder::new(ty, flags, seq, pid);
+    m.bytes(&rtmsg_bytes(&rtmsg {
+        rtm_family: r.family(),
+        rtm_dst_len: r.dst_len,
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: if r.table < 256 {
+            r.table as u8
+        } else {
+            RT_TABLE_COMPAT as u8
+        },
+        rtm_protocol: r.protocol,
+        rtm_scope: r.scope,
+        rtm_type: r.kind,
+        rtm_flags: 0,
+    }));
+    m.attr_u32(RTA_TABLE, r.table);
+    if r.dst_len != 0 {
+        m.attr_ip(RTA_DST, r.dst);
+    }
+    let v6 = r.dst.is_ipv6();
+    if v6 {
+        if let Some(src) = r.prefsrc {
+            m.attr_ip(RTA_PREFSRC, src);
+        }
+        m.attr_u32(RTA_PRIORITY, r.priority);
+    } else {
+        if r.priority != 0 {
+            m.attr_u32(RTA_PRIORITY, r.priority);
+        }
+        if let Some(src) = r.prefsrc {
+            m.attr_ip(RTA_PREFSRC, src);
+        }
+    }
+    if let Some(gw) = r.gateway {
+        m.attr_ip(RTA_GATEWAY, gw);
+    }
+    if r.oif != 0 {
+        m.attr_u32(RTA_OIF, r.oif);
+    }
+    if v6 {
+        let ci = rta_cacheinfo {
+            rta_clntref: 0,
+            rta_lastuse: 0,
+            rta_expires: 0,
+            rta_error: 0,
+            rta_used: 0,
+            rta_id: 0,
+            rta_ts: 0,
+            rta_tsage: 0,
+        };
+        let bytes: Vec<u8> = [
+            ci.rta_clntref,
+            ci.rta_lastuse,
+            ci.rta_expires as u32,
+            ci.rta_error,
+            ci.rta_used,
+            ci.rta_id,
+            ci.rta_ts,
+            ci.rta_tsage,
+        ]
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
+        m.attr(RTA_CACHEINFO, &bytes);
+        // ICMPV6_ROUTER_PREF_MEDIUM.
+        m.attr_u8(RTA_PREF, 0);
+    }
+    m.finish()
+}
+
+/// `NLMSG_DONE` with error 0, as `netlink_dump_done` builds it.
+fn done_msg(seq: u32, pid: u32) -> Vec<u8> {
+    let mut m = MsgBuilder::new(NLMSG_DONE, NLM_F_MULTI, seq, pid);
+    m.bytes(&0i32.to_ne_bytes());
+    m.finish()
+}
+
+/// `NLMSG_ERROR` for `request` (a whole message), as `netlink_ack` builds
+/// it: an acknowledgement (`err == 0`) carries `NLM_F_CAPPED` and only the
+/// request header; an error echoes the whole request.
+fn error_msg(request: &[u8], req: &nlmsghdr, pid: u32, err: i64) -> Vec<u8> {
+    let capped = err == 0;
+    let mut m = MsgBuilder::new(
+        NLMSG_ERROR,
+        if capped { NLM_F_CAPPED } else { 0 },
+        req.nlmsg_seq,
+        pid,
+    );
+    let e = nlmsgerr {
+        error: -(err as i32),
+        msg: *req,
+    };
+    m.buf.extend_from_slice(&e.error.to_ne_bytes());
+    put_nlmsghdr(&mut m.buf, &e.msg);
+    if !capped {
+        m.bytes(&request[NLMSG_HDRLEN..]);
+    }
+    m.finish()
+}
+
+/// Iterates the attributes of `buf` as `nla_parse` does in liberal mode:
+/// stops at the first malformed attribute and ignores trailing bytes.
+fn attrs(buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    let mut off = 0;
+    std::iter::from_fn(move || {
+        let hdr = buf.get(off..off + RTA_HDRLEN)?;
+        let len = usize::from(u16::from_ne_bytes([hdr[0], hdr[1]]));
+        let ty = u16::from_ne_bytes([hdr[2], hdr[3]]);
+        if len < RTA_HDRLEN || off + len > buf.len() {
+            return None;
+        }
+        let data = &buf[off + RTA_HDRLEN..off + len];
+        off += rta_align(len);
+        // The type field's top bits are NLA_F_NESTED/NLA_F_NET_BYTEORDER.
+        Some((ty & 0x3fff, data))
+    })
+}
+
+fn c_str(data: &[u8]) -> &[u8] {
+    data.split(|&b| b == 0).next().unwrap_or(data)
+}
+
+// ---- Protocol handler ----------------------------------------------------
+
+enum Reply {
+    /// Nothing besides an acknowledgement when `NLM_F_ACK` is set.
+    None,
+    /// One message, then an acknowledgement when `NLM_F_ACK` is set.
+    Single(Vec<u8>),
+    /// A complete dump; no acknowledgement follows.
+    Dump(Vec<Vec<u8>>),
+}
+
+/// `NETLINK_ROUTE` handler that answers from a [`RouteModel`] and multicasts
+/// its changes. See the module documentation for the behaviour.
+pub struct RouteNetlink {
+    model: Mutex<RouteModel>,
+    hub: Weak<NetlinkHub>,
+    dump_size: usize,
+}
+
+impl RouteNetlink {
+    /// Creates the handler and registers it on `hub` for `NETLINK_ROUTE`.
+    pub fn register(hub: &Arc<NetlinkHub>, model: RouteModel) -> Arc<Self> {
+        Self::register_with_dump_size(hub, model, DEFAULT_DUMP_SIZE)
+    }
+
+    /// Like [`register`](Self::register), packing dump replies into
+    /// datagrams of at most `dump_size` bytes (a message longer than that
+    /// goes alone in its datagram).
+    pub fn register_with_dump_size(
+        hub: &Arc<NetlinkHub>,
+        model: RouteModel,
+        dump_size: usize,
+    ) -> Arc<Self> {
+        let handler = Arc::new(Self {
+            model: Mutex::new(model),
+            hub: Arc::downgrade(hub),
+            dump_size,
+        });
+        hub.register_protocol(
+            NETLINK_ROUTE,
+            Arc::clone(&handler) as Arc<dyn NetlinkProtocol>,
+        );
+        handler
+    }
+
+    /// Returns a copy of the current model.
+    pub fn model(&self) -> RouteModel {
+        self.model.lock().unwrap().clone()
+    }
+
+    /// Changes the model with `f` and multicasts the differences to
+    /// subscribed sockets, in the order Linux sends them: `RTM_NEWLINK` for
+    /// new and changed links (`ifi_change` holds the changed flags, or all
+    /// ones for a new link), `RTM_DELADDR` and `RTM_DELROUTE` for what went
+    /// away, `RTM_DELLINK` for removed links, then `RTM_NEWADDR` and
+    /// `RTM_NEWROUTE` for new and changed entries. Links are matched by
+    /// index, addresses by link index and address, routes by value.
+    pub fn update(&self, f: impl FnOnce(&mut RouteModel)) {
+        let notes = {
+            let mut model = self.model.lock().unwrap();
+            let old = model.clone();
+            f(&mut model);
+            diff(&old, &model)
+        };
+        let Some(hub) = self.hub.upgrade() else {
+            return;
+        };
+        for (group, msg) in notes {
+            hub.broadcast(NETLINK_ROUTE, group, &msg, 0, KERNEL_UCRED);
+        }
+    }
+
+    /// Sets or clears the carrier of link `index`, as the host's network
+    /// coming up or going down would: `IFF_RUNNING` and `IFF_LOWER_UP`
+    /// follow it, and the operational state becomes `UP` or `DOWN`. The link
+    /// stays administratively up. Returns `false` when no such link exists.
+    pub fn set_carrier(&self, index: u32, on: bool) -> bool {
+        let mut found = false;
+        self.update(|m| {
+            if let Some(l) = m.links.iter_mut().find(|l| l.index == index) {
+                found = true;
+                if on {
+                    l.flags |= IFF_RUNNING | IFF_LOWER_UP;
+                    l.operstate = IF_OPER_UP as u8;
+                } else {
+                    l.flags &= !(IFF_RUNNING | IFF_LOWER_UP);
+                    l.operstate = IF_OPER_DOWN as u8;
+                }
+            }
+        });
+        found
+    }
+
+    fn pack_dump(&self, msgs: Vec<Vec<u8>>, done: Vec<u8>, done_alone: bool) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        for msg in msgs {
+            if !cur.is_empty() && cur.len() + msg.len() > self.dump_size {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.extend_from_slice(&msg);
+        }
+        if done_alone || cur.len() + done.len() > self.dump_size {
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            out.push(done);
+        } else {
+            cur.extend_from_slice(&done);
+            out.push(cur);
+        }
+        out
+    }
+
+    fn dump(&self, model: &RouteModel, ty: u32, family: u8, req: &nlmsghdr, pid: u32) -> Reply {
+        let seq = req.nlmsg_seq;
+        let wants = |f: u8| !(family == AF_INET as u8 || family == AF_INET6 as u8) || family == f;
+        let (msgs, done_alone): (Vec<Vec<u8>>, bool) = match ty {
+            RTM_GETLINK => (
+                model
+                    .links
+                    .iter()
+                    .map(|l| link_msg(l, RTM_NEWLINK, NLM_F_MULTI, seq, pid, 0))
+                    .collect(),
+                true,
+            ),
+            RTM_GETADDR => {
+                let mut msgs = Vec::new();
+                for fam in [AF_INET as u8, AF_INET6 as u8] {
+                    if !wants(fam) {
+                        continue;
+                    }
+                    for a in model.addresses.iter().filter(|a| a.family() == fam) {
+                        let name = model.link(a.index).map_or("", |l| l.name.as_str());
+                        msgs.push(addr_msg(a, name, RTM_NEWADDR, NLM_F_MULTI, seq, pid));
+                    }
+                }
+                // Linux 6.10 and later append NLMSG_DONE to the last IPv6
+                // address datagram but keep it apart after IPv4 dumps
+                // (RTNL_FLAG_DUMP_SPLIT_NLM_DONE on inet_dump_ifaddr).
+                (msgs, family != AF_INET6 as u8)
+            }
+            RTM_GETROUTE => {
+                let mut msgs = Vec::new();
+                for fam in [AF_INET as u8, AF_INET6 as u8] {
+                    if !wants(fam) {
+                        continue;
+                    }
+                    for r in model.routes.iter().filter(|r| r.family() == fam) {
+                        msgs.push(route_msg(r, RTM_NEWROUTE, NLM_F_MULTI, seq, pid));
+                    }
+                }
+                (msgs, true)
+            }
+            // Tables the model does not hold (neighbours, rules, …) are
+            // empty: the dump is only NLMSG_DONE.
+            _ => (Vec::new(), true),
+        };
+        Reply::Dump(self.pack_dump(msgs, done_msg(seq, pid), done_alone))
+    }
+
+    /// Single `RTM_GETLINK` (`rtnl_getlink`).
+    fn get_link(model: &RouteModel, body: &[u8], req: &nlmsghdr, pid: u32) -> Result<Reply, i64> {
+        if body.len() < size_of::<ifinfomsg>() {
+            return Err(EINVAL);
+        }
+        let index = i32::from_ne_bytes(body[4..8].try_into().unwrap());
+        let link = if index > 0 {
+            model.link(index as u32)
+        } else {
+            let name = attrs(&body[size_of::<ifinfomsg>()..])
+                .find(|&(ty, _)| u32::from(ty) == IFLA_IFNAME || u32::from(ty) == IFLA_ALT_IFNAME)
+                .map(|(_, data)| c_str(data))
+                .ok_or(EINVAL)?;
+            model.links.iter().find(|l| l.name.as_bytes() == name)
+        };
+        let link = link.ok_or(ENODEV)?;
+        Ok(Reply::Single(link_msg(
+            link,
+            RTM_NEWLINK,
+            0,
+            req.nlmsg_seq,
+            pid,
+            0,
+        )))
+    }
+
+    /// Single `AF_INET6` `RTM_GETADDR` (`inet6_rtm_getaddr`).
+    fn get_addr6(model: &RouteModel, body: &[u8], req: &nlmsghdr, pid: u32) -> Result<Reply, i64> {
+        if body.len() < size_of::<ifaddrmsg>() {
+            return Err(EINVAL);
+        }
+        let index = u32::from_ne_bytes(body[4..8].try_into().unwrap());
+        let mut want = None;
+        for (ty, data) in attrs(&body[size_of::<ifaddrmsg>()..]) {
+            let ty = u32::from(ty);
+            if (ty == IFA_ADDRESS || (ty == IFA_LOCAL && want.is_none()))
+                && let Ok(octets) = <[u8; 16]>::try_from(data)
+            {
+                want = Some(IpAddr::V6(Ipv6Addr::from(octets)));
+            }
+        }
+        let want = want.ok_or(EINVAL)?;
+        let a = model
+            .addresses
+            .iter()
+            .find(|a| a.address == want && (index == 0 || a.index == index))
+            .ok_or(EADDRNOTAVAIL)?;
+        let name = model.link(a.index).map_or("", |l| l.name.as_str());
+        Ok(Reply::Single(addr_msg(
+            a,
+            name,
+            RTM_NEWADDR,
+            0,
+            req.nlmsg_seq,
+            pid,
+        )))
+    }
+
+    /// One request (`rtnetlink_rcv_msg`).
+    fn dispatch(&self, req: &nlmsghdr, body: &[u8], pid: u32) -> Result<Reply, i64> {
+        let ty = u32::from(req.nlmsg_type);
+        if ty > RTM_MAX {
+            return Err(EOPNOTSUPP);
+        }
+        // Every message carries at least an rtgenmsg; shorter ones are
+        // ignored.
+        if body.len() < size_of::<rtgenmsg>() {
+            return Ok(Reply::None);
+        }
+        let family = body[0];
+        let kind = (ty - RTM_BASE) & 3;
+        if kind != 2 {
+            return Err(EPERM);
+        }
+        let model = self.model.lock().unwrap();
+        let flags = u32::from(req.nlmsg_flags);
+        // Either bit of NLM_F_DUMP (NLM_F_ROOT, NLM_F_MATCH) starts a dump.
+        if flags & NLM_F_DUMP != 0 {
+            return Ok(self.dump(&model, ty, family, req, pid));
+        }
+        match ty {
+            RTM_GETLINK => Self::get_link(&model, body, req, pid),
+            RTM_GETADDR if family == AF_INET6 as u8 => Self::get_addr6(&model, body, req, pid),
+            // Route lookups (inet_rtm_getroute) are not modelled.
+            _ => Err(EOPNOTSUPP),
+        }
+    }
+}
+
+impl NetlinkProtocol for RouteNetlink {
+    /// Processes every message in the datagram as `netlink_rcv_skb` does:
+    /// stops at a truncated header, skips messages without `NLM_F_REQUEST`
+    /// and control messages, and stops after a dump request, whose reply
+    /// Linux builds in place of the rest of the datagram.
+    fn handle_unicast(&self, sender_pid: u32, payload: &[u8]) -> Result<Vec<Vec<u8>>, i64> {
+        let mut out = Vec::new();
+        let mut off = 0;
+        while let Some(req) = read_nlmsghdr(&payload[off..]) {
+            let len = req.nlmsg_len as usize;
+            if len < NLMSG_HDRLEN || len > payload.len() - off {
+                break;
+            }
+            let msg = &payload[off..off + len];
+            let flags = u32::from(req.nlmsg_flags);
+            let result = if flags & NLM_F_REQUEST == 0 || u32::from(req.nlmsg_type) < NLMSG_MIN_TYPE
+            {
+                Ok(Reply::None)
+            } else {
+                self.dispatch(&req, &msg[NLMSG_HDRLEN..], sender_pid)
+            };
+            match result {
+                Ok(Reply::Dump(dgrams)) => {
+                    out.extend(dgrams);
+                    break;
+                }
+                Ok(reply) => {
+                    if let Reply::Single(m) = reply {
+                        out.push(m);
+                    }
+                    if flags & NLM_F_ACK != 0 {
+                        out.push(error_msg(msg, &req, sender_pid, 0));
+                    }
+                }
+                Err(e) => out.push(error_msg(msg, &req, sender_pid, e)),
+            }
+            off += nlmsg_align(len).min(payload.len() - off);
+        }
+        Ok(out)
+    }
+}
+
+/// Notifications for the change from `old` to `new`, as (group, message).
+fn diff(old: &RouteModel, new: &RouteModel) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let addr_group = |a: &Address| {
+        if a.address.is_ipv4() {
+            RTNLGRP_IPV4_IFADDR
+        } else {
+            RTNLGRP_IPV6_IFADDR
+        }
+    };
+    let route_group = |r: &Route| {
+        if r.dst.is_ipv4() {
+            RTNLGRP_IPV4_ROUTE
+        } else {
+            RTNLGRP_IPV6_ROUTE
+        }
+    };
+    let same_addr = |a: &Address, b: &Address| a.index == b.index && a.address == b.address;
+
+    for l in &new.links {
+        let change = match old.link(l.index) {
+            Some(o) if o == l => continue,
+            Some(o) => o.flags ^ l.flags,
+            None => u32::MAX,
+        };
+        out.push((RTNLGRP_LINK, link_msg(l, RTM_NEWLINK, 0, 0, 0, change)));
+    }
+    for a in &old.addresses {
+        if !new.addresses.iter().any(|b| same_addr(a, b)) {
+            let name = old.link(a.index).map_or("", |l| l.name.as_str());
+            out.push((addr_group(a), addr_msg(a, name, RTM_DELADDR, 0, 0, 0)));
+        }
+    }
+    for r in &old.routes {
+        if !new.routes.contains(r) {
+            out.push((route_group(r), route_msg(r, RTM_DELROUTE, 0, 0, 0)));
+        }
+    }
+    for l in &old.links {
+        if new.link(l.index).is_none() {
+            out.push((RTNLGRP_LINK, link_msg(l, RTM_DELLINK, 0, 0, 0, u32::MAX)));
+        }
+    }
+    for a in &new.addresses {
+        if !old.addresses.contains(a) {
+            let name = new.link(a.index).map_or("", |l| l.name.as_str());
+            out.push((addr_group(a), addr_msg(a, name, RTM_NEWADDR, 0, 0, 0)));
+        }
+    }
+    for r in &new.routes {
+        if !old.routes.contains(r) {
+            out.push((route_group(r), route_msg(r, RTM_NEWROUTE, 0, 0, 0)));
+        }
+    }
+    out
+}
