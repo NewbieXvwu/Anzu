@@ -247,6 +247,9 @@ def constants(uapi):
     poll = (uapi / "linux/eventpoll.h").read_text()
     names += re.findall(r"^#define (EPOLL\w+) .*__poll_t", poll, re.M)
     names.append("TFD_IOC_SET_TICKS")
+    # asm-generic/ioctls.h uses _IOR/_IOW with termios2 or integer payloads.
+    # bindgen's macro allowlist alone cannot export these expressions.
+    names += ["TCGETS2", "TCSETS2", "TCSETSW2", "TCSETSF2", "TIOCGPTN", "TIOCSPTLCK"]
     # ashmem's ioctl numbers are enum initializers built with _IO*.
     ashmem = (uapi / "linux/ashmem.h").read_text()
     names += re.findall(r"\b(ASHMEM_\w+)\s*=\s*_IO[WR]*\(", ashmem)
