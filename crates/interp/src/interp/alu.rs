@@ -135,8 +135,40 @@ impl Aarch64Interp {
                 };
                 self.write_x(rd, mask_sf(r, sf));
             }
-            // ADDG/SUBG (MTE) and the CSSC min/max immediates.
-            0b011 => return Step::Illegal,
+            // ADDG/SUBG (MTE) and Min/max (immediate) (FEAT_CSSC).
+            0b011 => {
+                // Min/max (immediate): op(30)=0, S(29)=0, bit22=1, bits 21:20=00,
+                // opc(19:18): 00 SMAX, 01 UMAX, 10 SMIN, 11 UMIN; imm8 in 17:10.
+                if (instr >> 29) & 3 != 0 || (instr >> 22) & 1 != 1 || (instr >> 20) & 3 != 0 {
+                    return Step::Illegal; // ADDG/SUBG (MTE) or unallocated
+                }
+                let a = self.read_x(rn);
+                let imm8 = (instr >> 10) & 0xff;
+                let r = match ((instr >> 18) & 3, sf) {
+                    (0b00, true) => {
+                        let b = sign_extend(u64::from(imm8), 8);
+                        (a as i64).max(b) as u64
+                    }
+                    (0b00, false) => {
+                        let b = sign_extend(u64::from(imm8), 8) as i32;
+                        u64::from((a as i32).max(b) as u32)
+                    }
+                    (0b01, true) => a.max(u64::from(imm8)),
+                    (0b01, false) => u64::from((a as u32).max(imm8)),
+                    (0b10, true) => {
+                        let b = sign_extend(u64::from(imm8), 8);
+                        (a as i64).min(b) as u64
+                    }
+                    (0b10, false) => {
+                        let b = sign_extend(u64::from(imm8), 8) as i32;
+                        u64::from((a as i32).min(b) as u32)
+                    }
+                    (0b11, true) => a.min(u64::from(imm8)),
+                    (0b11, false) => u64::from((a as u32).min(imm8)),
+                    _ => unreachable!(),
+                };
+                self.write_x(rd, mask_sf(r, sf));
+            }
             // EXTR (ROR immediate alias).
             _ => {
                 let n = (instr >> 22) & 1;
@@ -301,8 +333,30 @@ impl Aarch64Interp {
                 let opcode = (instr >> 10) & 0x3f;
                 if (instr >> 30) & 1 == 1 {
                     // Data-processing (1 source).
+                    if rm == 1 {
+                        // FEAT_PAuth 1-source instructions (`sf=1, opcode2=00001`):
+                        // PAC*/AUT* are identity with keys disabled; XPACI/XPACD
+                        // strip PAC bits regardless of key enable state.
+                        if !sf {
+                            return Step::Illegal;
+                        }
+                        match opcode {
+                            // PACIA/PACIB/PACDA/PACDB/AUTIA/AUTIB/AUTDA/AUTDB Xd, Xn|SP
+                            0b000000..=0b000111 => return Step::Next,
+                            // PACIZA/PACIZB/PACDZA/PACDZB/AUTIZA/AUTIZB/AUTDZA/AUTDZB Xd
+                            0b001000..=0b001111 if rn == 31 => return Step::Next,
+                            // XPACI / XPACD Xd
+                            0b010000 | 0b010001 if rn == 31 => {
+                                let data = opcode == 0b010001;
+                                let v = super::strip_pac(self.read_x(rd), data);
+                                self.write_x(rd, v);
+                                return Step::Next;
+                            }
+                            _ => return Step::Illegal,
+                        }
+                    }
                     if rm != 0 {
-                        return Step::Illegal; // opcode2: PAuth
+                        return Step::Illegal;
                     }
                     let width = if sf { 64 } else { 32 };
                     let x = mask_sf(self.read_x(rn), sf);
@@ -314,6 +368,24 @@ impl Aarch64Interp {
                         0b000011 if sf => x.swap_bytes(),
                         0b000100 => u64::from(x.leading_zeros() - (64 - width)),
                         0b000101 => u64::from(cls(x, width)),
+                        // FEAT_CSSC: CTZ, CNT, ABS.
+                        0b000110 => u64::from(if sf {
+                            x.trailing_zeros()
+                        } else {
+                            (x as u32).trailing_zeros()
+                        }),
+                        0b000111 => u64::from(if sf {
+                            x.count_ones()
+                        } else {
+                            (x as u32).count_ones()
+                        }),
+                        0b001000 => {
+                            if sf {
+                                (x as i64).wrapping_abs() as u64
+                            } else {
+                                u64::from((x as i32).wrapping_abs() as u32)
+                            }
+                        }
                         _ => return Step::Illegal,
                     };
                     self.write_x(rd, r);
@@ -326,6 +398,10 @@ impl Aarch64Interp {
                         0b000010 => udiv(a, b, sf),
                         0b000011 => sdiv(a, b, sf),
                         0b001000..=0b001011 => shift_reg(a, opcode & 3, (b % width) as u32, sf),
+                        // PACGA Xd, Xn, Xm|SP (sf=1, opcode=001100): keys are
+                        // unadvertised; write 0 (preserving the architectural
+                        // zero low 32 bits).
+                        0b001100 if sf => 0,
                         0b010000..=0b010111 => {
                             // CRC32{B,H,W,X} / CRC32C{B,H,W,X}: only the X
                             // form takes sf=1.
@@ -339,6 +415,35 @@ impl Aarch64Interp {
                                 0xEDB8_8320
                             };
                             u64::from(super::crypto::crc32(a as u32, b, 1 << sz, poly))
+                        }
+                        // FEAT_CSSC: SMAX, UMAX, SMIN, UMIN (register).
+                        0b011000 => {
+                            if sf {
+                                (a as i64).max(b as i64) as u64
+                            } else {
+                                u64::from((a as i32).max(b as i32) as u32)
+                            }
+                        }
+                        0b011001 => {
+                            if sf {
+                                a.max(b)
+                            } else {
+                                u64::from((a as u32).max(b as u32))
+                            }
+                        }
+                        0b011010 => {
+                            if sf {
+                                (a as i64).min(b as i64) as u64
+                            } else {
+                                u64::from((a as i32).min(b as i32) as u32)
+                            }
+                        }
+                        0b011011 => {
+                            if sf {
+                                a.min(b)
+                            } else {
+                                u64::from((a as u32).min(b as u32))
+                            }
                         }
                         _ => return Step::Illegal,
                     };
