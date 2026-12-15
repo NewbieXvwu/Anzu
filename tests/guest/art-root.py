@@ -24,8 +24,17 @@ APEXES = [
 
 
 def needed(path):
-    out = subprocess.run(["readelf", "-dW", path], capture_output=True, text=True).stdout
-    return re.findall(r"\(NEEDED\).*\[(.*)\]", out)
+    scanner = os.environ.get("READELF") or "readelf"
+    try:
+        result = subprocess.run([scanner, "-dW", path], capture_output=True,
+                                text=True, errors="replace", env=dict(os.environ, LC_ALL="C"))
+    except OSError as exc:
+        sys.exit(f"{scanner} -dW failed for {path}: {exc}")
+    if result.returncode:
+        detail = result.stderr.strip()
+        sys.exit(f"{scanner} -dW failed for {path} (exit {result.returncode})"
+                 + (f": {detail}" if detail else ""))
+    return re.findall(r"\(NEEDED\).*\[(.*)\]", result.stdout)
 
 
 def is_elf(path):
@@ -37,6 +46,8 @@ def main():
     src, out = sys.argv[1], sys.argv[2]
     for apex in APEXES:
         dst = os.path.join(out, "apex", apex)
+        # Images can omit optional APEXes. A file selected for scanning,
+        # in contrast, must be readable before its dependency list is used.
         if not os.path.isdir(os.path.join(src, "apex", apex)):
             print(f"not in the image: {apex}", file=sys.stderr)
             continue

@@ -44,6 +44,14 @@ copy() {
         esac
     done
 }
+# Check the scanner separately: POSIX pipelines report only sed's status.
+scan() {
+    LC_ALL=C "$readelf" "$1" "$src/$file" || {
+        status=$?
+        printf '%s %s failed for %s (exit %s)\n' "$readelf" "$1" "$src/$file" "$status" >&2
+        return "$status"
+    }
+}
 todo="$programs"
 # binderndk loads libbinder_ndk with dlopen.
 for lib in ld-android libc libdl libdl_android libm libbinder_ndk; do
@@ -58,9 +66,11 @@ while [ -n "$todo" ]; do
     case "$seen" in *" $p "*) continue ;; esac
     seen="$seen$p "
     copy "$p"
-    interp=$("$readelf" -lW "$src/$file" 2>/dev/null | sed -n 's/.*interpreter: \(.*\)\]/\1/p')
+    headers=$(scan -lW)
+    interp=$(printf '%s\n' "$headers" | sed -n 's/.*interpreter: \(.*\)\]/\1/p')
     [ -z "$interp" ] || todo="$todo ${interp#/}"
-    for n in $("$readelf" -dW "$src/$file" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+    dynamic=$(scan -dW)
+    for n in $(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
         if [ -e "$src/system/lib64/$n" ] || [ -L "$src/system/lib64/$n" ]; then
             todo="$todo system/lib64/$n"
         else
