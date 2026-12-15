@@ -17,6 +17,12 @@ pselect6 on a pipe with a mask: ok
 pselect6 keeps readiness that comes with a signal: ok
 ppoll without descriptors: ok
 pselect6 without descriptors: ok
+pselect6 reports a hangup in the read set: ok
+ppoll(POLLPRI) reports only the hangup: ok
+pselect6 waits out a write-only hangup: ok
+pselect6 waits out an exception-only hangup: ok
+pselect6 waits out an exception-only pipe with data: ok
+pselect6 exception-only hangup interrupted by a signal: ok
 pipe read: ok
 eventfd read: ok
 timerfd read: ok
@@ -41,6 +47,12 @@ pselect6 on a pipe with a mask: ok
 pselect6 keeps readiness that comes with a signal: ok
 ppoll without descriptors: ok
 pselect6 without descriptors: ok
+pselect6 reports a hangup in the read set: ok
+ppoll(POLLPRI) reports only the hangup: ok
+pselect6 waits out a write-only hangup: ok
+pselect6 waits out an exception-only hangup: ok
+pselect6 waits out an exception-only pipe with data: ok
+pselect6 exception-only hangup interrupted by a signal: ok
 pipe read: ok
 eventfd read: ok
 timerfd read: ok

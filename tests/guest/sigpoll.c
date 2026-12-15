@@ -104,6 +104,15 @@ static void stop(pthread_t sender) {
     pthread_join(sender, NULL);
 }
 
+// Ends the program after two seconds unless the test stops it, so a wait
+// that never returns cannot hang the run.
+static void *watchdog(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2000 && !finished; i++) usleep(1000);
+    if (!finished) _exit(124);
+    return NULL;
+}
+
 static void check(const char *name, int ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
     fflush(stdout);
@@ -327,6 +336,123 @@ static void test_sleep(enum call c) {
     check(name, ok);
 }
 
+// A 50 ms pselect6 with fd in one set only (set: 1 write, 2 except) that
+// has nothing to report: it must wait out the timeout and return 0 with
+// the set cleared. The watchdog bounds a call that never returns; the
+// thread CPU bound catches a wait that spins on a persistent host
+// readiness no requested set reports.
+static void expect_wait_timeout(int fd, int set, const char *name) {
+    fd_set s;
+    FD_ZERO(&s);
+    FD_SET(fd, &s);
+    struct timespec ts = {0, 50 * 1000000L};
+    finished = 0;
+    pthread_t dog;
+    if (pthread_create(&dog, NULL, watchdog, NULL)) abort();
+    int64_t before = now_ns(), cpu = cpu_ns();
+    long rv = syscall(SYS_pselect6, fd + 1, NULL, set == 1 ? &s : NULL, set == 2 ? &s : NULL,
+                      &ts, NULL);
+    int err = errno;
+    int64_t elapsed = now_ns() - before;
+    cpu = cpu_ns() - cpu;
+    stop(dog);
+    int ok = rv == 0 && elapsed >= 50000000 && elapsed < 250000000 && cpu < 25000000
+             && !FD_ISSET(fd, &s);
+    if (!ok) fprintf(stderr, "%s: returned %ld (errno %d) after %lld ms, %lld ms of CPU, set %d\n",
+                     name, rv, err, (long long)(elapsed / 1000000), (long long)(cpu / 1000000),
+                     FD_ISSET(fd, &s));
+    check(name, ok);
+}
+
+// A pipe reader whose writer is closed reports POLLHUP: poll(POLLPRI, 0)
+// returns revents 0x10, but only the read set reports a hangup (fs/select.c:
+// POLLIN_SET has POLLHUP; POLLOUT_SET and POLLEX_SET do not). An
+// exception-only pselect6 on it has nothing to report: it must wait out
+// its timeout and return 0 with the set cleared, not finish at once on the
+// hangup.
+static void test_hangup(void) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK)) abort();
+    close(fds[1]);
+
+    // The read set reports the hangup, and the exception set in the same
+    // call reports nothing: one bit set, in the read set only.
+    fd_set r, ex;
+    FD_ZERO(&r);
+    FD_ZERO(&ex);
+    FD_SET(fds[0], &r);
+    FD_SET(fds[0], &ex);
+    struct timespec zero = {0, 0};
+    long rv = syscall(SYS_pselect6, fds[0] + 1, &r, NULL, &ex, &zero, NULL);
+    int ok = rv == 1 && FD_ISSET(fds[0], &r) && !FD_ISSET(fds[0], &ex);
+    if (!ok) fprintf(stderr, "pselect6 hangup: returned %ld, read set %d, except set %d\n", rv,
+                     FD_ISSET(fds[0], &r), FD_ISSET(fds[0], &ex));
+    check("pselect6 reports a hangup in the read set", ok);
+
+    // Linux's poll(POLLPRI, 0) on the same reader reports revents 0x10
+    // (POLLHUP) and no POLLPRI. Darwin's poll echoes POLLPRI for a readable
+    // pipe, so ppoll must drop it and still report the hangup.
+    struct pollfd pri = {.fd = fds[0], .events = POLLPRI, .revents = 0};
+    rv = syscall(SYS_ppoll, &pri, 1, &zero, NULL, 0);
+    ok = rv == 1 && pri.revents == POLLHUP;
+    if (!ok) fprintf(stderr, "ppoll(POLLPRI) hangup: returned %ld, revents 0x%x\n", rv, pri.revents);
+    check("ppoll(POLLPRI) reports only the hangup", ok);
+
+    // Only the read set reports a hangup, so a write-only and an
+    // exception-only pselect6 have nothing to report: each waits out its
+    // 50 ms timeout and returns 0 with the set cleared.
+    expect_wait_timeout(fds[0], 1, "pselect6 waits out a write-only hangup");
+    expect_wait_timeout(fds[0], 2, "pselect6 waits out an exception-only hangup");
+    close(fds[0]);
+
+    // The same with a pipe that has data: the host's poll echoes POLLPRI
+    // for a readable pipe, which is no exception the guest asked for. The
+    // wait must still run to its timeout, and the CPU bound must show it
+    // did not spin on the readiness.
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK)) abort();
+    if (write(fds[1], "x", 1) != 1) abort();
+    expect_wait_timeout(fds[0], 2, "pselect6 waits out an exception-only pipe with data");
+    close(fds[0]);
+    close(fds[1]);
+}
+
+// The exception-only hangup wait with SIGUSR1 due during it. As with the
+// other waits, a mask that alone lets SIGUSR1 through makes the signal
+// arrive during the call: the hangup must not end the call before it does,
+// so it fails with EINTR, the handler runs under the call's mask (SIGUSR2
+// blocked) and the old mask comes back after it.
+static void test_hangup_interrupt(void) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK)) abort();
+    close(fds[1]);
+    uint64_t old = thread_mask();
+    uint64_t during = USR2;
+    set_mask(old | USR1);
+    int ok = 1, interrupted = 0;
+    for (int i = 0; i < ROUNDS; i++) {
+        fd_set ex;
+        FD_ZERO(&ex);
+        FD_SET(fds[0], &ex);
+        struct timespec ts = {0, 50 * 1000000L};
+        struct {
+            const uint64_t *ss;
+            size_t len;
+        } data = {&during, sizeof during};
+        // Nothing else wakes the wait: a call that misses the signal ends
+        // at the sender's two-second limit.
+        pthread_t sender = start(i, WRITE, -1, 5000);
+        long r = syscall(SYS_pselect6, fds[0] + 1, NULL, NULL, &ex, &ts, &data);
+        int err = errno;
+        uint64_t after = thread_mask();
+        stop(sender);
+        ok &= r == -1 && err == EINTR && hits == 1 && masked && after == (old | USR1);
+        interrupted += r == -1;
+    }
+    set_mask(old);
+    close(fds[0]);
+    check("pselect6 exception-only hangup interrupted by a signal", ok && interrupted);
+}
+
 // A blocking read on an empty pipe or eventfd, or of an unexpired
 // timerfd: EINTR without SA_RESTART, a restart with it.
 enum object { PIPE, EVENTFD, TIMERFD };
@@ -429,6 +555,8 @@ int main(void) {
         }
         test_sleep(PPOLL);
         test_sleep(PSELECT6);
+        test_hangup();
+        test_hangup_interrupt();
         test_read(PIPE, restart);
         test_read(EVENTFD, restart);
         test_read(TIMERFD, restart);
