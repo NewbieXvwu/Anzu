@@ -501,6 +501,12 @@ impl CpuModel {
         &self.regs
     }
 
+    /// Slot values for `__ANZU_DATA` derived from [`Self::regs`].
+    #[must_use]
+    pub const fn slots(&self) -> [u64; anzu_image::slot::COUNT] {
+        sysreg_slots(&self.regs)
+    }
+
     /// Number of CPUs reported to the guest.
     #[must_use]
     pub const fn cpus(&self) -> u32 {
@@ -1372,6 +1378,133 @@ mod tests {
                     regs.get(key),
                     "slot offset {offset} disagreed with SysRegs::get({key:#x})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn slots_match_sysregs_and_hwcaps_across_profiles_and_hosts() {
+        use crate::profile::Profile;
+        use anzu_image::slot;
+
+        let mapping = [
+            (slot::CTR_EL0, SYSREG_CTR_EL0),
+            (slot::MIDR_EL1, SYSREG_MIDR_EL1),
+            (slot::MPIDR_EL1, SYSREG_MPIDR_EL1),
+            (slot::REVIDR_EL1, SYSREG_REVIDR_EL1),
+            (slot::ID_AA64PFR0_EL1, SYSREG_ID_AA64PFR0_EL1),
+            (slot::ID_AA64PFR1_EL1, SYSREG_ID_AA64PFR1_EL1),
+            (slot::ID_AA64PFR2_EL1, SYSREG_ID_AA64PFR2_EL1),
+            (slot::ID_AA64ZFR0_EL1, SYSREG_ID_AA64ZFR0_EL1),
+            (slot::ID_AA64SMFR0_EL1, SYSREG_ID_AA64SMFR0_EL1),
+            (slot::ID_AA64DFR0_EL1, SYSREG_ID_AA64DFR0_EL1),
+            (slot::ID_AA64DFR1_EL1, SYSREG_ID_AA64DFR1_EL1),
+            (slot::ID_AA64ISAR0_EL1, SYSREG_ID_AA64ISAR0_EL1),
+            (slot::ID_AA64ISAR1_EL1, SYSREG_ID_AA64ISAR1_EL1),
+            (slot::ID_AA64ISAR2_EL1, SYSREG_ID_AA64ISAR2_EL1),
+            (slot::ID_AA64MMFR0_EL1, SYSREG_ID_AA64MMFR0_EL1),
+            (slot::ID_AA64MMFR1_EL1, SYSREG_ID_AA64MMFR1_EL1),
+            (slot::ID_AA64MMFR2_EL1, SYSREG_ID_AA64MMFR2_EL1),
+        ];
+
+        let profiles = [
+            Profile::Conservative,
+            Profile::Default,
+            Profile::Aggressive,
+            Profile::parse("conservative +aes").unwrap(),
+            Profile::parse("default -bf16 -i8mm").unwrap(),
+            Profile::parse("aggressive -dotprod").unwrap(),
+        ];
+
+        for (host_name, host) in [("m1", host_m1_vm()), ("m4", host_m4()), ("m5", host_m5())] {
+            for profile in &profiles {
+                let model = CpuModel::from_host_with_profile(host, profile).unwrap();
+                let slots = model.slots();
+                let regs = model.regs();
+                assert_eq!(slots[(slot::SYSCALL_ENTRY / 8) as usize], 0);
+                assert_eq!(slots[(slot::TP_TSD_OFFSET / 8) as usize], 0);
+                for (offset, key) in mapping {
+                    assert_eq!(
+                        Some(slots[(offset / 8) as usize]),
+                        regs.get(key),
+                        "{host_name}/{profile:?}: slot {offset} != SysRegs::get({key:#x})"
+                    );
+                }
+
+                let pfr0 = slots[(slot::ID_AA64PFR0_EL1 / 8) as usize];
+                let pfr1 = slots[(slot::ID_AA64PFR1_EL1 / 8) as usize];
+                let isar0 = slots[(slot::ID_AA64ISAR0_EL1 / 8) as usize];
+                let isar1 = slots[(slot::ID_AA64ISAR1_EL1 / 8) as usize];
+                let isar2 = slots[(slot::ID_AA64ISAR2_EL1 / 8) as usize];
+                let mmfr0 = slots[(slot::ID_AA64MMFR0_EL1 / 8) as usize];
+                let mmfr1 = slots[(slot::ID_AA64MMFR1_EL1 / 8) as usize];
+                let mmfr2 = slots[(slot::ID_AA64MMFR2_EL1 / 8) as usize];
+
+                let h1 = model.hwcap();
+                let h2 = model.hwcap2();
+
+                // ID_AA64PFR0_EL1
+                assert_eq!(sfield(pfr0, 16) >= 0, h1 & HWCAP_FP != 0);
+                assert_eq!(sfield(pfr0, 16) >= 1, h1 & HWCAP_FPHP != 0);
+                assert_eq!(sfield(pfr0, 20) >= 0, h1 & HWCAP_ASIMD != 0);
+                assert_eq!(sfield(pfr0, 20) >= 1, h1 & HWCAP_ASIMDHP != 0);
+                assert_eq!(ufield(pfr0, 48) >= 1, h1 & HWCAP_DIT != 0);
+
+                // ID_AA64ISAR0_EL1
+                assert_eq!(ufield(isar0, 4) >= 1, h1 & HWCAP_AES != 0);
+                assert_eq!(ufield(isar0, 4) >= 2, h1 & HWCAP_PMULL != 0);
+                assert_eq!(ufield(isar0, 8) >= 1, h1 & HWCAP_SHA1 != 0);
+                assert_eq!(ufield(isar0, 12) >= 1, h1 & HWCAP_SHA2 != 0);
+                assert_eq!(ufield(isar0, 12) >= 2, h1 & HWCAP_SHA512 != 0);
+                assert_eq!(ufield(isar0, 16) >= 1, h1 & HWCAP_CRC32 != 0);
+                assert_eq!(ufield(isar0, 20) >= 2, h1 & HWCAP_ATOMICS != 0);
+                assert_eq!(ufield(isar0, 28) >= 1, h1 & HWCAP_ASIMDRDM != 0);
+                assert_eq!(ufield(isar0, 32) >= 1, h1 & HWCAP_SHA3 != 0);
+                assert_eq!(ufield(isar0, 44) >= 1, h1 & HWCAP_ASIMDDP != 0);
+                assert_eq!(ufield(isar0, 48) >= 1, h1 & HWCAP_ASIMDFHM != 0);
+                assert_eq!(ufield(isar0, 52) >= 1, h1 & HWCAP_FLAGM != 0);
+                assert_eq!(ufield(isar0, 52) >= 2, h2 & HWCAP2_FLAGM2 != 0);
+
+                // ID_AA64ISAR1_EL1
+                assert_eq!(ufield(isar1, 0) >= 1, h1 & HWCAP_DCPOP != 0);
+                assert_eq!(ufield(isar1, 0) >= 2, h2 & HWCAP2_DCPODP != 0);
+                assert_eq!(ufield(isar1, 12) >= 1, h1 & HWCAP_JSCVT != 0);
+                assert_eq!(ufield(isar1, 16) >= 1, h1 & HWCAP_FCMA != 0);
+                assert_eq!(ufield(isar1, 20) >= 1, h1 & HWCAP_LRCPC != 0);
+                assert_eq!(ufield(isar1, 20) >= 2, h1 & HWCAP_ILRCPC != 0);
+                assert_eq!(ufield(isar1, 32) >= 1, h2 & HWCAP2_FRINT != 0);
+                assert_eq!(ufield(isar1, 36) >= 1, h1 & HWCAP_SB != 0);
+                assert_eq!(ufield(isar1, 44) >= 1, h2 & HWCAP2_BF16 != 0);
+                assert_eq!(ufield(isar1, 44) >= 2, h2 & HWCAP2_EBF16 != 0);
+                assert_eq!(ufield(isar1, 52) >= 1, h2 & HWCAP2_I8MM != 0);
+
+                // ID_AA64PFR1_EL1, ID_AA64ISAR2_EL1, ID_AA64MMFR0..2_EL1
+                assert_eq!(ufield(pfr1, 4) >= 2, h1 & HWCAP_SSBS != 0);
+                assert_eq!(ufield(isar2, 0) >= 2, h2 & HWCAP2_WFXT != 0);
+                assert_eq!(ufield(isar2, 4) >= 1, h2 & HWCAP2_RPRES != 0);
+                // BC/HBC is ID_AA64ISAR2_EL1[23:20], matching main (#204).
+                assert_eq!(ufield(isar2, 20) >= 1, h2 & HWCAP2_HBC != 0);
+                assert_eq!(ufield(isar2, 52) >= 1, h2 & HWCAP2_CSSC != 0);
+                assert_eq!(ufield(mmfr0, 60) >= 1, h2 & HWCAP2_ECV != 0);
+                assert_eq!(ufield(mmfr1, 44) >= 1, h2 & HWCAP2_AFP != 0);
+                assert_eq!(ufield(mmfr2, 32) >= 1, h1 & HWCAP_USCAT != 0);
+
+                // Bits 47:44 (PCDPHINT) must not advertise HWCAP2_HBC.
+                let mut pcdphint = *regs;
+                pcdphint.id_aa64isar2_el1 = 1 << 44;
+                assert_eq!(derive_hwcaps(&pcdphint).1 & HWCAP2_HBC, 0);
+
+                if *profile == Profile::Conservative {
+                    assert_eq!(pfr0, 0x11);
+                    assert_eq!(isar0, (1 << 16) | (2 << 20));
+                    assert_eq!(isar1, 0);
+                    assert_eq!(isar2, 0);
+                    assert_eq!(pfr1, 0);
+                    assert_eq!(mmfr1, 0);
+                    assert_eq!(mmfr2, 0);
+                    assert_eq!(h1, HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS);
+                    assert_eq!(h2, 0);
+                }
             }
         }
     }
