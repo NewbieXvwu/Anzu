@@ -220,6 +220,11 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         sysctls: &["hw.optional.arm.FEAT_WFxT"],
     },
     ExtensionSpec {
+        name: "ECV",
+        feature: Some(Features::ECV),
+        sysctls: &["hw.optional.arm.FEAT_ECV"],
+    },
+    ExtensionSpec {
         name: "pauth",
         feature: None,
         sysctls: &["hw.optional.arm.FEAT_PAuth"],
@@ -396,6 +401,11 @@ enum Class {
     BranchReg,
     /// `MSR DIT, #imm` / `MRS Xt, DIT` / `MSR DIT, Xt`.
     Dit,
+    /// `MRS Xt, CNTFRQ_EL0/CNTVCT_EL0/CNTVCTSS_EL0`: decoded by the coverage
+    /// check only. The default handler's counter is deterministic and a live
+    /// counter moves between the native and interpreted runs, so no value can
+    /// match; `anzu-runtime`'s `interp` tests compare the host counter.
+    Counter,
     Skip,
 }
 
@@ -452,6 +462,9 @@ fn classify(word: u32) -> (Class, u32) {
                     && (word & 0x1f) != 31 =>
             {
                 (Class::SysAddr, word)
+            }
+            0b110 if matches!(word & 0xFFFF_FFE0, 0xD53B_E000 | 0xD53B_E040 | 0xD53B_E0C0) => {
+                (Class::Counter, word)
             }
             // WFET / WFIT (FEAT_WFxT): safe to run natively (wfet wakes on
             // timer/event; xzr times out immediately).
@@ -1416,8 +1429,21 @@ mod darwin_diff {
         } else {
             None
         };
+        // XPACI/XPACD/XPACLRI of a pointer with bit 55 set strips against the
+        // host kernel's upper-half TCR_EL1 settings, which differ between
+        // Apple chips (TBI1/MTX1 on M5) and are never a Linux user address.
+        let xpac_rd = if word & 0xFFFF_FBE0 == 0xDAC1_43E0 {
+            Some((word & 0x1f) as usize)
+        } else if word == 0xD503_20FF {
+            Some(30)
+        } else {
+            None
+        };
         for i in 0..31 {
             if i as u32 == r || i == 18 {
+                continue;
+            }
+            if xpac_rd == Some(i) && (input.x[i] >> 55) & 1 == 1 {
                 continue;
             }
             if pacga_rd == Some(i) {
@@ -1536,7 +1562,10 @@ mod darwin_diff {
             }
 
             let (class, word) = classify(entry.word);
-            if class == Class::Skip || unpredictable(word) || wild_address(word) {
+            if matches!(class, Class::Skip | Class::Counter)
+                || unpredictable(word)
+                || wild_address(word)
+            {
                 report.skipped += 1;
                 report
                     .by_group
@@ -1686,7 +1715,12 @@ mod darwin_diff {
                 report.cases += 1;
 
                 if sig != 0 {
+                    // Darwin traps WFET/WFIT at EL0 (SIGILL); Linux sets
+                    // SCTLR_EL1.nTWE/nTWI, so they run there, as in the
+                    // interpreter.
+                    let wfxt = word & 0xFFFF_FFC0 == 0xD503_1000;
                     let ok = match sig {
+                        SIGILL if wfxt => exit.is_none(),
                         SIGILL => matches!(exit, Some(Exit::Undefined { .. })),
                         SIGSEGV | SIGBUS => matches!(exit, Some(Exit::Fault { .. })),
                         SIGTRAP => matches!(exit, Some(Exit::Brk { .. })),

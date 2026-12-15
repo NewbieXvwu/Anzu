@@ -22,6 +22,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("--dex2oat", "--out"):
         ap.add_argument(name, required=True)
+    ap.add_argument("--guest", action="store_true",
+                    help="record guest APEX locations and check the CMC oat key")
     args = ap.parse_args()
 
     rootfs = os.environ.get("ANZU_IMAGE_ROOTFS")
@@ -45,13 +47,15 @@ def main():
                ANDROID_ART_ROOT=os.path.join(apex, "com.android.art"),
                ANDROID_I18N_ROOT=os.path.join(apex, "com.android.i18n"),
                ANDROID_TZDATA_ROOT=os.path.join(apex, "com.android.tzdata"))
+    # Read host files but store the exact locations the guest passes to ART.
+    locations = ["/apex/" + jar for jar in BOOT_JARS] if args.guest else jars
     classpath = ":".join(jars)
     command = [args.dex2oat,
                "--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx512m",
                "--runtime-arg", "-Xbootclasspath:" + classpath,
-               "--runtime-arg", "-Xbootclasspath-locations:" + classpath,
+               "--runtime-arg", "-Xbootclasspath-locations:" + ":".join(locations),
                *[f"--dex-file={jar}" for jar in jars],
-               *[f"--dex-location={jar}" for jar in jars],
+               *[f"--dex-location={jar}" for jar in locations],
                "--image=" + os.path.join(isa_dir, "boot.art"),
                "--oat-file=" + os.path.join(isa_dir, "boot.oat"),
                # dex2oat asks for this with --single-image on a host; it matters
@@ -77,6 +81,11 @@ def main():
             print(f"missing {path}")
             return 1
         print(f"{name}: {os.path.getsize(path)} bytes")
+    if args.guest:
+        with open(os.path.join(isa_dir, "boot.oat"), "rb") as oat:
+            if b"concurrent-copying\0false\0" not in oat.read():
+                print("missing concurrent-copying=false in guest boot.oat")
+                return 1
     return 0
 
 

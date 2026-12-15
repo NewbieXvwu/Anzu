@@ -74,7 +74,7 @@ impl Ext4Image {
     /// returning both the resolved [`Node`] and a normalized canonical path
     /// safe to pass to [`ext4_view::Ext4`].
     fn resolve_no_follow(&self, path: &str) -> Result<(Node, String)> {
-        let (parts, trailing_slash) = split_path(path)?;
+        let (parts, requires_directory) = split_path(path)?;
         let mut stack: Vec<&str> = Vec::new();
         let mut cur = Node {
             ino: EXT4_ROOT_INO,
@@ -95,7 +95,7 @@ impl Ext4Image {
             }
         }
 
-        if trailing_slash && cur.file_type != FileType::Directory {
+        if requires_directory && cur.file_type != FileType::Directory {
             return Err(ENOTDIR);
         }
 
