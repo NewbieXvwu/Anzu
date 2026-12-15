@@ -741,3 +741,79 @@ fn prime_export_double_import_and_resource_lifetime_rule() {
         vec![res_id]
     );
 }
+
+#[test]
+fn dumb_ioctls_return_enosys_when_modeset_is_disabled() {
+    let mut file = DrmFile::new(FakeBackend::new().with_features(BackendFeatures {
+        has_modeset: false,
+        ..BackendFeatures::default()
+    }));
+    let mut mem = NoMemory;
+
+    // GET_CAP(DRM_CAP_DUMB_BUFFER) reports EOPNOTSUPP without DRIVER_MODESET.
+    let mut cap = [0u8; 16];
+    put_u64(&mut cap, 0, u64::from(anzu_abi::drm::DRM_CAP_DUMB_BUFFER));
+    assert_eq!(
+        file.ioctl(anzu_abi::drm::DRM_IOCTL_GET_CAP, &mut cap, &mut mem),
+        Err(anzu_abi::errno::EOPNOTSUPP)
+    );
+
+    // MODE_CREATE_DUMB returns ENOSYS before zeroing outputs or validating
+    // dimensions/bpp (Linux v6.12 drivers/gpu/drm/drm_dumb_buffers.c:66).
+    let mut create = [0u8; 32];
+    put_u32(&mut create, 0, 64); // height
+    put_u32(&mut create, 4, 64); // width
+    put_u32(&mut create, 8, 32); // bpp
+    put_u32(&mut create, 16, 0xdead_beef); // sentinel handle
+    put_u32(&mut create, 20, 0x1122_3344); // sentinel pitch
+    put_u64(&mut create, 24, 0x5566_7788_99aa_bbcc); // sentinel size
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut create, &mut mem),
+        Err(ENOSYS)
+    );
+    assert_eq!(get_u32(&create, 16), 0xdead_beef);
+    assert_eq!(get_u32(&create, 20), 0x1122_3344);
+    assert_eq!(get_u64(&create, 24), 0x5566_7788_99aa_bbcc);
+    assert!(file.with_backend(|b| b.created_resources().is_empty()));
+
+    // Invalid dimensions/bpp also hit ENOSYS first when modeset is disabled.
+    let mut bad_create = [0u8; 32];
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut bad_create, &mut mem),
+        Err(ENOSYS)
+    );
+
+    // Create a classic resource on the render-only device, then verify that
+    // MODE_MAP_DUMB and MODE_DESTROY_DUMB return ENOSYS without modifying or
+    // closing the handle.
+    let mut rc = [0u8; 56];
+    put_u32(&mut rc, 0, 2); // target = 2D
+    put_u32(&mut rc, 4, 1); // format
+    put_u32(&mut rc, 12, 16);
+    put_u32(&mut rc, 16, 16);
+    put_u32(&mut rc, 20, 1);
+    put_u32(&mut rc, 24, 1);
+    put_u32(&mut rc, 48, 4096);
+    file.ioctl(DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &mut rc, &mut mem)
+        .unwrap();
+    let handle = get_u32(&rc, 40);
+    assert_eq!(file.gem_handle_count(), 1);
+
+    let mut map = [0u8; 16];
+    put_u32(&mut map, 0, handle);
+    put_u64(&mut map, 8, 0xaaaa_bbbb_cccc_dddd);
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_MODE_MAP_DUMB, &mut map, &mut mem),
+        Err(ENOSYS)
+    );
+    assert_eq!(get_u64(&map, 8), 0xaaaa_bbbb_cccc_dddd);
+
+    let mut destroy = [0u8; 4];
+    put_u32(&mut destroy, 0, handle);
+    assert_eq!(
+        file.ioctl(DRM_IOCTL_MODE_DESTROY_DUMB, &mut destroy, &mut mem),
+        Err(ENOSYS)
+    );
+    assert_eq!(file.gem_handle_count(), 1);
+    assert!(file.gem_object(handle).is_some());
+}
