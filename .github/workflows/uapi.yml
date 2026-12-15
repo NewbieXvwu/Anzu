@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Checks that crates/abi/src/uapi.rs matches what tools/gen-uapi.py generates
-# from the pinned bionic headers.
+# Check both generated outputs against the pinned bionic headers.
 name: uapi
 
 on:
   push:
     branches: [main]
-    paths: ['tools/gen-uapi.py', 'crates/abi/src/uapi.rs', '.github/workflows/uapi.yml']
+    paths: ['tools/gen-uapi.py', 'crates/abi/src/uapi.rs', 'crates/abi/src/drm.rs', '.github/workflows/uapi.yml']
   pull_request:
-    paths: ['tools/gen-uapi.py', 'crates/abi/src/uapi.rs', '.github/workflows/uapi.yml']
+    paths: ['tools/gen-uapi.py', 'crates/abi/src/uapi.rs', 'crates/abi/src/drm.rs', '.github/workflows/uapi.yml']
   workflow_dispatch:
 
 permissions:
@@ -58,7 +57,7 @@ jobs:
           path: work/uapi-cache
           key: uapi-bionic-${{ steps.bionic.outputs.ref }}
 
-      - name: Check crates/abi/src/uapi.rs
+      - name: Check generated uapi.rs and drm.rs
         run: |
           bindgen --version
           rustfmt --version
@@ -67,7 +66,7 @@ jobs:
           status=$?
           set -e
           if [ "$status" -eq 75 ]; then
-            echo "::warning::Could not fetch bionic headers from android.googlesource.com after retries; skipping uapi.rs freshness check."
+            echo "::warning::Could not fetch bionic headers from android.googlesource.com after retries; skipping uapi.rs and drm.rs freshness checks."
             exit 0
           fi
           exit "$status"
