@@ -42,6 +42,9 @@ From the top:
    dispatcher hands control back to native code as soon as a branch target
    reaches a translated address, passing the full `#[repr(C)]` register
    state across the boundary.
+   Aligned 16-byte reads rely on FEAT_LSE2 on Apple Silicon, and the
+   interpreter validates both halves of a failed pair compare-and-swap
+   before returning them.
 
 A build pipeline unpacks a system image, translates it, signs the result and
 packages one app per ROM. An image it has not translated still runs, in the
