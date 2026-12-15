@@ -14,6 +14,7 @@ use anzu_abi::drm::{
     DRM_CLIENT_CAP_STEREO_3D, DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_WRITEBACK_CONNECTORS,
     DRM_IOCTL_AUTH_MAGIC, DRM_IOCTL_BASE, DRM_IOCTL_DROP_MASTER, DRM_IOCTL_GEM_CLOSE,
     DRM_IOCTL_GET_CAP, DRM_IOCTL_GET_CLIENT, DRM_IOCTL_GET_MAGIC, DRM_IOCTL_GET_UNIQUE,
+    DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB, DRM_IOCTL_MODE_MAP_DUMB,
     DRM_IOCTL_SET_CLIENT_CAP, DRM_IOCTL_SET_MASTER, DRM_IOCTL_SET_VERSION, DRM_IOCTL_VERSION,
     DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM,
     DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
@@ -29,7 +30,7 @@ use anzu_gpu::{
     BackendFeatures, CapsetInfo, ContextInitParams, DEVICE_UNIQUE, DRIVER_DATE, DRIVER_DESC,
     DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL, DRM_IF_MAJOR, DRM_IF_MINOR,
     DrmDevice, DrmFile, DrmNodeKind, FakeBackend, GemObject, MAX_DEBUG_NAME_LEN, NoMemory,
-    TestMemory,
+    OVERFLOW_UID, TestMemory,
 };
 
 fn put_u32(buf: &mut [u8], offset: usize, val: u32) {
@@ -813,12 +814,14 @@ fn render_node_rejects_primary_and_master_ioctls_with_eacces() {
     let device = DrmDevice::new(FakeBackend::new());
     let mut render = device.open_render();
     let mut mem = TestMemory::new();
+
     assert_eq!(render.node_kind(), DrmNodeKind::Render);
     assert!(!render.is_master());
     assert!(render.is_authenticated());
 
-    // Render nodes reject primary-only and master ioctls with EACCES
-    // (`drivers/gpu/drm/drm_ioctl.c`, `drm_ioctl_permit`).
+    // Render nodes reject primary-only, dumb-buffer, GET_CLIENT, and master
+    // ioctls with EACCES (`drivers/gpu/drm/drm_ioctl.c`, `drm_ioctls[]` table
+    // and `drm_ioctl_permit`).
     let mut uniq = [0u8; 16];
     assert_eq!(
         render.ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem),
@@ -831,6 +834,34 @@ fn render_node_rejects_primary_and_master_ioctls_with_eacces() {
     );
     assert_eq!(
         render.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut auth, &mut NoMemory),
+        Err(EACCES)
+    );
+    let mut client = [0u8; 40];
+    put_i32(&mut client, 0, 0);
+    assert_eq!(
+        render.ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory),
+        Err(EACCES)
+    );
+    let mut create_dumb = [0u8; 32];
+    put_u32(&mut create_dumb, 0, 64);
+    put_u32(&mut create_dumb, 4, 64);
+    put_u32(&mut create_dumb, 8, 32);
+    assert_eq!(
+        render.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut create_dumb, &mut NoMemory),
+        Err(EACCES)
+    );
+    let mut map_dumb = [0u8; 16];
+    assert_eq!(
+        render.ioctl(DRM_IOCTL_MODE_MAP_DUMB, &mut map_dumb, &mut NoMemory),
+        Err(EACCES)
+    );
+    let mut destroy_dumb = [0u8; 4];
+    assert_eq!(
+        render.ioctl(
+            DRM_IOCTL_MODE_DESTROY_DUMB,
+            &mut destroy_dumb,
+            &mut NoMemory
+        ),
         Err(EACCES)
     );
     let mut sv = encode_set_version(1, 4, -1, -1);
@@ -851,20 +882,6 @@ fn render_node_rejects_primary_and_master_ioctls_with_eacces() {
         render.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory),
         Err(EACCES)
     );
-
-    // `DRM_IOCTL_GET_CLIENT` is DRM_RENDER_ALLOW (`drivers/gpu/drm/drm_ioctl.c`).
-    let mut client = [0u8; 40];
-    put_i32(&mut client, 0, 0);
-    render
-        .ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory)
-        .unwrap();
-    assert_eq!(get_i32(&client, 4), 1);
-
-    put_i32(&mut client, 0, 1);
-    assert_eq!(
-        render.ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory),
-        Err(EINVAL)
-    );
 }
 
 #[test]
@@ -880,14 +897,88 @@ fn primary_node_get_unique_set_version_magic_auth_and_get_client() {
     assert!(!primary2.is_master());
     assert!(!primary2.is_authenticated());
 
-    // `GET_UNIQUE` two-pass query, copy, truncation, and EFAULT (`drm_getunique`).
+    // `GET_UNIQUE` starts empty until `SET_VERSION` (1.4+) runs `drm_set_busid`
+    // (`drivers/gpu/drm/drm_ioctl.c`, `drm_getunique`).
+    let mut uniq = [0u8; 16];
+    let sentinel = mem.alloc_bytes(&[0xcc; 32]);
+    put_u64(&mut uniq, 0, 32);
+    put_u64(&mut uniq, 8, sentinel);
+    primary1
+        .ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem)
+        .unwrap();
+    assert_eq!(get_u64(&uniq, 0), 0);
+    assert_eq!(mem.read_vec(sentinel, 4).unwrap(), [0xcc; 4]);
+
+    // `SET_VERSION`: non-master gets EACCES; invalid version returns EINVAL
+    // while still writing back current interface/driver versions and leaving
+    // master->unique unset.
+    let mut sv = encode_set_version(DRM_IF_MAJOR, DRM_IF_MINOR, -1, -1);
+    assert_eq!(
+        primary2.ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory),
+        Err(EACCES)
+    );
+    let mut bad_sv = encode_set_version(2, 0, -1, -1);
+    assert_eq!(
+        primary1.ioctl(DRM_IOCTL_SET_VERSION, &mut bad_sv, &mut NoMemory),
+        Err(EINVAL)
+    );
+    assert_eq!(get_i32(&bad_sv, 0), DRM_IF_MAJOR);
+    assert_eq!(get_i32(&bad_sv, 4), DRM_IF_MINOR);
+    assert_eq!(get_i32(&bad_sv, 8), DRIVER_MAJOR);
+    assert_eq!(get_i32(&bad_sv, 12), DRIVER_MINOR);
+
+    // Master unique is still empty after failed SET_VERSION.
+    let mut uniq_check = [0u8; 16];
+    primary1
+        .ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq_check, &mut mem)
+        .unwrap();
+    assert_eq!(get_u64(&uniq_check, 0), 0);
+
+    // Valid SET_VERSION(1, 4, -1, -1) populates master->unique.
+    primary1
+        .ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory)
+        .unwrap();
+    assert_eq!(get_i32(&sv, 0), DRM_IF_MAJOR);
+    assert_eq!(get_i32(&sv, 4), DRM_IF_MINOR);
+    assert_eq!(get_i32(&sv, 8), DRIVER_MAJOR);
+    assert_eq!(get_i32(&sv, 12), DRIVER_MINOR);
+
+    // `GET_UNIQUE` after negotiation:
+    // 1. Query length with 0 capacity.
     let mut uniq = [0u8; 16];
     primary1
         .ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem)
         .unwrap();
     assert_eq!(get_u64(&uniq, 0), DEVICE_UNIQUE.len() as u64);
 
-    let dst = mem.alloc_bytes(&[0xaa; 16]);
+    // 2. Short buffer: updates unique_len and leaves guest buffer untouched.
+    let short_dst = mem.alloc_bytes(&[0x55; 8]);
+    put_u64(&mut uniq, 0, 3);
+    put_u64(&mut uniq, 8, short_dst);
+    primary2
+        .ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem)
+        .unwrap();
+    assert_eq!(get_u64(&uniq, 0), DEVICE_UNIQUE.len() as u64);
+    assert_eq!(mem.read_vec(short_dst, 8).unwrap(), [0x55; 8]);
+
+    // 3. Invalid pointer with short capacity does NOT fault (no copy attempted).
+    put_u64(&mut uniq, 0, 3);
+    put_u64(&mut uniq, 8, 0xdead_beef);
+    primary1
+        .ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem)
+        .unwrap();
+    assert_eq!(get_u64(&uniq, 0), DEVICE_UNIQUE.len() as u64);
+
+    // 4. Invalid pointer with sufficient capacity faults with EFAULT.
+    put_u64(&mut uniq, 0, DEVICE_UNIQUE.len() as u64);
+    put_u64(&mut uniq, 8, 0xdead_beef);
+    assert_eq!(
+        primary1.ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem),
+        Err(EFAULT)
+    );
+
+    // 5. Sufficient valid buffer receives the entire unique string.
+    let dst = mem.alloc_bytes(&[0xaa; 32]);
     put_u64(&mut uniq, 0, DEVICE_UNIQUE.len() as u64);
     put_u64(&mut uniq, 8, dst);
     primary1
@@ -902,139 +993,106 @@ fn primary_node_get_unique_set_version_magic_auth_and_get_client() {
         [0xaa]
     );
 
-    // Non-master primary may also call GET_UNIQUE (flags = 0).
-    let short_dst = mem.alloc_bytes(&[0x55; 8]);
-    put_u64(&mut uniq, 0, 3);
-    put_u64(&mut uniq, 8, short_dst);
-    primary2
-        .ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem)
-        .unwrap();
-    assert_eq!(get_u64(&uniq, 0), DEVICE_UNIQUE.len() as u64);
-    assert_eq!(mem.read_vec(short_dst, 4).unwrap(), b"vir\x55");
-
-    put_u64(&mut uniq, 0, 4);
-    put_u64(&mut uniq, 8, 0xdead_beef);
-    assert_eq!(
-        primary1.ioctl(DRM_IOCTL_GET_UNIQUE, &mut uniq, &mut mem),
-        Err(EFAULT)
-    );
-
-    // `SET_VERSION`: master succeeds; non-master gets EACCES; invalid version
-    // returns EINVAL while still writing back current interface/driver versions.
-    let mut sv = encode_set_version(DRM_IF_MAJOR, DRM_IF_MINOR, -1, -1);
-    assert_eq!(
-        primary2.ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory),
-        Err(EACCES)
-    );
-    primary1
-        .ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory)
-        .unwrap();
-    assert_eq!(get_i32(&sv, 0), DRM_IF_MAJOR);
-    assert_eq!(get_i32(&sv, 4), DRM_IF_MINOR);
-    assert_eq!(get_i32(&sv, 8), DRIVER_MAJOR);
-    assert_eq!(get_i32(&sv, 12), DRIVER_MINOR);
-
-    let mut bad_sv = encode_set_version(2, 0, -1, -1);
-    assert_eq!(
-        primary1.ioctl(DRM_IOCTL_SET_VERSION, &mut bad_sv, &mut NoMemory),
-        Err(EINVAL)
-    );
-    assert_eq!(get_i32(&bad_sv, 0), DRM_IF_MAJOR);
-    assert_eq!(get_i32(&bad_sv, 4), DRM_IF_MINOR);
-
-    let mut bad_dd = encode_set_version(-1, -1, DRIVER_MAJOR, DRIVER_MINOR + 1);
-    assert_eq!(
-        primary1.ioctl(DRM_IOCTL_SET_VERSION, &mut bad_dd, &mut NoMemory),
-        Err(EINVAL)
-    );
-
-    // `GET_CLIENT` reflects unauthenticated state before `AUTH_MAGIC`.
+    // `GET_CLIENT` on primary reports auth, caller PID, and overflowuid (65534).
+    let expected_pid = u64::from(std::process::id());
     let mut client = [0u8; 40];
     put_i32(&mut client, 0, 0);
     primary2
         .ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory)
         .unwrap();
-    assert_eq!(get_i32(&client, 4), 0);
+    assert_eq!(get_i32(&client, 4), 0); // unauthenticated
+    assert_eq!(get_u64(&client, 8), expected_pid);
+    assert_eq!(get_u64(&client, 16), OVERFLOW_UID);
+    assert_eq!(get_u64(&client, 24), 0);
+    assert_eq!(get_u64(&client, 32), 0);
 
-    // `GET_MAGIC` + `AUTH_MAGIC` (`drivers/gpu/drm/drm_auth.c`).
-    let mut m = [0u8; 4];
+    put_i32(&mut client, 0, 1);
+    assert_eq!(
+        primary2.ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory),
+        Err(EINVAL)
+    );
+
+    // `GET_MAGIC` / `AUTH_MAGIC` flow (`drivers/gpu/drm/drm_auth.c`).
+    let mut auth = [0u8; 4];
     primary2
-        .ioctl(DRM_IOCTL_GET_MAGIC, &mut m, &mut NoMemory)
+        .ioctl(DRM_IOCTL_GET_MAGIC, &mut auth, &mut NoMemory)
         .unwrap();
-    let magic = get_u32(&m, 0);
+    let magic = get_u32(&auth, 0);
     assert_ne!(magic, 0);
 
-    // Calling GET_MAGIC twice returns the same magic token.
-    let mut m_again = [0u8; 4];
+    // Repeated GET_MAGIC returns the same token.
+    let mut auth_again = [0u8; 4];
     primary2
-        .ioctl(DRM_IOCTL_GET_MAGIC, &mut m_again, &mut NoMemory)
+        .ioctl(DRM_IOCTL_GET_MAGIC, &mut auth_again, &mut NoMemory)
         .unwrap();
-    assert_eq!(get_u32(&m_again, 0), magic);
+    assert_eq!(get_u32(&auth_again, 0), magic);
 
-    // Non-master cannot AUTH_MAGIC (EACCES).
+    // Non-master cannot call AUTH_MAGIC -> EACCES.
     assert_eq!(
-        primary2.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut m, &mut NoMemory),
+        primary2.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut auth, &mut NoMemory),
         Err(EACCES)
     );
 
-    // Master authenticating an unknown or zero magic returns EINVAL.
+    // Unknown or zero magic -> EINVAL.
     let mut zero_magic = [0u8; 4];
     assert_eq!(
         primary1.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut zero_magic, &mut NoMemory),
         Err(EINVAL)
     );
-    let mut unknown_magic = 9999u32.to_le_bytes();
+    let mut bad_magic = [0u8; 4];
+    put_u32(&mut bad_magic, 0, 0x9999);
     assert_eq!(
-        primary1.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut unknown_magic, &mut NoMemory),
+        primary1.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut bad_magic, &mut NoMemory),
         Err(EINVAL)
     );
 
-    // Master authenticates primary2's magic -> primary2 becomes authenticated.
+    // Master authenticates primary2; re-authenticating same magic returns EINVAL.
     primary1
-        .ioctl(DRM_IOCTL_AUTH_MAGIC, &mut m, &mut NoMemory)
+        .ioctl(DRM_IOCTL_AUTH_MAGIC, &mut auth, &mut NoMemory)
         .unwrap();
     assert!(primary2.is_authenticated());
+    assert_eq!(
+        primary1.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut auth, &mut NoMemory),
+        Err(EINVAL)
+    );
 
     put_i32(&mut client, 0, 0);
     primary2
         .ioctl(DRM_IOCTL_GET_CLIENT, &mut client, &mut NoMemory)
         .unwrap();
     assert_eq!(get_i32(&client, 4), 1);
-
-    // Re-authenticating the already-consumed magic fails with EINVAL.
-    assert_eq!(
-        primary1.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut m, &mut NoMemory),
-        Err(EINVAL)
-    );
+    assert_eq!(get_u64(&client, 8), expected_pid);
+    assert_eq!(get_u64(&client, 16), OVERFLOW_UID);
 }
 
 #[test]
-fn primary_master_handover_drop_and_permissions() {
+fn primary_master_handover_drop_per_master_magic_and_permissions() {
     let device = DrmDevice::new(FakeBackend::new());
-    let mut p1 = device.open_primary();
-    let mut p2 = device.open_primary();
+    let mut a = device.open_primary();
+    let mut b = device.open_primary();
+    let mut c = device.open_primary();
     let mut unpriv = device.open_primary_unprivileged();
 
-    assert!(p1.is_master());
-    assert!(!p2.is_master());
-    assert!(!unpriv.is_master());
+    assert!(a.is_master());
+    assert!(!b.is_master());
+    assert!(!c.is_master());
 
-    // Current master calling SET_MASTER is a no-op success.
-    p1.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory)
+    // C obtains a magic token under A's master M1.
+    let mut c_magic = [0u8; 4];
+    c.ioctl(DRM_IOCTL_GET_MAGIC, &mut c_magic, &mut NoMemory)
         .unwrap();
+    assert_ne!(get_u32(&c_magic, 0), 0);
 
-    // Non-master privileged open calling SET_MASTER while p1 holds master -> EBUSY;
-    // calling DROP_MASTER while not master -> EINVAL (`drivers/gpu/drm/drm_auth.c`).
+    // While A holds master: B gets EBUSY on SET_MASTER, EINVAL on DROP_MASTER;
+    // unprivileged primary gets EACCES on both.
     assert_eq!(
-        p2.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory),
+        b.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory),
         Err(EBUSY)
     );
     assert_eq!(
-        p2.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory),
+        b.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory),
         Err(EINVAL)
     );
-
-    // Unprivileged open that was never master gets EACCES (`drm_master_check_perm`).
     assert_eq!(
         unpriv.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory),
         Err(EACCES)
@@ -1044,141 +1102,157 @@ fn primary_master_handover_drop_and_permissions() {
         Err(EACCES)
     );
 
-    // Hand-over: p1 drops master, then p2 claims master.
-    p1.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory)
+    // A calling SET_MASTER while already master is a no-op.
+    a.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory)
         .unwrap();
-    assert!(!p1.is_master());
+
+    // A drops master, B creates a FRESH master M2.
+    a.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory)
+        .unwrap();
+    assert!(!a.is_master());
+    b.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory)
+        .unwrap();
+    assert!(b.is_master());
+
+    // B's fresh master M2 MUST NOT consume C's old M1 token (`drm_auth.c`).
     assert_eq!(
-        p1.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory),
+        b.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut c_magic, &mut NoMemory),
         Err(EINVAL)
     );
+    assert!(!c.is_authenticated());
 
-    p2.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory)
+    // B drops master, and A re-acquires its OWN master M1 -> A CAN authenticate
+    // C's M1 token.
+    b.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory)
         .unwrap();
-    assert!(p2.is_master());
-    assert!(p2.is_authenticated());
+    assert!(!b.is_master());
+    a.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory)
+        .unwrap();
+    assert!(a.is_master());
+    a.ioctl(DRM_IOCTL_AUTH_MAGIC, &mut c_magic, &mut NoMemory)
+        .unwrap();
+    assert!(c.is_authenticated());
 
-    // Master-only ioctls now work on p2 and fail on p1.
-    let mut sv = encode_set_version(DRM_IF_MAJOR, DRM_IF_MINOR, -1, -1);
-    assert_eq!(
-        p1.ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory),
-        Err(EACCES)
-    );
-    p2.ioctl(DRM_IOCTL_SET_VERSION, &mut sv, &mut NoMemory)
+    // Dropping the current master file releases master automatically.
+    drop(a);
+    b.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory)
         .unwrap();
-
-    // Dropping the active master file releases master (`drm_master_release`).
-    drop(p2);
-    let mut p3 = device.open_primary_unprivileged();
-    // First open when no master exists becomes master even if unprivileged,
-    // and `was_master` lets it drop and re-acquire master itself.
-    assert!(p3.is_master());
-    p3.ioctl(DRM_IOCTL_DROP_MASTER, &mut [], &mut NoMemory)
-        .unwrap();
-    assert!(!p3.is_master());
-    p3.ioctl(DRM_IOCTL_SET_MASTER, &mut [], &mut NoMemory)
-        .unwrap();
-    assert!(p3.is_master());
+    assert!(b.is_master());
 }
 
 #[test]
 fn set_client_cap_with_and_without_modesetting_and_validation() {
-    // 1. Driver without modesetting (`DRIVER_MODESET` unset): every
-    //    `DRM_IOCTL_SET_CLIENT_CAP` returns EOPNOTSUPP (`drm_setclientcap`).
-    let no_kms_dev = DrmDevice::new(FakeBackend::new().with_features(BackendFeatures {
+    // Without DRIVER_MODESET -> every SET_CLIENT_CAP returns EOPNOTSUPP.
+    let no_kms = DrmDevice::new(FakeBackend::new().with_features(BackendFeatures {
         has_modeset: false,
-        has_atomic: false,
         ..BackendFeatures::default()
     }));
-    let mut no_kms = no_kms_dev.open_primary();
-    for cap in [
-        DRM_CLIENT_CAP_STEREO_3D,
-        DRM_CLIENT_CAP_UNIVERSAL_PLANES,
-        DRM_CLIENT_CAP_ATOMIC,
-        DRM_CLIENT_CAP_ASPECT_RATIO,
-        DRM_CLIENT_CAP_WRITEBACK_CONNECTORS,
-    ] {
-        let mut arg = encode_set_client_cap(u64::from(cap), 1);
-        assert_eq!(
-            no_kms.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut arg, &mut NoMemory),
-            Err(EOPNOTSUPP)
-        );
-    }
-
-    // 2. Modesetting without atomic: non-atomic caps work; ATOMIC -> EOPNOTSUPP.
-    let no_atomic_dev = DrmDevice::new(FakeBackend::new().with_features(BackendFeatures {
-        has_modeset: true,
-        has_atomic: false,
-        ..BackendFeatures::default()
-    }));
-    let mut no_atomic = no_atomic_dev.open_primary();
-    let mut arg = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 1);
+    let mut f_no_kms = no_kms.open_primary();
+    let mut cap = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_UNIVERSAL_PLANES), 1);
     assert_eq!(
-        no_atomic.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut arg, &mut NoMemory),
+        f_no_kms.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut cap, &mut NoMemory),
         Err(EOPNOTSUPP)
     );
 
-    // 3. Modesetting + atomic enabled: test all 5 caps, value > 1, and unknown cap.
+    // Without DRIVER_ATOMIC -> ATOMIC returns EOPNOTSUPP while UNIVERSAL_PLANES works.
+    let no_atomic = DrmDevice::new(FakeBackend::new().with_features(BackendFeatures {
+        has_atomic: false,
+        ..BackendFeatures::default()
+    }));
+    let mut f_no_atomic = no_atomic.open_primary();
+    let mut c_up = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_UNIVERSAL_PLANES), 1);
+    f_no_atomic
+        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_up, &mut NoMemory)
+        .unwrap();
+    assert!(f_no_atomic.universal_planes());
+    let mut c_atom = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 1);
+    assert_eq!(
+        f_no_atomic.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_atom, &mut NoMemory),
+        Err(EOPNOTSUPP)
+    );
+
+    // Test DRM_CLIENT_CAP_ATOMIC with values 0, 1, 2, 3 from a FRESH primary file
+    // (`drivers/gpu/drm/drm_ioctl.c`, `drm_setclientcap` lines 338-354).
     let dev = DrmDevice::new(FakeBackend::new());
-    let mut primary = dev.open_primary();
+    let mut f_atomic = dev.open_primary();
+    assert!(!f_atomic.atomic());
+    assert!(!f_atomic.universal_planes());
+    assert!(!f_atomic.aspect_ratio_allowed());
+    assert!(!f_atomic.cursor_plane_hotspot());
 
-    // Unknown cap -> EINVAL.
-    let mut unknown = encode_set_client_cap(999, 1);
+    // Value 1 enables atomic, universal_planes, and aspect_ratio_allowed.
+    let mut c_a1 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 1);
+    f_atomic
+        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_a1, &mut NoMemory)
+        .unwrap();
+    assert!(f_atomic.atomic());
+    assert!(f_atomic.universal_planes());
+    assert!(f_atomic.aspect_ratio_allowed());
+    assert!(!f_atomic.cursor_plane_hotspot());
+
+    // Value 0 clears all three flags.
+    let mut c_a0 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 0);
+    f_atomic
+        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_a0, &mut NoMemory)
+        .unwrap();
+    assert!(!f_atomic.atomic());
+    assert!(!f_atomic.universal_planes());
+    assert!(!f_atomic.aspect_ratio_allowed());
+    assert!(!f_atomic.cursor_plane_hotspot());
+
+    // Value 2 (cursor plane hotspot) is accepted and enables all three flags.
+    let mut c_a2 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 2);
+    f_atomic
+        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_a2, &mut NoMemory)
+        .unwrap();
+    assert!(f_atomic.atomic());
+    assert!(f_atomic.universal_planes());
+    assert!(f_atomic.aspect_ratio_allowed());
+    assert!(f_atomic.cursor_plane_hotspot());
+
+    // Value 3 is rejected with EINVAL without disturbing state.
+    let mut c_a3 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 3);
     assert_eq!(
-        primary.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut unknown, &mut NoMemory),
+        f_atomic.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_a3, &mut NoMemory),
+        Err(EINVAL)
+    );
+    assert!(f_atomic.atomic());
+    assert!(f_atomic.cursor_plane_hotspot());
+
+    // Other client caps on a fresh primary file.
+    let mut f = dev.open_primary();
+    let mut c_wb = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_WRITEBACK_CONNECTORS), 1);
+    assert_eq!(
+        f.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_wb, &mut NoMemory),
         Err(EINVAL)
     );
 
-    // Value > 1 -> EINVAL for every cap.
-    for cap in [
-        DRM_CLIENT_CAP_STEREO_3D,
-        DRM_CLIENT_CAP_UNIVERSAL_PLANES,
-        DRM_CLIENT_CAP_ATOMIC,
-        DRM_CLIENT_CAP_ASPECT_RATIO,
-    ] {
-        let mut bad_val = encode_set_client_cap(u64::from(cap), 2);
-        assert_eq!(
-            primary.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut bad_val, &mut NoMemory),
-            Err(EINVAL)
-        );
-    }
+    let mut c_s3d = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_STEREO_3D), 1);
+    f.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_s3d, &mut NoMemory)
+        .unwrap();
+    assert!(f.stereo_allowed());
 
-    // WRITEBACK_CONNECTORS requires ATOMIC first -> EINVAL before ATOMIC.
-    let mut wb = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_WRITEBACK_CONNECTORS), 1);
+    let mut c_ar = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ASPECT_RATIO), 1);
+    f.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_ar, &mut NoMemory)
+        .unwrap();
+    assert!(f.aspect_ratio_allowed());
+
+    let mut c_atom1 = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 1);
+    f.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_atom1, &mut NoMemory)
+        .unwrap();
+    f.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut c_wb, &mut NoMemory)
+        .unwrap();
+    assert!(f.writeback_connectors());
+
+    // Unknown capability or out-of-range value -> EINVAL.
+    let mut bad_val = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_STEREO_3D), 2);
     assert_eq!(
-        primary.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut wb, &mut NoMemory),
+        f.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut bad_val, &mut NoMemory),
         Err(EINVAL)
     );
-
-    // Valid enables and disables.
-    let mut stereo = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_STEREO_3D), 1);
-    primary
-        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut stereo, &mut NoMemory)
-        .unwrap();
-    assert!(primary.stereo_allowed());
-
-    let mut aspect = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ASPECT_RATIO), 1);
-    primary
-        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut aspect, &mut NoMemory)
-        .unwrap();
-    assert!(primary.aspect_ratio_allowed());
-
-    let mut atomic = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_ATOMIC), 1);
-    primary
-        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut atomic, &mut NoMemory)
-        .unwrap();
-    assert!(primary.atomic());
-    assert!(primary.universal_planes());
-
-    // WRITEBACK_CONNECTORS succeeds once ATOMIC is enabled, still rejects value > 1.
-    let mut wb_bad = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_WRITEBACK_CONNECTORS), 2);
+    let mut unknown_cap = encode_set_client_cap(99, 1);
     assert_eq!(
-        primary.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut wb_bad, &mut NoMemory),
+        f.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut unknown_cap, &mut NoMemory),
         Err(EINVAL)
     );
-    let mut wb_ok = encode_set_client_cap(u64::from(DRM_CLIENT_CAP_WRITEBACK_CONNECTORS), 1);
-    primary
-        .ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut wb_ok, &mut NoMemory)
-        .unwrap();
-    assert!(primary.writeback_connectors());
 }

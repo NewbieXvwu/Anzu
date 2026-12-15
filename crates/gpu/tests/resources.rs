@@ -577,7 +577,9 @@ fn transfers_to_and_from_host_and_error_rules() {
 #[test]
 fn dumb_buffer_create_map_destroy_and_errors() {
     let device = DrmDevice::new(FakeBackend::new());
-    let mut file = device.open();
+    // Dumb-buffer ioctls have zero flags (not DRM_RENDER_ALLOW) in Linux
+    // `drivers/gpu/drm/drm_ioctl.c`, so they succeed on a primary node.
+    let mut file = device.open_primary();
 
     // Valid 100x50x32 dumb buffer: pitch = 400, raw size = 20000, page aligned = 20480.
     let mut dumb = encode_create_dumb(100, 50, 32);

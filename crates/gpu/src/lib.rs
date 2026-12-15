@@ -19,7 +19,7 @@ pub use backend::{
 pub use fake::FakeBackend;
 pub use file::{
     DEVICE_UNIQUE, DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME,
-    DRIVER_PATCHLEVEL, DRM_IF_MAJOR, DRM_IF_MINOR, DrmDevice, DrmFile, DrmNodeKind,
+    DRIVER_PATCHLEVEL, DRM_IF_MAJOR, DRM_IF_MINOR, DrmDevice, DrmFile, DrmNodeKind, OVERFLOW_UID,
 };
 pub use gem::{DmaBuf, GemObject, GemTable, ResourceKind};
 pub use mem::{NoMemory, TestMemory, UserMemory};

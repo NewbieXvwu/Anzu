@@ -95,8 +95,15 @@ pub const DRM_IF_MAJOR: i32 = 1;
 /// DRM interface minor version (`DRM_IF_MINOR` in `drivers/gpu/drm/drm_ioctl.c`).
 pub const DRM_IF_MINOR: i32 = 4;
 
-/// Bus unique identifier returned by `DRM_IOCTL_GET_UNIQUE`.
+/// Default unique bus identifier assigned to a DRM master on `DRM_IOCTL_SET_VERSION`
+/// (1.4+) and reported by `DRM_IOCTL_GET_UNIQUE` (`drivers/gpu/drm/drm_ioctl.c`,
+/// `drm_set_busid` / `drm_getunique`).
 pub const DEVICE_UNIQUE: &str = "virtio:0";
+
+/// Linux `DEFAULT_OVERFLOWUID` (`include/linux/highuid.h`) returned in
+/// `drm_client.uid` by `DRM_IOCTL_GET_CLIENT` (`drivers/gpu/drm/drm_ioctl.c`,
+/// `drm_getclient`).
+pub const OVERFLOW_UID: u64 = 65534;
 
 // DRM ioctl permission bits (`include/drm/drm_ioctl.h`, `drivers/gpu/drm/drm_ioctl.c`).
 const DRM_PERM_NONE: u32 = 0;
@@ -168,6 +175,33 @@ fn page_align(size: u64) -> Option<u64> {
         .map(|n| n & !(PAGE_SIZE - 1))
 }
 
+/// Per-master DRM state (`struct drm_master` in `include/drm/drm_auth.h`).
+///
+/// Each DRM master owns its own `magic_map` (`drivers/gpu/drm/drm_auth.c`) and
+/// `unique` bus-ID string (`drivers/gpu/drm/drm_ioctl.c`, initially empty until
+/// negotiated via `DRM_IOCTL_SET_VERSION`).
+struct DrmMaster {
+    /// Master bus-ID string, empty until `DRM_IOCTL_SET_VERSION` (1.4+).
+    unique: String,
+    /// Next 1-based `drm_magic_t` token (`master->magic_map` in `drm_auth.c`).
+    next_magic: u32,
+    /// Pending `magic -> file_id` mappings scoped to this master.
+    magic_map: BTreeMap<u32, u64>,
+    /// Primary file IDs authenticated against this master.
+    authenticated_files: BTreeSet<u64>,
+}
+
+impl DrmMaster {
+    fn new() -> Self {
+        Self {
+            unique: String::new(),
+            next_magic: 1,
+            magic_map: BTreeMap::new(),
+            authenticated_files: BTreeSet::new(),
+        }
+    }
+}
+
 struct DeviceInner<B: Backend> {
     backend: B,
     /// Active 1-based context IDs, matching `ctx_id_ida` in
@@ -179,16 +213,8 @@ struct DeviceInner<B: Backend> {
     next_mmap_offset: u64,
     /// Next unique 1-based per-open file identifier.
     next_file_id: u64,
-    /// File ID currently holding DRM master, if any (`drm_device.master`).
-    current_master: Option<u64>,
-    /// Primary file IDs that have been authenticated (master or `AUTH_MAGIC`).
-    authenticated_files: BTreeSet<u64>,
-    /// Next 1-based `drm_magic_t` token (`master->magic_map` in `drm_auth.c`).
-    next_magic: u32,
-    /// Pending `magic -> file_id` mappings created by `DRM_IOCTL_GET_MAGIC`.
-    magic_map: BTreeMap<u32, u64>,
-    /// Device unique string returned by `DRM_IOCTL_GET_UNIQUE`.
-    unique: String,
+    /// Currently active DRM master object, if any (`drm_device.master`).
+    active_master: Option<Arc<Mutex<DrmMaster>>>,
 }
 
 impl<B: Backend> DeviceInner<B> {
@@ -266,11 +292,7 @@ impl<B: Backend + 'static> DrmDevice<B> {
                 next_resource_id: 1,
                 next_mmap_offset: 0x1_0000_0000,
                 next_file_id: 1,
-                current_master: None,
-                authenticated_files: BTreeSet::new(),
-                next_magic: 1,
-                magic_map: BTreeMap::new(),
-                unique: DEVICE_UNIQUE.to_owned(),
+                active_master: None,
             })),
         }
     }
@@ -311,7 +333,7 @@ impl<B: Backend + 'static> DrmDevice<B> {
     }
 
     fn open_node_with_privilege(&self, node: DrmNodeKind, is_privileged: bool) -> DrmFile<B> {
-        let (file_id, ctx_id, became_master) = {
+        let (file_id, ctx_id, master, owns_master) = {
             let mut inner = self.inner.lock().unwrap();
             let file_id = inner.next_file_id;
             inner.next_file_id = inner
@@ -323,27 +345,37 @@ impl<B: Backend + 'static> DrmDevice<B> {
             } else {
                 None
             };
-            // `drm_master_open` (`drivers/gpu/drm/drm_auth.c`): the first open
-            // of a primary node when `dev->master == NULL` becomes master.
-            let became_master = if node == DrmNodeKind::Primary && inner.current_master.is_none() {
-                inner.current_master = Some(file_id);
-                inner.authenticated_files.insert(file_id);
-                true
+            // `drm_master_open` (`drivers/gpu/drm/drm_auth.c`): primary opens
+            // bind to the active master if one exists, or create and activate a
+            // fresh master when `dev->master == NULL`.
+            let (master, owns_master) = if node == DrmNodeKind::Primary {
+                if let Some(active) = &inner.active_master {
+                    (Some(Arc::clone(active)), false)
+                } else {
+                    let mut m = DrmMaster::new();
+                    m.authenticated_files.insert(file_id);
+                    let m = Arc::new(Mutex::new(m));
+                    inner.active_master = Some(Arc::clone(&m));
+                    (Some(m), true)
+                }
             } else {
-                false
+                (None, false)
             };
-            (file_id, ctx_id, became_master)
+            (file_id, ctx_id, master, owns_master)
         };
         DrmFile {
             device: Arc::clone(&self.inner),
             file_id,
             node,
             is_privileged,
-            was_master: became_master,
+            master,
+            owns_master,
+            was_master: owns_master,
             magic: 0,
             stereo_allowed: false,
             universal_planes: false,
             atomic: false,
+            cursor_plane_hotspot: false,
             aspect_ratio_allowed: false,
             writeback_connectors: false,
             ctx_id,
@@ -374,11 +406,16 @@ pub struct DrmFile<B: Backend + 'static> {
     file_id: u64,
     node: DrmNodeKind,
     is_privileged: bool,
+    /// Per-file bound master object (`drm_file.master`).
+    master: Option<Arc<Mutex<DrmMaster>>>,
+    /// True if this file created/owns `self.master` (`drm_file.is_master`).
+    owns_master: bool,
     was_master: bool,
     magic: u32,
     stereo_allowed: bool,
     universal_planes: bool,
     atomic: bool,
+    cursor_plane_hotspot: bool,
     aspect_ratio_allowed: bool,
     writeback_connectors: bool,
     ctx_id: Option<u32>,
@@ -398,26 +435,46 @@ impl<B: Backend + 'static> DrmFile<B> {
         self.node
     }
 
-    /// Returns whether this file is currently the active DRM master.
+    /// Returns whether this file currently holds DRM master
+    /// (`drm_is_current_master` in `drivers/gpu/drm/drm_auth.c`).
     pub fn is_master(&self) -> bool {
-        self.node == DrmNodeKind::Primary
-            && self.device.lock().unwrap().current_master == Some(self.file_id)
+        if !self.owns_master {
+            return false;
+        }
+        let Some(mine) = &self.master else {
+            return false;
+        };
+        let inner = self.device.lock().unwrap();
+        inner
+            .active_master
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(mine, active))
     }
 
-    /// Returns whether this file is authenticated (`file_priv->authenticated`
-    /// in `drivers/gpu/drm/drm_file.c`). Render nodes are always considered
-    /// authenticated for `DRM_AUTH` checks; primary nodes are authenticated
-    /// once they become master or their magic is passed to `DRM_IOCTL_AUTH_MAGIC`.
+    /// Returns whether this file is authenticated on its master
+    /// (`file_priv->authenticated` in `drivers/gpu/drm/drm_file.c`). Render
+    /// nodes are always authenticated; primary nodes are authenticated once
+    /// they hold master or their magic is passed to `DRM_IOCTL_AUTH_MAGIC` on
+    /// their bound master.
     pub fn is_authenticated(&self) -> bool {
-        match self.node {
-            DrmNodeKind::Render => true,
-            DrmNodeKind::Primary => self
-                .device
-                .lock()
+        if self.node == DrmNodeKind::Render {
+            return true;
+        }
+        if self.is_master() {
+            return true;
+        }
+        self.master.as_ref().is_some_and(|m| {
+            m.lock()
                 .unwrap()
                 .authenticated_files
-                .contains(&self.file_id),
-        }
+                .contains(&self.file_id)
+        })
+    }
+
+    /// Returns whether `DRM_CLIENT_CAP_ATOMIC` value 2 (cursor plane hotspot)
+    /// is enabled on this file.
+    pub fn cursor_plane_hotspot(&self) -> bool {
+        self.cursor_plane_hotspot
     }
 
     /// Returns whether `DRM_CLIENT_CAP_STEREO_3D` is enabled on this file.
@@ -560,7 +617,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             n if n == ioc_nr(DRM_IOCTL_VERSION) => (DRM_IOCTL_VERSION, DRM_PERM_RENDER_ALLOW),
             n if n == ioc_nr(DRM_IOCTL_GET_UNIQUE) => (DRM_IOCTL_GET_UNIQUE, DRM_PERM_NONE),
             n if n == ioc_nr(DRM_IOCTL_GET_MAGIC) => (DRM_IOCTL_GET_MAGIC, DRM_PERM_NONE),
-            n if n == ioc_nr(DRM_IOCTL_GET_CLIENT) => (DRM_IOCTL_GET_CLIENT, DRM_PERM_RENDER_ALLOW),
+            n if n == ioc_nr(DRM_IOCTL_GET_CLIENT) => (DRM_IOCTL_GET_CLIENT, DRM_PERM_NONE),
             n if n == ioc_nr(DRM_IOCTL_SET_VERSION) => (DRM_IOCTL_SET_VERSION, DRM_PERM_MASTER),
             n if n == ioc_nr(DRM_IOCTL_GEM_CLOSE) => (DRM_IOCTL_GEM_CLOSE, DRM_PERM_RENDER_ALLOW),
             n if n == ioc_nr(DRM_IOCTL_GET_CAP) => (DRM_IOCTL_GET_CAP, DRM_PERM_RENDER_ALLOW),
@@ -575,13 +632,11 @@ impl<B: Backend + 'static> DrmFile<B> {
                 (DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_PERM_RENDER_ALLOW)
             }
             n if n == ioc_nr(DRM_IOCTL_MODE_CREATE_DUMB) => {
-                (DRM_IOCTL_MODE_CREATE_DUMB, DRM_PERM_RENDER_ALLOW)
+                (DRM_IOCTL_MODE_CREATE_DUMB, DRM_PERM_NONE)
             }
-            n if n == ioc_nr(DRM_IOCTL_MODE_MAP_DUMB) => {
-                (DRM_IOCTL_MODE_MAP_DUMB, DRM_PERM_RENDER_ALLOW)
-            }
+            n if n == ioc_nr(DRM_IOCTL_MODE_MAP_DUMB) => (DRM_IOCTL_MODE_MAP_DUMB, DRM_PERM_NONE),
             n if n == ioc_nr(DRM_IOCTL_MODE_DESTROY_DUMB) => {
-                (DRM_IOCTL_MODE_DESTROY_DUMB, DRM_PERM_RENDER_ALLOW)
+                (DRM_IOCTL_MODE_DESTROY_DUMB, DRM_PERM_NONE)
             }
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_MAP => {
                 (DRM_IOCTL_VIRTGPU_MAP, DRM_PERM_RENDER_ALLOW)
@@ -739,25 +794,45 @@ impl<B: Backend + 'static> DrmFile<B> {
     }
 
     /// `DRM_IOCTL_GET_UNIQUE` (`drivers/gpu/drm/drm_ioctl.c`, `drm_getunique`).
+    ///
+    /// Returns the master's bus-ID string (empty until negotiated via
+    /// `DRM_IOCTL_SET_VERSION` 1.4+). Unlike `DRM_IOCTL_VERSION`, `drm_getunique`
+    /// copies ONLY when the caller's buffer can hold the entire string
+    /// (`u->unique_len >= master->unique_len`), leaving short buffers untouched
+    /// and not dereferencing `u->unique` when capacity is insufficient.
     fn ioctl_get_unique(
         &self,
         kbuf: &mut [u8],
         mem: &mut (impl UserMemory + ?Sized),
     ) -> Result<(), i64> {
-        let unique = self.device.lock().unwrap().unique.clone();
-        copy_drm_field(kbuf, 0, 8, &unique, mem)
+        let unique = self
+            .master
+            .as_ref()
+            .map(|m| m.lock().unwrap().unique.clone())
+            .unwrap_or_default();
+        let user_len = read_u64(kbuf, 0);
+        let user_ptr = read_u64(kbuf, 8);
+        let bytes = unique.as_bytes();
+        write_u64(kbuf, 0, bytes.len() as u64);
+        if user_len >= bytes.len() as u64 && !bytes.is_empty() {
+            mem.write(user_ptr, bytes)?;
+        }
+        Ok(())
     }
 
     /// `DRM_IOCTL_GET_MAGIC` (`drivers/gpu/drm/drm_auth.c`, `drm_getmagic`).
+    ///
+    /// Scopes the allocated magic token to `self.master` (`file_priv->master`).
     fn ioctl_get_magic(&mut self, kbuf: &mut [u8]) -> Result<(), i64> {
+        let master = self.master.as_ref().ok_or(EINVAL)?;
         if self.magic == 0 {
-            let mut inner = self.device.lock().unwrap();
-            let magic = inner.next_magic;
-            inner.next_magic = inner
+            let mut m = master.lock().unwrap();
+            let magic = m.next_magic;
+            m.next_magic = m
                 .next_magic
                 .checked_add(1)
                 .expect("DRM magic space exhausted");
-            inner.magic_map.insert(magic, self.file_id);
+            m.magic_map.insert(magic, self.file_id);
             self.magic = magic;
         }
         write_u32(kbuf, 0, self.magic);
@@ -765,38 +840,45 @@ impl<B: Backend + 'static> DrmFile<B> {
     }
 
     /// `DRM_IOCTL_AUTH_MAGIC` (`drivers/gpu/drm/drm_auth.c`, `drm_authmagic`).
+    ///
+    /// Looks up `magic` strictly in the calling master's `magic_map`.
     fn ioctl_auth_magic(&self, kbuf: &[u8]) -> Result<(), i64> {
         let magic = read_u32(kbuf, 0);
         if magic == 0 {
             return Err(EINVAL);
         }
-        let mut inner = self.device.lock().unwrap();
-        let target_file_id = inner.magic_map.remove(&magic).ok_or(EINVAL)?;
-        inner.authenticated_files.insert(target_file_id);
+        let master = self.master.as_ref().ok_or(EINVAL)?;
+        let mut m = master.lock().unwrap();
+        let target_file_id = m.magic_map.remove(&magic).ok_or(EINVAL)?;
+        m.authenticated_files.insert(target_file_id);
         Ok(())
     }
 
     /// `DRM_IOCTL_GET_CLIENT` (`drivers/gpu/drm/drm_ioctl.c`, `drm_getclient`).
     ///
-    /// Modern Linux returns a single entry for `idx == 0` reflecting the
-    /// caller's authentication state and `-EINVAL` for any other index.
+    /// Linux v6.12 returns a single entry for `idx == 0` populated with the
+    /// caller's authentication state, caller PID, and `overflowuid` (65534),
+    /// and returns `-EINVAL` for any other index.
     fn ioctl_get_client(&self, kbuf: &mut [u8]) -> Result<(), i64> {
         let idx = read_i32(kbuf, 0);
         if idx != 0 {
             return Err(EINVAL);
         }
         write_i32(kbuf, 4, i32::from(self.is_authenticated()));
-        write_u64(kbuf, 8, 0);
-        write_u64(kbuf, 16, 0);
+        write_u64(kbuf, 8, u64::from(std::process::id()));
+        write_u64(kbuf, 16, OVERFLOW_UID);
         write_u64(kbuf, 24, 0);
         write_u64(kbuf, 32, 0);
         Ok(())
     }
 
-    /// `DRM_IOCTL_SET_VERSION` (`drivers/gpu/drm/drm_ioctl.c`, `drm_setversion`).
+    /// `DRM_IOCTL_SET_VERSION` (`drivers/gpu/drm/drm_ioctl.c`, `drm_setversion`
+    /// and `drm_set_busid`).
     ///
     /// Validates requested DRM interface and driver versions (with `-1` as
-    /// wildcard) and always writes back the current versions before returning.
+    /// wildcard), sets the active master's unique bus-ID when interface version
+    /// 1.4+ is negotiated, and always writes back the current versions before
+    /// returning.
     fn ioctl_set_version(&self, kbuf: &mut [u8]) -> Result<(), i64> {
         let di_major = read_i32(kbuf, 0);
         let di_minor = read_i32(kbuf, 4);
@@ -812,6 +894,17 @@ impl<B: Backend + 'static> DrmFile<B> {
             && (dd_major != DRIVER_MAJOR || !(0..=DRIVER_MINOR).contains(&dd_minor))
         {
             res = Err(EINVAL);
+        }
+
+        if res.is_ok()
+            && di_major == DRM_IF_MAJOR
+            && di_minor >= DRM_IF_MINOR
+            && let Some(master) = &self.master
+        {
+            let mut m = master.lock().unwrap();
+            if m.unique.is_empty() {
+                m.unique = DEVICE_UNIQUE.to_owned();
+            }
         }
 
         write_i32(kbuf, 0, DRM_IF_MAJOR);
@@ -854,11 +947,16 @@ impl<B: Backend + 'static> DrmFile<B> {
                 if !features.has_atomic {
                     return Err(EOPNOTSUPP);
                 }
-                if value > 1 {
+                // Linux v6.12 accepts 0, 1, and 2 (cursor plane hotspot) and
+                // updates universal_planes, atomic, and aspect_ratio_allowed.
+                if value > 2 {
                     return Err(EINVAL);
                 }
-                self.universal_planes = value == 1;
-                self.atomic = value == 1;
+                let enabled = value > 0;
+                self.universal_planes = enabled;
+                self.atomic = enabled;
+                self.aspect_ratio_allowed = enabled;
+                self.cursor_plane_hotspot = value == 2;
                 Ok(())
             }
             c if c == u64::from(DRM_CLIENT_CAP_ASPECT_RATIO) => {
@@ -881,19 +979,40 @@ impl<B: Backend + 'static> DrmFile<B> {
 
     /// `DRM_IOCTL_SET_MASTER` (`drivers/gpu/drm/drm_auth.c`,
     /// `drm_setmaster_ioctl` and `drm_master_check_perm`).
+    ///
+    /// A file that previously created and dropped its own master re-acquires
+    /// that same master object (preserving its `magic_map` and `unique`).
+    /// A file that never owned a master creates a fresh `DrmMaster` object.
     fn ioctl_set_master(&mut self) -> Result<(), i64> {
-        let mut inner = self.device.lock().unwrap();
-        if inner.current_master == Some(self.file_id) {
+        if self.is_master() {
             return Ok(());
         }
         if !self.is_privileged && !self.was_master {
             return Err(EACCES);
         }
-        if inner.current_master.is_some() {
+        let mut inner = self.device.lock().unwrap();
+        if inner.active_master.is_some() {
             return Err(EBUSY);
         }
-        inner.current_master = Some(self.file_id);
-        inner.authenticated_files.insert(self.file_id);
+        if self.owns_master
+            && let Some(mine) = &self.master
+        {
+            inner.active_master = Some(Arc::clone(mine));
+            return Ok(());
+        }
+        // Detach any old non-owned master's magic before creating a fresh master.
+        if self.magic != 0
+            && let Some(old_master) = &self.master
+        {
+            old_master.lock().unwrap().magic_map.remove(&self.magic);
+            self.magic = 0;
+        }
+        let mut m = DrmMaster::new();
+        m.authenticated_files.insert(self.file_id);
+        let m = Arc::new(Mutex::new(m));
+        inner.active_master = Some(Arc::clone(&m));
+        self.master = Some(m);
+        self.owns_master = true;
         self.was_master = true;
         Ok(())
     }
@@ -901,14 +1020,14 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// `DRM_IOCTL_DROP_MASTER` (`drivers/gpu/drm/drm_auth.c`,
     /// `drm_dropmaster_ioctl` and `drm_master_check_perm`).
     fn ioctl_drop_master(&mut self) -> Result<(), i64> {
-        let mut inner = self.device.lock().unwrap();
         if !self.is_privileged && !self.was_master {
             return Err(EACCES);
         }
-        if inner.current_master != Some(self.file_id) {
+        if !self.is_master() {
             return Err(EINVAL);
         }
-        inner.current_master = None;
+        let mut inner = self.device.lock().unwrap();
+        inner.active_master = None;
         Ok(())
     }
 
@@ -1653,12 +1772,18 @@ impl<B: Backend + 'static> Drop for DrmFile<B> {
             self.release_gem_object(obj);
         }
         let mut inner = self.device.lock().unwrap();
-        if inner.current_master == Some(self.file_id) {
-            inner.current_master = None;
+        if self.owns_master
+            && let (Some(mine), Some(active)) = (&self.master, &inner.active_master)
+            && Arc::ptr_eq(mine, active)
+        {
+            inner.active_master = None;
         }
-        inner.authenticated_files.remove(&self.file_id);
-        if self.magic != 0 {
-            inner.magic_map.remove(&self.magic);
+        if let Some(master) = &self.master {
+            let mut m = master.lock().unwrap();
+            m.authenticated_files.remove(&self.file_id);
+            if self.magic != 0 {
+                m.magic_map.remove(&self.magic);
+            }
         }
         if let Some(ctx_id) = self.ctx_id {
             if self.context.is_some() {
