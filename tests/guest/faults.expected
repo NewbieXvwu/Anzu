@@ -3,10 +3,17 @@ reading PROT_NONE memory faults: ok
 reading PROT_NONE memory is signal 11 code 2 at its address: ok
 writing PROT_NONE memory faults: ok
 writing PROT_NONE memory is signal 11 code 2 at its address: ok
+write abort ESR: ok
 reading read-only memory works: ok
 writing read-only memory faults: ok
 writing read-only memory is signal 11 code 2 at its address: ok
 reading unmapped memory faults: ok
 reading unmapped memory is signal 11 code 1 at its address: ok
+blocked fault terminates child: ok
+ignored fault terminates child: ok
+undefined instruction is signal 4 code 1 at its address: ok
+breakpoint is signal 5 code 1 at its address: ok
+past EOF is signal 7 code 2 at its address: ok
+misaligned exclusive is signal 7 code 1 at its address: ok
 memory works again once accessible: ok
 0 failures
