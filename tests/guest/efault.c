@@ -388,18 +388,22 @@ int main(void) {
     check("clock_nanosleep boottime alarm bad req",
           FAULT(syscall(SYS_clock_nanosleep, CLOCK_BOOTTIME_ALARM, 0, bad, NULL)));
 
-    // The alarm clocks sleep on Linux when the caller holds CAP_WAKE_ALARM and
-    // return EPERM without it; both outcomes are valid here.
+    // Linux alarm clocks sleep when the caller holds CAP_WAKE_ALARM, return
+    // EPERM without it, or EOPNOTSUPP when the host has no RTC device
+    // (alarm_timer_nsleep in kernel/time/alarmtimer.c); all are valid here.
     errno = 0;
     long cn_alarm = syscall(SYS_clock_nanosleep, CLOCK_REALTIME_ALARM, 0, &tiny, NULL);
     int cn_alarm_err = errno;
     check("clock_nanosleep alarm relative",
-          cn_alarm == 0 || (cn_alarm == -1 && cn_alarm_err == EPERM));
+          cn_alarm == 0 ||
+              (cn_alarm == -1 && (cn_alarm_err == EPERM || cn_alarm_err == EOPNOTSUPP)));
     errno = 0;
     long cn_boot_alarm = syscall(SYS_clock_nanosleep, CLOCK_BOOTTIME_ALARM, 0, &tiny, NULL);
     int cn_boot_alarm_err = errno;
     check("clock_nanosleep boottime alarm relative",
-          cn_boot_alarm == 0 || (cn_boot_alarm == -1 && cn_boot_alarm_err == EPERM));
+          cn_boot_alarm == 0 ||
+              (cn_boot_alarm == -1 &&
+               (cn_boot_alarm_err == EPERM || cn_boot_alarm_err == EOPNOTSUPP)));
 
     // Range checks happen after req is copied; a completed sleep never writes rem.
     struct timespec neg_ts = {-1, -1};
