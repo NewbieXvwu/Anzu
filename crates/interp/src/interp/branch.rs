@@ -10,15 +10,20 @@
 //! ops.
 //!
 //! The interpreter directly handles architectural state it owns (`NZCV`, `DIT`,
-//! `SSBS`, `FPCR`/`FPSR`, `TPIDR_EL0`/`TPIDRRO_EL0`, `DCZID_EL0`, `CNTFRQ_EL0`,
-//! `CNTVCT_EL0`) and delegates every other `MRS`/`MSR` (`CTR_EL0`, `MIDR_EL1`,
-//! `MPIDR_EL1`, `REVIDR_EL1`, `ID_AA64*`, `TPIDR2_EL0`, `SVCR`, `TCO`, etc.) to
-//! [`SysRegHandler`].
+//! `SSBS`, `FPCR`/`FPSR`, `TPIDR_EL0`/`TPIDRRO_EL0`, `DCZID_EL0`), reads `CNTFRQ_EL0`,
+//! `CNTVCT_EL0` and `CNTVCTSS_EL0` from the handler's
+//! [`CounterSource`](crate::sysreg::CounterSource) (or its
+//! own deterministic counter), and delegates every other `MRS`/`MSR`
+//! (`CTR_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1`, `ID_AA64*`, `TPIDR2_EL0`,
+//! `SVCR`, `TCO`, etc.) to [`SysRegHandler`].
 
 use super::alu::sign_extend;
 use super::{Aarch64Interp, Flags, Step, reg_field};
 use crate::mem::{CacheOp, Memory};
-use crate::sysreg::{ID_AA64PFR1_EL1, PstateImm, SysRegHandler, key as sysreg};
+use crate::sysreg::{
+    CNTFRQ_EL0, CNTVCT_EL0, CNTVCTSS_EL0, ID_AA64MMFR0_EL1, ID_AA64PFR1_EL1, PstateImm,
+    SysRegHandler, key as sysreg,
+};
 
 impl Aarch64Interp {
     pub(super) fn exec_branch_sys<M: Memory, S: SysRegHandler>(
@@ -338,15 +343,36 @@ impl Aarch64Interp {
             TPIDR_EL0 => self.tpidr,
             TPIDRRO_EL0 => 0,
             DCZID_EL0 => DCZID_EL0_VAL,
-            CNTFRQ_EL0 => CNTFRQ_EL0_VAL,
-            CNTVCT_EL0 => {
-                // Advance on every read so `while (cntvct == cntvct) {}`-style
-                // spins (and real "did time pass" checks) always terminate.
-                self.cntvct = self.cntvct.wrapping_add(1);
-                self.cntvct
+            CNTFRQ_EL0 => match sysregs.counter() {
+                Some(counter) => counter.frequency(),
+                None => CNTFRQ_EL0_VAL,
+            },
+            CNTVCT_EL0 => self.read_cntvct(sysregs),
+            // `CNTVCTSS_EL0` exists only with `FEAT_ECV`
+            // (`ID_AA64MMFR0_EL1.ECV`, bits 63:60, at least 1); it is
+            // UNDEFINED otherwise.
+            CNTVCTSS_EL0 => {
+                let mmfr0 = sysregs.read(ID_AA64MMFR0_EL1)?;
+                if (mmfr0 >> 60) & 0xf == 0 {
+                    return None;
+                }
+                self.read_cntvct(sysregs)
             }
             k => return sysregs.read(k),
         })
+    }
+
+    /// The virtual count for `CNTVCT_EL0`/`CNTVCTSS_EL0`, from the handler's
+    /// [`CounterSource`](crate::sysreg::CounterSource) or the deterministic
+    /// counter.
+    fn read_cntvct<S: SysRegHandler>(&mut self, sysregs: &mut S) -> u64 {
+        if let Some(counter) = sysregs.counter() {
+            return counter.count();
+        }
+        // Advance on every read so `while (cntvct == cntvct) {}`-style spins
+        // (and real "did time pass" checks) always terminate.
+        self.cntvct = self.cntvct.wrapping_add(1);
+        self.cntvct
     }
 
     /// `MSR` (register): writes an interpreter-owned system register, or
@@ -397,8 +423,6 @@ const FPSR: u32 = sysreg(3, 3, 4, 4, 1);
 const TPIDR_EL0: u32 = sysreg(3, 3, 13, 0, 2);
 const TPIDRRO_EL0: u32 = sysreg(3, 3, 13, 0, 3);
 const DCZID_EL0: u32 = sysreg(3, 3, 0, 0, 7);
-const CNTFRQ_EL0: u32 = sysreg(3, 3, 14, 0, 0);
-const CNTVCT_EL0: u32 = sysreg(3, 3, 14, 0, 2);
 
 /// `FPCR` bits with an effect on this CPU: `AHP`(26) `DN`(25) `FZ`(24)
 /// `RMode`(23:22) `FZ16`(19).
@@ -414,7 +438,8 @@ const DCZID_EL0_VAL: u64 = 0x4;
 /// `DC ZVA`'s block size; must stay in sync with [`DCZID_EL0_VAL`].
 pub(super) const DC_ZVA_BLOCK_BYTES: u64 = 64;
 
-/// 1 GHz: `CNTVCT_EL0` ticks once per read, so the rate is nominal.
+/// The deterministic counter's 1 GHz: `CNTVCT_EL0` ticks once per read, so
+/// the rate is nominal.
 const CNTFRQ_EL0_VAL: u64 = 1_000_000_000;
 
 /// `op1:CRn:CRm:op2` (instruction bits 18:5) of the EL0 cache-maintenance ops.

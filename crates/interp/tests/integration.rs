@@ -7,12 +7,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anzu_interp::sysreg::{
-    CTR_EL0, ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64MMFR2_EL1, ID_AA64PFR0_EL1, MIDR_EL1,
-    PstateImm, SVCR, TCO, TPIDR2_EL0,
+    CTR_EL0, ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64MMFR0_EL1, ID_AA64MMFR2_EL1,
+    ID_AA64PFR0_EL1, MIDR_EL1, PstateImm, SVCR, TCO, TPIDR2_EL0,
 };
 use anzu_interp::{
-    AtomicSize, CacheOp, CpuState, DefaultSysRegs, Exit, Features, HostMemory, INTERP_FEATURES,
-    INTERP_ID_REGS, Interpreter, MemOrder, Memory, SysRegHandler,
+    AtomicSize, CacheOp, CounterSource, CpuState, DefaultSysRegs, Exit, Features, HostMemory,
+    INTERP_FEATURES, INTERP_ID_REGS, Interpreter, MemOrder, Memory, SysRegHandler,
 };
 
 #[repr(C, align(64))]
@@ -313,6 +313,153 @@ fn sysreg_callback_handles_runtime_owned_registers() {
     assert_eq!(cpu.state().tpidr_el0, 0x1234);
 }
 
+const MRS_X0_CNTVCT: u32 = 0xD53B_E040; // mrs x0, cntvct_el0
+const MRS_X1_CNTFRQ: u32 = 0xD53B_E001; // mrs x1, cntfrq_el0
+const MRS_X2_CNTVCTSS: u32 = 0xD53B_E0C2; // mrs x2, cntvctss_el0
+const MSR_CNTVCT_X0: u32 = 0xD51B_E040; // msr cntvct_el0, x0
+
+/// A counter that reports a fixed frequency and steps by 7 on each read.
+struct TestCounter {
+    frequency: u64,
+    next: u64,
+}
+
+impl CounterSource for TestCounter {
+    fn frequency(&mut self) -> u64 {
+        self.frequency
+    }
+
+    fn count(&mut self) -> u64 {
+        let count = self.next;
+        self.next += 7;
+        count
+    }
+}
+
+/// The interpreter's default ID registers with an embedder counter and a
+/// chosen `ID_AA64MMFR0_EL1.ECV`.
+struct CounterSysRegs {
+    regs: DefaultSysRegs,
+    counter: Option<TestCounter>,
+}
+
+impl CounterSysRegs {
+    fn new(counter: Option<TestCounter>, ecv: bool) -> Self {
+        let mut regs = DefaultSysRegs::default();
+        regs.id_regs.id_aa64mmfr0_el1 &= !(0xf << 60);
+        if ecv {
+            regs.id_regs.id_aa64mmfr0_el1 |= 1 << 60;
+        }
+        Self { regs, counter }
+    }
+}
+
+impl SysRegHandler for CounterSysRegs {
+    fn read(&mut self, reg: u32) -> Option<u64> {
+        self.regs.read(reg)
+    }
+
+    fn counter(&mut self) -> Option<&mut dyn CounterSource> {
+        self.counter.as_mut().map(|c| c as &mut dyn CounterSource)
+    }
+}
+
+/// Without a `CounterSource` the counter stays deterministic: a nominal
+/// 1 GHz and one tick per `CNTVCT_EL0` read, starting at 1.
+#[test]
+fn default_counter_is_deterministic() {
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    // SAFETY: none of the system instructions below access memory.
+    let mut mem = unsafe { HostMemory::new() };
+    let mut sysregs = DefaultSysRegs::default();
+
+    assert_eq!(cpu.step_insn(MRS_X1_CNTFRQ, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[1], 1_000_000_000);
+    assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[0], 1);
+    assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[0], 2);
+    // The default CPU model has FEAT_ECV, so CNTVCTSS_EL0 shares the counter.
+    assert_eq!(cpu.step_insn(MRS_X2_CNTVCTSS, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[2], 3);
+}
+
+/// `CNTFRQ_EL0` and `CNTVCT_EL0` come from the handler's `CounterSource`,
+/// and the counter registers stay read-only at EL0.
+#[test]
+fn counter_source_backs_cntfrq_and_cntvct() {
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    // SAFETY: none of the system instructions below access memory.
+    let mut mem = unsafe { HostMemory::new() };
+    let counter = TestCounter {
+        frequency: 24_000_000,
+        next: 0x1234_5678_9000,
+    };
+    let mut sysregs = CounterSysRegs::new(Some(counter), false);
+
+    assert_eq!(cpu.step_insn(MRS_X1_CNTFRQ, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[1], 24_000_000);
+    assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[0], 0x1234_5678_9000);
+    assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut sysregs), None);
+    assert_eq!(cpu.x()[0], 0x1234_5678_9007);
+
+    let pc = cpu.pc();
+    assert_eq!(
+        cpu.step_insn(MSR_CNTVCT_X0, &mut mem, &mut sysregs),
+        Some(Exit::Undefined {
+            pc,
+            insn: MSR_CNTVCT_X0,
+        })
+    );
+}
+
+/// `CNTVCTSS_EL0` reads the source's count when the handler's
+/// `ID_AA64MMFR0_EL1` advertises `FEAT_ECV`, and is UNDEFINED otherwise.
+#[test]
+fn cntvctss_follows_ecv() {
+    // SAFETY: none of the system instructions below access memory.
+    let mut mem = unsafe { HostMemory::new() };
+    let counter = || TestCounter {
+        frequency: 24_000_000,
+        next: 500,
+    };
+
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    let mut with_ecv = CounterSysRegs::new(Some(counter()), true);
+    assert_eq!(with_ecv.read(ID_AA64MMFR0_EL1).unwrap() >> 60, 1);
+    assert_eq!(
+        cpu.step_insn(MRS_X2_CNTVCTSS, &mut mem, &mut with_ecv),
+        None
+    );
+    assert_eq!(cpu.x()[2], 500);
+    assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut with_ecv), None);
+    assert_eq!(cpu.x()[0], 507);
+
+    // With ECV but no source, CNTVCTSS_EL0 shares the deterministic counter.
+    let mut deterministic = CounterSysRegs::new(None, true);
+    assert_eq!(
+        cpu.step_insn(MRS_X2_CNTVCTSS, &mut mem, &mut deterministic),
+        None
+    );
+    assert_eq!(
+        cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut deterministic),
+        None
+    );
+    assert_eq!(cpu.x()[0], cpu.x()[2] + 1);
+
+    let mut cpu = Interpreter::new(0x1000, 0x2000);
+    let mut without_ecv = CounterSysRegs::new(Some(counter()), false);
+    assert_eq!(
+        cpu.step_insn(MRS_X2_CNTVCTSS, &mut mem, &mut without_ecv),
+        Some(Exit::Undefined {
+            pc: 0x1000,
+            insn: MRS_X2_CNTVCTSS,
+        })
+    );
+    assert_eq!(cpu.x()[2], 0);
+}
+
 #[test]
 fn exits_for_null_fault_brk_undefined_and_cpu_state_roundtrip() {
     let state = CpuState {
@@ -379,6 +526,7 @@ fn exported_features_and_id_regs_agree() {
     assert!(INTERP_FEATURES.contains(Features::USCAT));
     assert!(INTERP_FEATURES.contains(Features::I8MM));
     assert!(INTERP_FEATURES.contains(Features::BF16));
+    assert!(INTERP_FEATURES.contains(Features::ECV));
 
     let mut sysregs = DefaultSysRegs::default();
     assert_eq!(sysregs.read(MIDR_EL1), Some(INTERP_ID_REGS.midr_el1));
@@ -398,6 +546,12 @@ fn exported_features_and_id_regs_agree() {
         sysregs.read(ID_AA64MMFR2_EL1),
         Some(INTERP_ID_REGS.id_aa64mmfr2_el1)
     );
+    // ECV (bits 63:60) = 1: CNTVCTSS_EL0.
+    assert_eq!(
+        sysregs.read(ID_AA64MMFR0_EL1),
+        Some(INTERP_ID_REGS.id_aa64mmfr0_el1)
+    );
+    assert_eq!(INTERP_ID_REGS.id_aa64mmfr0_el1 >> 60, 1);
 }
 
 struct BufMem {

@@ -96,7 +96,9 @@ arm64 (not arm64e) processes, so `pacia` leaves its operand unchanged.
   the hint space as NOPs (PAuth hints, BTI) for code without a gate, CRC32
   for compiled boot-image code, and every extension the advertised set
   names. It treats PAuth instructions as the host does: identity while the
-  keys are off.
+  keys are off. It reads `CNTFRQ_EL0`, `CNTVCT_EL0` and, with ECV,
+  `CNTVCTSS_EL0` from the host's counter, so interpreted and native
+  timestamps agree.
 
 ## Measured on
 

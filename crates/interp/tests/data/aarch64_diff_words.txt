@@ -3716,3 +3716,7 @@ d503101f wfet xzr
 d5031000 wfet x0
 d503103f wfit xzr
 d5031021 wfit x1
+
+# [ECV]
+d53be0c0 mrs x0, cntvctss_el0
+d53be0c9 mrs x9, cntvctss_el0
