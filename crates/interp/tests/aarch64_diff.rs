@@ -220,6 +220,11 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         sysctls: &["hw.optional.arm.FEAT_WFxT"],
     },
     ExtensionSpec {
+        name: "EBF16",
+        feature: Some(Features::EBF16),
+        sysctls: &["hw.optional.arm.FEAT_EBF16"],
+    },
+    ExtensionSpec {
         name: "pauth",
         feature: None,
         sysctls: &["hw.optional.arm.FEAT_PAuth"],
@@ -1656,6 +1661,11 @@ mod darwin_diff {
                     if reg < 31 {
                         st.x[reg] = slot_addr + 8;
                     }
+                }
+                // The EBF16 words (`BFDOT`, `BFMMLA`) run on a host with
+                // FEAT_EBF16 only; half of their states set `FPCR.EBF`.
+                if group == "EBF16" && rng.chance(50) {
+                    st.fpcr |= 1 << 13;
                 }
 
                 for chunk in data.chunks_mut(8) {

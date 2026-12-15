@@ -9,7 +9,7 @@
 //!
 //! Covers `KarpelesLab/nixvm` `CpuFeatures::INTERP` (revision
 //! `0d8142a7985750f0c95a5e6c56db06a7f640379f`) plus the Apple Silicon
-//! extensions implemented in Anzu (`CSSC`, `HBC`, `WFxT`).
+//! extensions implemented in Anzu (`CSSC`, `HBC`, `WFxT`, `EBF16`).
 
 /// Bitset of AArch64 user-space ISA extensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +49,9 @@ impl Features {
     pub const CSSC: Self = Self(1 << 29);
     pub const HBC: Self = Self(1 << 30);
     pub const WFXT: Self = Self(1 << 31);
+    /// `FEAT_EBF16`: `FPCR.EBF` for `BFDOT` and `BFMMLA` (Linux
+    /// `HWCAP2_EBF16`).
+    pub const EBF16: Self = Self(1 << 34);
 
     /// Raw bitmask representation.
     #[must_use]
@@ -108,7 +111,8 @@ pub const INTERP_FEATURES: Features = Features(
         | Features::BF16.bits()
         | Features::CSSC.bits()
         | Features::HBC.bits()
-        | Features::WFXT.bits(),
+        | Features::WFXT.bits()
+        | Features::EBF16.bits(),
 );
 
 /// Identification-register values corresponding to [`INTERP_FEATURES`].
@@ -122,7 +126,7 @@ pub struct IdRegs {
     /// `RDM=1`, `SHA3=1`, `DP=1`, `FHM=1`, `TS=2`).
     pub id_aa64isar0_el1: u64,
     /// `ID_AA64ISAR1_EL1` (`DPB=2`, `JSCVT=1`, `FCMA=1`, `LRCPC=2`,
-    /// `FRINTTS=1`, `SB=1`, `BF16=1`, `I8MM=1`).
+    /// `FRINTTS=1`, `SB=1`, `BF16=2` (EBF16), `I8MM=1`).
     pub id_aa64isar1_el1: u64,
     /// `ID_AA64ISAR2_EL1` (`WFxT=2`, `BC/HBC=1`, `CSSC=1`).
     pub id_aa64isar2_el1: u64,
@@ -135,7 +139,7 @@ pub const INTERP_ID_REGS: IdRegs = IdRegs {
     midr_el1: 0x410F_D0C0,
     id_aa64pfr0_el1: 0x0001_0000_0011_0011,
     id_aa64isar0_el1: 0x0021_1001_1021_2120,
-    id_aa64isar1_el1: 0x0010_1011_0021_1002,
+    id_aa64isar1_el1: 0x0010_2011_0021_1002,
     id_aa64isar2_el1: 0x0010_0000_0010_0002,
     id_aa64mmfr2_el1: 1 << 32,
 };
