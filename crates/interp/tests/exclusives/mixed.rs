@@ -178,3 +178,116 @@ fn pair_exclusive_and_casp_never_tear() {
         assert_eq!(pair.1.load(Ordering::Relaxed), !(2 * N));
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Litmus {
+    Acquire,
+    Rcpc,
+    Release,
+    LoadBarrier,
+    StoreBarrier,
+    StoreBuffering,
+    LoadBuffering,
+}
+
+#[test]
+fn mixed_ordering() {
+    use Litmus::*;
+    const N: usize = 2048;
+    // x10 points at x, x11 at y, x1 contains one. Relaxed accesses
+    // use LDXR and SWP so every conflicting Rust access is atomic.
+    const LOAD_X: u32 = LDXR;
+    const LOAD_Y: u32 = 0xc85f_7d63; // ldxr x3, [x11]
+    const STORE_X: u32 = 0xf821_815f; // swp x1, xzr, [x10]
+    const STORE_Y: u32 = 0xf821_817f;
+    const ISH: u32 = 0xd503_3bbf;
+    const ISHLD: u32 = 0xd503_39bf;
+    const ISHST: u32 = 0xd503_3abf;
+    for case in [
+        Acquire,
+        Rcpc,
+        Release,
+        LoadBarrier,
+        StoreBarrier,
+        StoreBuffering,
+        LoadBuffering,
+    ] {
+        let code: &[u32] = match case {
+            Acquire => &[0xc8df_fd42, LOAD_Y],  // LDAR flag then data
+            Rcpc => &[0xf8bf_c142, LOAD_Y],     // LDAPR flag then data
+            Release => &[STORE_Y, 0xc89f_fd41], // data then STLR flag
+            LoadBarrier => &[LOAD_X, ISHLD, LOAD_Y],
+            StoreBarrier => &[STORE_Y, ISHST, STORE_X],
+            StoreBuffering => &[STORE_X, ISH, LOAD_Y],
+            LoadBuffering => &[LOAD_X, ISHLD, STORE_Y],
+        };
+        let x = AtomicU64::new(0);
+        let y = AtomicU64::new(0);
+        let rendezvous = Barrier::new(2);
+        let mut cpu = Interpreter::new(0, 0);
+        cpu.x_mut()[10] = x.as_ptr() as u64;
+        cpu.x_mut()[11] = y.as_ptr() as u64;
+        cpu.x_mut()[1] = 1;
+        // SAFETY: both words stay alive and are only accessed atomically.
+        let mut mem = unsafe { HostMemory::new() };
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut results = Vec::with_capacity(N);
+                for _ in 0..N {
+                    rendezvous.wait();
+                    let (mut a, mut b) = (0u64, 0u64);
+                    // SAFETY: naturally aligned, live, shared 64-bit words.
+                    // No runner synchronization between the two accesses.
+                    unsafe {
+                        match case {
+                            Acquire | Rcpc | LoadBarrier => asm!(
+                                "str {one}, [{y}]", "stlr {one}, [{x}]",
+                                one=in(reg) 1u64, x=in(reg) x.as_ptr(), y=in(reg) y.as_ptr(),
+                                options(nostack)),
+                            Release | StoreBarrier => asm!(
+                                "ldar {a}, [{x}]", "ldr {b}, [{y}]",
+                                a=out(reg) a, b=out(reg) b, x=in(reg) x.as_ptr(), y=in(reg) y.as_ptr(),
+                                options(nostack)),
+                            StoreBuffering => asm!(
+                                "str {one}, [{y}]", "dmb ish", "ldr {a}, [{x}]",
+                                one=in(reg) 1u64, a=out(reg) a, x=in(reg) x.as_ptr(), y=in(reg) y.as_ptr(),
+                                options(nostack)),
+                            LoadBuffering => asm!(
+                                "ldr {a}, [{y}]", "dmb ishld", "str {one}, [{x}]",
+                                one=in(reg) 1u64, a=out(reg) a, x=in(reg) x.as_ptr(), y=in(reg) y.as_ptr(),
+                                options(nostack)),
+                        }
+                    }
+                    results.push((a,b));
+                    rendezvous.wait();
+                }
+                results
+            });
+            let mut observed = Vec::with_capacity(N);
+            for _ in 0..N {
+                x.store(0, Ordering::Relaxed);
+                y.store(0, Ordering::Relaxed);
+                rendezvous.wait();
+                // Defer assertions until both threads have left the barriers.
+                let exit = code.iter().find_map(|&op| step(&mut cpu, &mut mem, op));
+                observed.push((exit, cpu.x()[2], cpu.x()[3]));
+                rendezvous.wait();
+            }
+            for (i, ((exit, a, b), native)) in
+                observed.into_iter().zip(worker.join().unwrap()).enumerate()
+            {
+                assert_eq!(exit, None, "{case:?} trial {i}");
+                let forbidden = match case {
+                    Acquire | Rcpc | LoadBarrier => (a, b) == (1, 0),
+                    Release | StoreBarrier => native == (1, 0),
+                    StoreBuffering => (b, native.0) == (0, 0),
+                    LoadBuffering => (a, native.0) == (1, 1),
+                };
+                assert!(
+                    !forbidden,
+                    "{case:?} trial {i}: guest ({a}, {b}), native {native:?}"
+                );
+            }
+        });
+    }
+}
