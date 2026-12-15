@@ -354,6 +354,7 @@ fn prepare(
     s: u32,
     info: &SigInfo,
     saved_mask: u64,
+    esr: Option<u32>,
 ) -> (u64, [u8; FRAME_SIZE], Context) {
     // The handler inherits the active mask. Only sigreturn restores the
     // pre-suspend mask written into the frame below.
@@ -365,7 +366,7 @@ fn prepare(
         0
     };
     let mut b = [0; FRAME_SIZE];
-    write_frame(&mut b, ctx, info, saved_mask, stack, fault);
+    write_frame(&mut b, ctx, info, saved_mask, stack, fault, esr);
     (addrs.frame, b, handler)
 }
 
@@ -502,6 +503,18 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     let (s, linfo) = match fault {
         Fault::Signal(i) => (u32::from_le_bytes(i[0..4].try_into().unwrap()), i),
         Fault::Retry => return,
+        // Linux arm64/kernel/{traps,debug-monitors}.c reports the
+        // faulting PC for UDF and BRK. The switch trap returned above.
+        Fault::Host if synchronous && in_guest && s == sig::SIGILL && mc.__es.__esr >> 26 == 0 => {
+            const ILL_ILLOPC: i32 = 1;
+            (s, siginfo(s, ILL_ILLOPC, [mc.__ss.__pc, 0, 0]))
+        }
+        Fault::Host
+            if synchronous && in_guest && s == sig::SIGTRAP && mc.__es.__esr >> 26 == 0x3c =>
+        {
+            const TRAP_BRKPT: i32 = 1;
+            (s, siginfo(s, TRAP_BRKPT, [mc.__ss.__pc, 0, 0]))
+        }
         Fault::Host => (s, linux_info(s, info)),
     };
     if synchronous {
@@ -529,7 +542,8 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         }
         let ctx = from_mcontext(mc);
         let mask = thread().mask;
-        let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
+        let esr = matches!(s, sig::SIGSEGV | sig::SIGBUS).then_some(mc.__es.__esr);
+        let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask, esr);
         // SAFETY: below the guest stack pointer; this handler runs on the
         // host's alternate stack.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
@@ -567,7 +581,7 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t
     }
     let ctx = from_mcontext(mc);
     let mask = thread().mask;
-    let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
+    let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask, None);
     // SAFETY: below the guest stack pointer; this handler runs on the
     // host's alternate stack.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
@@ -796,7 +810,7 @@ pub(super) fn syscall(frame: &mut Frame) {
         ctx.x[0] = args[0];
     }
     let mask = saved.take().unwrap_or(thread().mask);
-    let (at, bytes, handler) = prepare(&ctx, s, &info, mask);
+    let (at, bytes, handler) = prepare(&ctx, s, &info, mask, None);
     let tp = frame.tpidr2;
     restore_mask(&old);
     switch_to(handler, tp, Some((at, bytes)))
@@ -1006,7 +1020,7 @@ fn sigreturn(frame: &mut Frame) -> i64 {
     let target = match next {
         Some((s, info)) if actions().get(s).catches() => {
             let mask = thread().mask;
-            let (at, bytes, handler) = prepare(&ctx, s, &info, mask);
+            let (at, bytes, handler) = prepare(&ctx, s, &info, mask, None);
             restore_mask(&old);
             switch_to(handler, tp, Some((at, bytes)))
         }

@@ -285,6 +285,7 @@ pub fn write_frame(
     mask: u64,
     stack: AltStack,
     fault_address: u64,
+    esr: Option<u32>,
 ) {
     b.fill(0);
     put(b, 0, info);
@@ -307,7 +308,14 @@ pub fn write_frame(
     for (i, v) in ctx.v.iter().enumerate() {
         put(b, fp + 16 + i * 16, &v.to_le_bytes());
     }
-    // The terminating record after fpsimd_context stays zero.
+    // Bionic asm/sigcontext.h: esr_context follows the SIMD state.
+    // The zeroed record after the last extension terminates the list.
+    if let Some(esr) = esr {
+        let at = fp + FPSIMD_SIZE as usize;
+        put(b, at, &0x4553_5201u32.to_le_bytes());
+        put(b, at + 4, &16u32.to_le_bytes());
+        put(b, at + 8, &u64::from(esr).to_le_bytes());
+    }
     let rec = UC + UCONTEXT_SIZE;
     put(b, rec, &ctx.x[29].to_le_bytes());
     put(b, rec + 8, &ctx.x[30].to_le_bytes());
@@ -534,6 +542,28 @@ mod tests {
     }
 
     #[test]
+    fn data_abort_has_an_esr_record_and_terminator() {
+        let mut b = [0xff; FRAME_SIZE];
+        let ctx = sample();
+        let info = siginfo(sig::SIGSEGV, 2, [42, 0, 0]);
+        write_frame(
+            &mut b,
+            &ctx,
+            &info,
+            0,
+            AltStack::disabled(),
+            42,
+            Some(0x9200004f),
+        );
+        let at = UC + UC_MCONTEXT + SC_RESERVED + 528;
+        assert_eq!(get32(&b, at), 0x45535201);
+        assert_eq!(get32(&b, at + 4), 16);
+        assert_eq!(get64(&b, at + 8), 0x9200004f);
+        assert_eq!(get64(&b, at + 16), 0);
+        assert_eq!(read_ucontext(&b[UC..], &Context::default()).0, ctx);
+    }
+
+    #[test]
     fn frame_round_trips() {
         let ctx = sample();
         let mut b = [0; FRAME_SIZE];
@@ -545,8 +575,10 @@ mod tests {
             0x1234 | UNBLOCKABLE,
             AltStack::disabled(),
             0,
+            None,
         );
         assert_eq!(&b[..128], &info[..]);
+        assert_eq!(get64(&b, UC + UC_MCONTEXT + SC_RESERVED + 528), 0);
         let (back, mask) = read_ucontext(&b[UC..UC + UCONTEXT_SIZE], &Context::default());
         assert_eq!(back, ctx);
         assert_eq!(mask, 0x1234);
