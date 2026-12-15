@@ -17,6 +17,8 @@
 //! (`CTR_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1`, `ID_AA64*`, `TPIDR2_EL0`,
 //! `SVCR`, `TCO`, etc.) to [`SysRegHandler`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::alu::sign_extend;
 use super::{Aarch64Interp, Flags, Step, reg_field};
 use crate::mem::{CacheOp, Memory};
@@ -359,10 +361,13 @@ impl Aarch64Interp {
         if let Some(counter) = sysregs.counter() {
             return counter.count();
         }
-        // Advance on every read so `while (cntvct == cntvct) {}`-style spins
-        // (and real "did time pass" checks) always terminate.
-        self.cntvct = self.cntvct.wrapping_add(1);
-        self.cntvct
+        // Shared monotonic fallback counter so reconstructing an interpreter
+        // across handovers or switching between instances serving the same
+        // guest never moves `CNTVCT_EL0` backwards, while spin loops waiting
+        // for the counter to advance always terminate.
+        SYNTHETIC_CNTVCT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
     }
 
     /// `MSR` (register): writes an interpreter-owned system register, or
@@ -410,9 +415,13 @@ const DCZID_EL0_VAL: u64 = 0x4;
 /// `DC ZVA`'s block size; must stay in sync with [`DCZID_EL0_VAL`].
 pub(super) const DC_ZVA_BLOCK_BYTES: u64 = 64;
 
-/// The deterministic counter's 1 GHz: `CNTVCT_EL0` ticks once per read, so
-/// the rate is nominal.
+/// The deterministic counter's 1 GHz: `CNTVCT_EL0` advances monotonically on
+/// each read when no [`CounterSource`](crate::sysreg::CounterSource) is supplied.
 const CNTFRQ_EL0_VAL: u64 = 1_000_000_000;
+
+/// Monotonic synthetic virtual counter shared across interpreter instances
+/// when no [`CounterSource`](crate::sysreg::CounterSource) is supplied.
+static SYNTHETIC_CNTVCT: AtomicU64 = AtomicU64::new(0);
 
 /// `op1:CRn:CRm:op2` (instruction bits 18:5) of the EL0 cache-maintenance ops.
 const fn sys_op(op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {

@@ -364,8 +364,8 @@ impl SysRegHandler for CounterSysRegs {
     }
 }
 
-/// Without a `CounterSource` the counter stays deterministic: a nominal
-/// 1 GHz and one tick per `CNTVCT_EL0` read, starting at 1.
+/// Without a `CounterSource` the fallback counter reports a nominal 1 GHz
+/// and advances monotonically across `CNTVCT_EL0` and `CNTVCTSS_EL0` reads.
 #[test]
 fn default_counter_is_deterministic() {
     let mut cpu = Interpreter::new(0x1000, 0x2000);
@@ -376,12 +376,15 @@ fn default_counter_is_deterministic() {
     assert_eq!(cpu.step_insn(MRS_X1_CNTFRQ, &mut mem, &mut sysregs), None);
     assert_eq!(cpu.x()[1], 1_000_000_000);
     assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut sysregs), None);
-    assert_eq!(cpu.x()[0], 1);
+    let t0 = cpu.x()[0];
+    assert!(t0 >= 1);
     assert_eq!(cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut sysregs), None);
-    assert_eq!(cpu.x()[0], 2);
+    let t1 = cpu.x()[0];
+    assert!(t1 > t0, "expected {t1} > {t0}");
     // The default CPU model has FEAT_ECV, so CNTVCTSS_EL0 shares the counter.
     assert_eq!(cpu.step_insn(MRS_X2_CNTVCTSS, &mut mem, &mut sysregs), None);
-    assert_eq!(cpu.x()[2], 3);
+    let t2 = cpu.x()[2];
+    assert!(t2 > t1, "expected {t2} > {t1}");
 }
 
 /// `CNTFRQ_EL0` and `CNTVCT_EL0` come from the handler's `CounterSource`,
@@ -446,7 +449,12 @@ fn cntvctss_follows_ecv() {
         cpu.step_insn(MRS_X0_CNTVCT, &mut mem, &mut deterministic),
         None
     );
-    assert_eq!(cpu.x()[0], cpu.x()[2] + 1);
+    assert!(
+        cpu.x()[0] > cpu.x()[2],
+        "expected {} > {}",
+        cpu.x()[0],
+        cpu.x()[2]
+    );
 
     let mut cpu = Interpreter::new(0x1000, 0x2000);
     let mut without_ecv = CounterSysRegs::new(Some(counter()), false);

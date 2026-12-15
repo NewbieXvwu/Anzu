@@ -2323,3 +2323,56 @@ fn strip_pac_follows_apple_tcr_layout() {
         0xffff_8000_0000_1000
     );
 }
+
+#[test]
+fn cntvct_el0_is_monotonic_across_handovers_and_alternating_contexts() {
+    let mut m = scratch();
+
+    // 1. Repeated state() -> from_state() handovers with independent destination registers.
+    let mut c = cpu();
+    for _ in 0..3 {
+        assert!(matches!(exec(&mut c, 0xD53B_E040, &mut m), Step::Next)); // mrs x0, cntvct_el0
+    }
+    let mut prev = c.x[0];
+    for i in 0..5u32 {
+        let mut resumed = Aarch64Interp::from_state(c.state());
+        let rd = (i + 1) & 0x1f;
+        let mrs_cntvct = 0xD53B_E040 | rd;
+        assert!(matches!(exec(&mut resumed, mrs_cntvct, &mut m), Step::Next));
+        let next = resumed.x[rd as usize];
+        assert!(
+            next > prev,
+            "handover {i}: CNTVCT_EL0 moved backwards: {prev} -> {next}"
+        );
+        prev = next;
+        c = resumed;
+    }
+
+    // 2. Alternating between two distinct interpreter contexts (e.g. two guest
+    // threads or alternating reconstructed instances) and set_state() reuse.
+    let mut ctx_a = cpu();
+    let mut ctx_b = cpu();
+    let mut last = prev;
+    for step in 0..6u32 {
+        let mrs_x3 = 0xD53B_E043; // mrs x3, cntvct_el0
+        let mrs_x4_ss = 0xD53B_E0C4; // mrs x4, cntvctss_el0
+        if step % 2 == 0 {
+            assert!(matches!(exec(&mut ctx_a, mrs_x3, &mut m), Step::Next));
+            assert!(
+                ctx_a.x[3] > last,
+                "ctx_a step {step}: {last} -> {}",
+                ctx_a.x[3]
+            );
+            last = ctx_a.x[3];
+        } else {
+            ctx_b.set_state(ctx_a.state());
+            assert!(matches!(exec(&mut ctx_b, mrs_x4_ss, &mut m), Step::Next));
+            assert!(
+                ctx_b.x[4] > last,
+                "ctx_b step {step}: {last} -> {}",
+                ctx_b.x[4]
+            );
+            last = ctx_b.x[4];
+        }
+    }
+}
