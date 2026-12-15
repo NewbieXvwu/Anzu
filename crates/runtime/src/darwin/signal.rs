@@ -561,9 +561,35 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     }
 }
 
+// A stub may straddle a page and a non-stub PC may be at the end
+// of a mapping. Probe without dereferencing unchecked addresses or
+// taking a guest VM lock in the signal handler.
+fn probe<const N: usize>(address: u64) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    let mut copied = 0;
+    // SAFETY: Mach checks the source. The destination covers N bytes.
+    let kr = unsafe {
+        mach2::vm::mach_vm_read_overwrite(
+            mach2::traps::mach_task_self(),
+            address,
+            N as u64,
+            bytes.as_mut_ptr() as u64,
+            &mut copied,
+        )
+    };
+    (kr == 0 && copied == N as u64).then_some(bytes)
+}
+
 /// In the host handler, with guest code interrupted at `mc` (of `uc`):
 /// delivers the next pending signal the mask lets through, if any.
 fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t) {
+    // Entry spills registers before setting in_host and reloads them
+    // after clearing it. Leave the signal pending across those windows.
+    let entries =
+        entry::anzu_syscall_entry as *const () as u64..entry::anzu_entries_end as *const () as u64;
+    if entries.contains(&mc.__ss.__pc) {
+        return;
+    }
     let Some((s, linfo)) = take_pending() else {
         return;
     };
@@ -580,7 +606,13 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t
     {
         STUB_HITS.fetch_add(1, Ordering::Relaxed);
     }
-    let ctx = from_mcontext(mc);
+    let mut ctx = from_mcontext(mc);
+    let _ = crate::stub::recover(
+        &mut ctx,
+        |a| probe(a).map(u32::from_le_bytes),
+        |a| probe(a).map(u64::from_le_bytes),
+        tp_slot,
+    );
     let mask = thread().mask;
     let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
     // SAFETY: below the guest stack pointer; this handler runs on the

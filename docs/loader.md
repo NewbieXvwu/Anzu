@@ -144,6 +144,10 @@ executable pages from signed images.
 
 ## Signals and processes (M2)
 
+Asynchronous delivery restores a stub's saved registers and stack before
+building the frame, resuming at the rewritten site or the following
+instruction according to whether the operation has taken effect.
+
 - **Signals.** The runtime keeps each process's guest actions, and each
   guest thread's mask, alternate stack and pending signals in that thread's
   task (found through a host TSD key, which the system-call entry reads
