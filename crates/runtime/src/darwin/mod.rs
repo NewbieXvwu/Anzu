@@ -3,6 +3,7 @@
 //! the program.
 
 mod binder;
+mod dmabuf;
 mod entry;
 mod events;
 mod fault;
@@ -20,6 +21,7 @@ mod syscall;
 mod task;
 mod translated;
 mod uffd;
+mod unixsock;
 mod vm;
 
 use std::ffi::CString;

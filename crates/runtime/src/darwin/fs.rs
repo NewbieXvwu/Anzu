@@ -96,6 +96,8 @@ enum Target {
     Text(Vec<u8>),
     /// A binder device file.
     Device,
+    /// `/dev/dma_heap/system`.
+    DmaHeap,
     /// A file of `/dev/__properties__` ([`super::props`]), by name.
     Prop(&'static str),
 }
@@ -161,6 +163,12 @@ impl Fs {
         if super::binder::is_device(&g) {
             return Ok(Target::Device);
         }
+        if super::dmabuf::is_heap_device(&g) {
+            return Ok(Target::DmaHeap);
+        }
+        if g == "/dev/dma_heap" {
+            return Ok(Target::Dir);
+        }
         match super::props::lookup(&g) {
             Some(Some(name)) => return Ok(Target::Prop(name)),
             Some(None) => return Ok(Target::Dir),
@@ -186,7 +194,7 @@ impl Fs {
             None => r,
         });
         match rest {
-            Some("") | Some("/fd") | Some("/attr") => return Ok(Target::Dir),
+            Some("") | Some("/fd") | Some("/fdinfo") | Some("/attr") => return Ok(Target::Dir),
             Some("/attr/current") => {
                 // No SELinux: every process has the context binder reports.
                 let mut c = DEFAULT_SECURITY_CONTEXT.as_bytes().to_vec();
@@ -221,6 +229,20 @@ impl Fs {
                 } else {
                     Ok(Target::Link(p))
                 };
+            }
+            Some(fd) if fd.starts_with("/fdinfo/") => {
+                let n: i32 = fd[8..].parse().map_err(|_| ENOENT)?;
+                let file = files::get(n).map_err(|_| ENOENT)?;
+                let cloexec = files::cloexec(n) == 1;
+                let text = super::dmabuf::fdinfo(&file, cloexec).unwrap_or_else(|| {
+                    let flags = if cloexec {
+                        crate::dmabuf::LINUX_O_CLOEXEC
+                    } else {
+                        0
+                    };
+                    format!("pos:\t0\nflags:\t0{flags:o}\n")
+                });
+                return Ok(Target::Text(text.into_bytes()));
             }
             Some(_) => return Err(ENOENT),
             None => {}
@@ -348,6 +370,7 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::Dir) => return -EACCES,
             Ok(Target::Text(t)) => return open_text(&t, f),
             Ok(Target::Device) => return super::binder::open(&path, f),
+            Ok(Target::DmaHeap) => return super::dmabuf::open_heap(f),
             Ok(Target::Prop(name)) => {
                 return super::props::open(name, f);
             }
@@ -531,7 +554,7 @@ fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u6
             s.st_nlink = 1;
             0
         }
-        Ok(Target::Device) => {
+        Ok(Target::Device) | Ok(Target::DmaHeap) => {
             s.st_mode = libc::S_IFCHR | 0o666;
             s.st_nlink = 1;
             0
@@ -568,9 +591,8 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     }
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
-        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) | Ok(Target::Prop(_)) => {
-            Err(EINVAL)
-        }
+        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) | Ok(Target::DmaHeap)
+        | Ok(Target::Prop(_)) => Err(EINVAL),
         Ok(Target::File(r)) => std::fs::read_link(&r.host)
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(|e| {
@@ -674,6 +696,9 @@ pub fn lseek(fd: i32, off: u64, whence: u64) -> i64 {
         Ok(f) => f,
         Err(e) => return -e,
     };
+    if let Some(r) = super::dmabuf::lseek(&file, off as i64, whence) {
+        return r;
+    }
     if let Some(d) = file.dir.lock().unwrap().as_mut()
         && w == libc::SEEK_SET
     {

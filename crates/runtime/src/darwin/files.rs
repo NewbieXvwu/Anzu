@@ -20,6 +20,7 @@ use crate::epoll::Epoll;
 use crate::eventfd::EventFd;
 use crate::fdtable::FdTable;
 use crate::timerfd::TimerFd;
+use crate::unix::UnixSocket;
 use crate::waitq::Pollable;
 
 /// A runtime object behind a descriptor.
@@ -29,6 +30,9 @@ pub(super) enum Object {
     Epoll(Arc<Epoll>),
     PropSock(Arc<PropSock>),
     Userfaultfd(Arc<super::uffd::Uffd>),
+    DmaHeap,
+    DmaBuf(super::dmabuf::Open),
+    UnixSock(Arc<UnixSocket<super::unixsock::SharedFile>>),
 }
 
 /// An open file.
@@ -55,6 +59,8 @@ impl Drop for File {
             Some(Object::Epoll(e)) => e.close(),
             Some(Object::PropSock(p)) => p.close(),
             Some(Object::Userfaultfd(u)) => u.close(),
+            Some(Object::UnixSock(s)) => s.close(),
+            Some(Object::DmaHeap) | Some(Object::DmaBuf(_)) => {}
             None => {}
         }
     }
@@ -79,6 +85,8 @@ impl File {
             Some(Object::Epoll(e)) => Some(e.clone() as Arc<dyn Pollable>),
             Some(Object::PropSock(p)) => Some(p.clone() as Arc<dyn Pollable>),
             Some(Object::Userfaultfd(u)) => Some(u.pollable()),
+            Some(Object::UnixSock(s)) => Some(s.clone() as Arc<dyn Pollable>),
+            Some(Object::DmaHeap) | Some(Object::DmaBuf(_)) => None,
             None => self
                 .binder
                 .as_ref()
@@ -127,7 +135,12 @@ pub fn get(fd: i32) -> Result<Arc<File>, i64> {
 /// Installs `file` at the lowest free descriptor; the descriptor, or a
 /// negative errno.
 pub fn install(file: File, cloexec: bool) -> i64 {
-    match with(|t| t.insert(Arc::new(file), cloexec)) {
+    install_arc(Arc::new(file), cloexec)
+}
+
+/// Installs an already-shared `Arc<File>` at the lowest free descriptor.
+pub fn install_arc(file: Arc<File>, cloexec: bool) -> i64 {
+    match with(|t| t.insert(file, cloexec)) {
         Ok(fd) => fd.into(),
         Err(e) => -e,
     }
@@ -223,9 +236,11 @@ pub(super) mod guest;
 /// a slice made from the caller's pointer. Counters use one 64-bit word.
 fn object_io(file: &File, object: &Object, addr: u64, len: u64, read: bool) -> i64 {
     let limit = match object {
-        Object::PropSock(_) => 65536,
+        Object::PropSock(_) | Object::UnixSock(_) => 65536,
         Object::Userfaultfd(u) if read => return super::uffd::read(u, len),
-        Object::Epoll(_) | Object::Userfaultfd(_) => return -EINVAL,
+        Object::Epoll(_) | Object::Userfaultfd(_) | Object::DmaHeap | Object::DmaBuf(_) => {
+            return -EINVAL;
+        }
         Object::TimerFd(_) if !read => return -EINVAL,
         _ => 8,
     };

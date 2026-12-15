@@ -1,0 +1,14 @@
+open dma_heap/system: ok
+alloc 3 pages and flags: ok
+lseek SEEK_END size: ok
+unaligned len rounded up: ok
+bad fd_flags EINVAL: ok
+nonzero heap_flags EINVAL: ok
+two MAP_SHARED mappings share writes: ok
+fork child sees parent writes: ok
+dup keeps same buffer: ok
+SCM_RIGHTS keeps same buffer: ok
+DMA_BUF_IOCTL_SYNC valid: ok
+DMA_BUF_IOCTL_SYNC invalid EINVAL: ok
+DMA_BUF_SET_NAME and fdinfo: ok
+mapping valid after close: ok

@@ -14,6 +14,7 @@ pub mod cgroupfs;
 pub mod cmsg;
 pub mod cpu;
 pub mod cred;
+pub mod dmabuf;
 pub mod epoll;
 pub mod errno;
 pub mod eventfd;
