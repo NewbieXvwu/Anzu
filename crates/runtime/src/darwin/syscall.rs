@@ -565,18 +565,11 @@ pub(super) fn linux_stat(s: &libc::stat, out: u64) -> i64 {
     guest::output(out, &b, 0)
 }
 
-/// Runs `f` on the host descriptor of guest descriptor `fd`, holding its
+/// Runs `f` on the open file of guest descriptor `fd`, holding its
 /// file open meanwhile; `-EBADF` if `fd` is not open.
 fn on_file(fd: u64, f: impl FnOnce(&files::File) -> i64) -> i64 {
     match i32::try_from(fd).map_err(|_| EBADF).and_then(files::get) {
         Ok(file) => f(&file),
-        Err(e) => -e,
-    }
-}
-
-fn on_fd(fd: u64, f: impl FnOnce(i32) -> i64) -> i64 {
-    match i32::try_from(fd).map_err(|_| EBADF).and_then(files::get) {
-        Ok(file) => f(file.fd()),
         Err(e) => -e,
     }
 }
@@ -785,11 +778,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EPOLL_PWAIT => super::events::epoll_pwait(a),
             nr::PPOLL => super::events::ppoll(a),
             nr::CLOSE => files::close(a[0] as i32),
-            nr::FSTAT => on_fd(a[0], |fd| {
-                let mut s: libc::stat = std::mem::zeroed();
-                let r = ret(libc::fstat(fd, &mut s).into());
-                if r == 0 { linux_stat(&s, a[1]) } else { r }
-            }),
+            nr::FSTAT => on_file(a[0], |file| fs::stat_file(file, a[1], linux_stat)),
             nr::EXIT => super::signal::exit_thread((a[0] as i32 & 0xff) << 8),
             nr::EXIT_GROUP if super::task::process().is_first() => libc::_exit(a[0] as i32 & 0xff),
             nr::EXIT_GROUP => super::signal::end_group((a[0] as i32 & 0xff) << 8),
