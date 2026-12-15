@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::MutexGuard;
 
 use anzu_abi::errno::*;
+use anzu_abi::uapi::{P_ALL, P_PID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED};
 
 use super::entry::Frame;
 use super::{files, fs, signal, task, translated};
@@ -248,17 +249,7 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     if crate::signal::wait_options_to_darwin(options).is_none() {
         return -EINVAL;
     }
-    let p = task::process();
-    let children = p.children.lock().unwrap();
-    let c = match wait_child(children, pid as i32, options, |children| {
-        if signal::deliverable_pending() || task::interrupted() {
-            return Err(EINTR);
-        }
-        Ok(p.child_ended
-            .wait_timeout(children, std::time::Duration::from_millis(10))
-            .unwrap()
-            .0)
-    }) {
+    let c = match wait(pid as i32, options as u32 & WNOHANG) {
         Ok(Some(c)) => c,
         Ok(None) => return 0,
         Err(e) => return -e,
@@ -266,7 +257,7 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     // SAFETY: guest pointers to an int and a struct rusage, or null.
     unsafe {
         if status != 0 {
-            *(status as *mut i32) = c.status.unwrap_or(0);
+            *(status as *mut i32) = c.status.unwrap().0;
         }
         if rusage != 0 {
             std::ptr::write_bytes(rusage as *mut libc::rusage, 0, 1);
@@ -275,15 +266,61 @@ pub(super) fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     c.pid.into()
 }
 
+/// Wait for an exit using the same interruptible child queue as wait4.
+/// Anzu records exits, not stop or continue events.
+pub(super) fn waitid(a: [u64; 6]) -> i64 {
+    let options = a[3] as u32;
+    if options & WEXITED == 0
+        || options & !(WEXITED | WNOHANG | WNOWAIT | WSTOPPED | WCONTINUED) != 0
+    {
+        return -EINVAL;
+    }
+    let pid = match a[0] as u32 {
+        P_ALL => 0,
+        P_PID if a[1] as i32 > 0 => a[1] as i32,
+        _ => return -EINVAL,
+    };
+    let info = match wait(pid, options) {
+        Ok(Some(c)) => {
+            let (status, uid) = c.status.unwrap();
+            if a[4] != 0 {
+                // SAFETY: guest rusage buffer, as for wait4.
+                unsafe { std::ptr::write_bytes(a[4] as *mut libc::rusage, 0, 1) };
+            }
+            signal::child_info(c.pid, status, uid)
+        }
+        Ok(None) => [0; 128],
+        Err(e) => return -e,
+    };
+    if a[2] != 0 {
+        // SAFETY: guest siginfo_t output buffer.
+        unsafe { (a[2] as *mut crate::signal::SigInfo).write(info) };
+    }
+    0
+}
+
+fn wait(pid: i32, options: u32) -> Result<Option<task::Child>, i64> {
+    let p = task::process();
+    let children = p.children.lock().unwrap();
+    wait_child(children, pid, options, |children| {
+        if signal::deliverable_pending() || task::interrupted() {
+            return Err(EINTR);
+        }
+        Ok(p.child_ended
+            .wait_timeout(children, std::time::Duration::from_millis(10))
+            .unwrap()
+            .0)
+    })
+}
+
 type Children<'a> = MutexGuard<'a, Vec<task::Child>>;
 
 fn wait_child<'a>(
     mut children: Children<'a>,
     pid: i32,
-    options: u64,
+    options: u32,
     mut sleep: impl FnMut(Children<'a>) -> Result<Children<'a>, i64>,
 ) -> Result<Option<task::Child>, i64> {
-    const WNOHANG: u64 = 1;
     let selects = |c: &task::Child| pid <= 0 || c.pid == pid;
     loop {
         // Another waiter may have reaped the last match while we slept.
@@ -294,7 +331,15 @@ fn wait_child<'a>(
             .iter()
             .position(|c| selects(c) && c.status.is_some())
         {
-            return Ok(Some(children.remove(i)));
+            let child = if options & WNOWAIT != 0 {
+                task::Child {
+                    pid: children[i].pid,
+                    status: children[i].status,
+                }
+            } else {
+                children.remove(i)
+            };
+            return Ok(Some(child));
         }
         if options & WNOHANG != 0 {
             return Ok(None);
