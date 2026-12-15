@@ -180,6 +180,7 @@ impl Aarch64Interp {
             }
             (1, 0b1111) if size == 1 => {
                 // BFDOT (vector)
+                let env = self.fpenv();
                 let mut r = 0u128;
                 for e in 0..width / 32 {
                     let x = fpu::bf_dot_add(
@@ -188,6 +189,7 @@ impl Aarch64Interp {
                         elem(n, 2 * e + 1, 16),
                         elem(m, 2 * e, 16),
                         elem(m, 2 * e + 1, 16),
+                        env,
                     );
                     r |= u128::from(x) << (32 * e);
                 }
@@ -212,6 +214,7 @@ impl Aarch64Interp {
             }
             (1, 0b1101) if size == 1 && q => {
                 // BFMMLA: 2x4 · (2x4)^T BF16 into a 2x2 of single.
+                let env = self.fpenv();
                 let mut r = 0u128;
                 for i in 0..2 {
                     for j in 0..2 {
@@ -223,6 +226,7 @@ impl Aarch64Interp {
                                 elem(n, 4 * i + 2 * k + 1, 16),
                                 elem(m, 4 * j + 2 * k, 16),
                                 elem(m, 4 * j + 2 * k + 1, 16),
+                                env,
                             );
                         }
                         r |= u128::from(sum) << (32 * (2 * i + j));
@@ -314,6 +318,7 @@ impl Aarch64Interp {
                     let rm = reg_field(instr, 16);
                     let mm = self.v[rm];
                     let index = (h << 1) | l;
+                    let env = self.fpenv();
                     for e in 0..width / 32 {
                         let x = fpu::bf_dot_add(
                             elem(d, e, 32),
@@ -321,6 +326,7 @@ impl Aarch64Interp {
                             elem(n, 2 * e + 1, 16),
                             elem(mm, 2 * index, 16),
                             elem(mm, 2 * index + 1, 16),
+                            env,
                         );
                         r |= u128::from(x) << (32 * e);
                     }
