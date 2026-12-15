@@ -61,6 +61,17 @@ def main():
     rootfs = os.environ.get("ANZU_IMAGE_ROOTFS")
     if not rootfs:
         skip("ANZU_IMAGE_ROOTFS is not set")
+    # The VM runs under a fresh art-* directory, unlike javac and d8.
+    # Resolve caller paths here, retaining PATH lookup for a bare command.
+    rootfs = os.path.abspath(rootfs)
+    args.work = os.path.abspath(args.work)
+    args.libart = os.path.abspath(args.libart)
+    args.lib_dir = os.path.abspath(args.lib_dir)
+    if args.image:
+        args.image = os.path.abspath(args.image)
+    if os.path.dirname(args.dalvikvm):
+        args.dalvikvm = os.path.abspath(args.dalvikvm)
+
     apex = os.path.join(rootfs, "apex")
     jars = [os.path.join(apex, jar) for jar in BOOT_JARS]
     missing = [jar for jar in jars if not os.path.isfile(jar)]
@@ -86,6 +97,7 @@ def main():
     for name in ("system", "data"):
         os.mkdir(os.path.join(root, name))
     env = dict(os.environ,
+               ANZU_IMAGE_ROOTFS=rootfs,
                ANDROID_ROOT=os.path.join(root, "system"),
                ANDROID_DATA=os.path.join(root, "data"),
                ANDROID_ART_ROOT=os.path.join(apex, "com.android.art"),
