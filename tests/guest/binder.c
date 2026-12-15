@@ -74,10 +74,12 @@ static int has(const struct got *g, uint32_t cmd) {
     return 0;
 }
 
+static void *manager_area;
 static int open_binder(void) {
     int fd = open("/dev/binder", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
     void *area = mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (!manager_area) manager_area = area;
     return area == MAP_FAILED ? -1 : fd;
 }
 
@@ -184,6 +186,19 @@ int main(void) {
     release.buffer = g.tr.data.ptr.buffer;
     if (talk(sm, &release, sizeof release, NULL)) return 1;
 
+    // binder_alloc_vma_close: a replacement is independent of the open fd.
+    if (munmap(manager_area, AREA)) return 1;
+    unsigned char *fresh = mmap(manager_area, AREA, PROT_READ | PROT_WRITE,
+                                MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (fresh == MAP_FAILED) return 1;
+    memset(fresh, 0xaa, AREA);
+    call.tr.data_size = sizeof pong;
+    call.tr.data.ptr.buffer = (binder_uintptr_t)pong;
+    if (talk(client, &call, sizeof call, &g)) return 1;
+    int retired = talk(sm, NULL, 0, &g) < 0;
+    for (size_t i = 0; i < AREA; i++) retired &= fresh[i] == 0xaa;
+    check("receive area retired", retired);
+    munmap(fresh, AREA);
     check("unknown ioctl", ioctl(sm, _IO('b', 99)) < 0 && errno == EINVAL);
     check("close", close(client) == 0 && close(sm) == 0);
     return failures;

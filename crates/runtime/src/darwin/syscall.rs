@@ -123,34 +123,37 @@ fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     {
         return r;
     }
-    let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
-    if let Some(file) = &file
-        && !noreplace
-        && let Some(r) = super::translated::mmap(file, addr, len, host_prot, f, off)
-    {
-        return r;
-    }
-    // SAFETY: the guest owns its address space; a MAP_FIXED request
-    // replaces whatever it names, as on Linux.
-    let p = unsafe {
-        libc::mmap(
-            addr as *mut libc::c_void,
-            len as usize,
-            host_prot,
-            f,
-            fd,
-            off as libc::off_t,
-        )
-    };
-    if p == libc::MAP_FAILED {
-        return errno();
-    }
-    if noreplace && p as u64 != addr {
-        // SAFETY: p is the mapping just made.
-        unsafe { libc::munmap(p, len as usize) };
-        return -EEXIST;
-    }
-    p as i64
+    let replaced = if f & libc::MAP_FIXED != 0 { len } else { 0 };
+    super::binder::change_mapping(addr, replaced, || {
+        let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
+        if let Some(file) = &file
+            && !noreplace
+            && let Some(r) = super::translated::mmap(file, addr, len, host_prot, f, off)
+        {
+            return r;
+        }
+        // SAFETY: the guest owns its address space; a MAP_FIXED request
+        // replaces whatever it names, as on Linux.
+        let p = unsafe {
+            libc::mmap(
+                addr as *mut libc::c_void,
+                len as usize,
+                host_prot,
+                f,
+                fd,
+                off as libc::off_t,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return errno();
+        }
+        if noreplace && p as u64 != addr {
+            // SAFETY: p is the mapping just made.
+            unsafe { libc::munmap(p, len as usize) };
+            return -EEXIST;
+        }
+        p as i64
+    })
 }
 
 /// Linux clock ids to Darwin ones.
@@ -262,7 +265,10 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i6
     if flags & FIXED == 0 && new_len <= old_len {
         if new_len < old_len {
             // SAFETY: the tail of the guest's own mapping.
-            unsafe { libc::munmap((old + new_len) as *mut _, (old_len - new_len) as usize) };
+            let result = super::binder::unmap(old + new_len, old_len - new_len);
+            if result < 0 {
+                return result;
+            }
             maps.unmap(old + new_len, old_len - new_len);
             forget_uffd(old + new_len, old_len - new_len);
         }
@@ -854,7 +860,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
                     return r;
                 }
                 let mut maps = vm::maps();
-                let r = ret(libc::munmap(a[0] as *mut _, a[1] as usize).into());
+                let r = super::binder::unmap(a[0], a[1]);
                 if r == 0 {
                     maps.unmap(a[0], vm::pages(a[1]));
                     forget_uffd(a[0], vm::pages(a[1]));

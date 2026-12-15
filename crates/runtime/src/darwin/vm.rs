@@ -48,21 +48,24 @@ pub fn move_pages(old: u64, old_len: u64, new_len: u64, to: Option<u64>, keep: b
     let mut max = 0;
     // SAFETY: both ranges belong to the guest; copy = false moves the same
     // memory objects, as Linux moves the same pages.
-    let kr = unsafe {
-        mach2::vm::mach_vm_remap(
-            mach_task_self(),
-            &mut at,
-            moved,
-            0,
-            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-            mach_task_self(),
-            old,
-            0,
-            &mut cur,
-            &mut max,
-            mach2::vm_inherit::VM_INHERIT_COPY,
-        )
-    };
+    let kr = super::binder::change_mapping(dest, new_len, || {
+        let kr = unsafe {
+            mach2::vm::mach_vm_remap(
+                mach_task_self(),
+                &mut at,
+                moved,
+                0,
+                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                mach_task_self(),
+                old,
+                0,
+                &mut cur,
+                &mut max,
+                mach2::vm_inherit::VM_INHERIT_COPY,
+            )
+        };
+        if kr == 0 { 0 } else { -ENOMEM }
+    });
     if kr != 0 {
         if to.is_none() {
             // SAFETY: the reservation made above.
@@ -88,7 +91,7 @@ pub fn move_pages(old: u64, old_len: u64, new_len: u64, to: Option<u64>, keep: b
     }
     if !keep {
         // SAFETY: the old range, now moved.
-        unsafe { libc::munmap(old as *mut _, old_len as usize) };
+        super::binder::unmap(old, old_len);
     }
     dest as i64
 }
@@ -129,7 +132,7 @@ pub(super) fn unmap_all() {
     let mut m = maps();
     for (start, r) in m.iter() {
         // SAFETY: the guest's own mapping; no guest code runs any more.
-        unsafe { libc::munmap(start as *mut _, (r.end - start) as usize) };
+        super::binder::unmap(start, r.end - start);
     }
     m.clear();
     let mm = &super::task::process().uffd;

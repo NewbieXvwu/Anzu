@@ -112,8 +112,30 @@ pub(super) fn interrupt(t: &task::Task) {
     }
 }
 
+static DEVICES: OnceLock<[Device<OwnedFd>; 3]> = OnceLock::new();
+
+/// All device files share the host address space. Take device locks in
+/// fixed order and only around the host operation, never around registration.
+pub(super) fn change_mapping(start: u64, len: u64, change: impl FnOnce() -> i64) -> i64 {
+    let Some([a, b, c]) = DEVICES.get() else {
+        return change();
+    };
+    if len == 0 {
+        return change();
+    }
+    a.change_mapping(start, len, || {
+        b.change_mapping(start, len, || c.change_mapping(start, len, change))
+    })
+}
+
+pub(super) fn unmap(start: u64, len: u64) -> i64 {
+    change_mapping(start, len, || {
+        // SAFETY: caller requests the guest range, validated by Darwin.
+        super::syscall::ret(unsafe { libc::munmap(start as *mut _, len as usize) }.into())
+    })
+}
+
 fn devices() -> &'static [Device<OwnedFd>; 3] {
-    static DEVICES: OnceLock<[Device<OwnedFd>; 3]> = OnceLock::new();
     DEVICES.get_or_init(|| {
         let d = [Device::new(), Device::new(), Device::new()];
         for dev in &d {
@@ -191,19 +213,26 @@ pub(super) fn mmap(file: &File, addr: u64, len: u64, prot: u64, fixed: bool) -> 
         flags |= libc::MAP_FIXED;
     }
     // SAFETY: anonymous memory, at a fixed address only if the guest asked.
-    let p = unsafe {
-        libc::mmap(
-            addr as *mut libc::c_void,
-            len as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            flags,
-            -1,
-            0,
-        )
-    };
-    if p == libc::MAP_FAILED {
-        return Some(errno());
+    let result = change_mapping(addr, if fixed { len } else { 0 }, || {
+        let p = unsafe {
+            libc::mmap(
+                addr as *mut libc::c_void,
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return errno();
+        }
+        p as i64
+    });
+    if result < 0 {
+        return Some(result);
     }
+    let p = result as *mut libc::c_void;
     match devices()[device].mmap(proc, p as u64, len as usize) {
         Ok(()) => Some(p as i64),
         Err(e) => {

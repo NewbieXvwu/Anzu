@@ -229,6 +229,7 @@ enum Item<F> {
 
 /// The receive area of a process, and what is taken in it.
 struct Area {
+    live: bool,
     base: u64,
     len: usize,
     /// Offset to length.
@@ -343,6 +344,7 @@ impl<F> Device<F> {
         }
         let len = len.min(MAX_RECEIVE_LIMIT as usize);
         p.area = Some(Area {
+            live: true,
             base,
             len,
             used: BTreeMap::new(),
@@ -355,6 +357,28 @@ impl<F> Device<F> {
         st.process_frame(proc.0, hello)?;
         st.process_frame(proc.0, ToBroker::SetMaxThreads(max_threads))?;
         Ok(())
+    }
+
+    /// Serialize the host mapping change with delivery, including all its
+    /// scatter/gather writes. Like binder_alloc_vma_close, losing even part
+    /// of the VMA ends the receive area's lifetime. The callback may only
+    /// perform the VM operation and must not reenter this device.
+    pub fn change_mapping(&self, start: u64, len: u64, change: impl FnOnce() -> i64) -> i64 {
+        let mut st = self.lock();
+        let result = change();
+        if result >= 0 && len != 0 {
+            for p in st.procs.values_mut() {
+                if let Some(area) = &mut p.area
+                    && area.live
+                    && start < area.base.saturating_add(area.len as u64)
+                    && area.base < start.saturating_add(len)
+                {
+                    area.live = false;
+                    self.wake.notify_all();
+                }
+            }
+        }
+        result
     }
 
     /// The process closed the device, or died: the driver's release.
@@ -471,7 +495,7 @@ impl<F> Device<F> {
                 if st
                     .procs
                     .get(&thread.proc.0)
-                    .and_then(|p| p.area.as_ref())
+                    .and_then(|p| p.area.as_ref().filter(|a| a.live))
                     .is_none()
                 {
                     return Err(Error::Invalid);
@@ -701,7 +725,7 @@ impl<F> Device<F> {
         if st
             .procs
             .get(&thread.proc.0)
-            .and_then(|p| p.area.as_ref())
+            .and_then(|p| p.area.as_ref().filter(|a| a.live))
             .is_none()
         {
             return Err(Error::Invalid);
@@ -736,6 +760,15 @@ impl<F> Device<F> {
                 host.read(bwr.read_buffer, &mut buf[..start.min(len)])?;
             }
             loop {
+                if !st
+                    .procs
+                    .get(&thread.proc.0)
+                    .and_then(|p| p.area.as_ref())
+                    .is_some_and(|a| a.live)
+                {
+                    st.thread_frame(thread, ToBroker::ExitLooper, Vec::new())?;
+                    return Err(Error::Invalid);
+                }
                 let freeze = st
                     .procs
                     .get(&thread.proc.0)
@@ -1676,7 +1709,7 @@ impl<F> State<F> {
         let offsets_room = offsets_bytes.len().next_multiple_of(8);
         let sg_room = sg_data.len().next_multiple_of(8);
         let ctx_len = if secctx { p.context.len() + 1 } else { 0 };
-        let area = p.area.as_mut().ok_or(Error::Invalid)?;
+        let area = p.area.as_mut().filter(|a| a.live).ok_or(Error::Invalid)?;
         let Some(addr) = area.alloc(data_room + offsets_room + sg_room + ctx_len) else {
             // The broker counted room this area does not have in one piece.
             if d.buffer != NOTHING_TO_RETURN {
