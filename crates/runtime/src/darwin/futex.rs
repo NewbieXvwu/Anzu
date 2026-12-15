@@ -547,10 +547,7 @@ mod tests {
         wake_one(addr);
         let mut mem = Memory;
         robust::Memory::wake(&mut mem, addr);
-        assert_eq!(
-            robust::Memory::compare_exchange(&mut mem, addr, 7, 8),
-            None
-        );
+        assert_eq!(robust::Memory::compare_exchange(&mut mem, addr, 7, 8), None);
 
         // And a page the guest unmapped: waking or touching its old word is
         // a no-op.
@@ -561,10 +558,7 @@ mod tests {
         drop(maps);
         wake_one(addr);
         robust::Memory::wake(&mut mem, addr);
-        assert_eq!(
-            robust::Memory::compare_exchange(&mut mem, addr, 7, 8),
-            None
-        );
+        assert_eq!(robust::Memory::compare_exchange(&mut mem, addr, 7, 8), None);
     }
 
     /// A sibling unmaps and remaps the page holding the lock word while the
