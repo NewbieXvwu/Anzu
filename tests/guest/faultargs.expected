@@ -1,0 +1,12 @@
+execve path: ok
+execve argv array: ok
+execve argv string: ok
+execve argv split string: ok
+execve argv split array: ok
+execve envp array: ok
+execve envp string: ok
+execve envp split array: ok
+execveat argv array: ok
+execveat envp string: ok
+execve good arguments: ok
+execve leaves the process unchanged: ok
