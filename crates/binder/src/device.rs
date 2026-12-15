@@ -72,6 +72,20 @@ pub struct Device<F> {
 /// A binder node identified by its owning process and local `ptr`.
 type NodeKey = (rb::ProcessId, u64);
 
+/// Shadow reference state for one handle held by a process.
+#[derive(Clone, Copy, Debug)]
+struct HandleRef {
+    node: NodeKey,
+    strong: u32,
+    weak: u32,
+}
+
+/// Bookkeeping for one delivered parcel buffer until `BC_FREE_BUFFER`.
+struct BufferRecord {
+    broker_id: u64,
+    handles: Vec<(u32, bool)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FreezeState {
     Thawed,
@@ -121,10 +135,10 @@ struct ProcState {
     /// It is the context manager and wants `BR_TRANSACTION_SEC_CTX`.
     wants_secctx: bool,
     /// Deliveries in the receive area, by their guest address, with the
-    /// broker's number for each.
-    buffers: HashMap<u64, u64>,
-    /// Shadow map from handles received by this process to `(owner, ptr)`.
-    handle_nodes: HashMap<u32, NodeKey>,
+    /// broker's buffer id and handle references held until `BC_FREE_BUFFER`.
+    buffers: HashMap<u64, BufferRecord>,
+    /// Shadow map from handles held by this process to their node and refcounts.
+    handle_nodes: HashMap<u32, HandleRef>,
     freeze: FreezeState,
     sync_recv: bool,
     async_recv: bool,
@@ -211,6 +225,7 @@ struct Delivery<F> {
     offsets: Vec<u8>,
     files: Vec<F>,
     sg: Option<SgPayload<F>>,
+    held_handles: Vec<(u32, bool)>,
 }
 
 enum Inbound<F> {
@@ -367,8 +382,7 @@ impl<F> Device<F> {
             st.context_manager = None;
         }
         st.node_accepts_fds.retain(|(owner, _), _| *owner != proc.0);
-        st.pending_parcels
-            .retain(|p| p.to_proc != proc.0 && p.from_proc != proc.0);
+        st.pending_parcels.retain(|p| p.to_proc != proc.0);
         st.freeze_watches
             .retain(|w| w.watcher != proc.0 && w.target != proc.0);
         let gone: Vec<Thread> = st
@@ -514,6 +528,9 @@ impl<F> Device<F> {
                 else {
                     return Err(Error::Invalid);
                 };
+                if status == -(anzu_abi::errno::EPERM as i32) {
+                    return Err(Error::Permission);
+                }
                 if status != 0 {
                     return Err(Error::Invalid);
                 }
@@ -791,7 +808,91 @@ impl<F> State<F> {
         }
         self.procs
             .get(&proc)
-            .and_then(|p| p.handle_nodes.get(&handle).copied())
+            .and_then(|p| p.handle_nodes.get(&handle).map(|r| r.node))
+    }
+
+    fn resolve_strong_handle(&self, proc: rb::ProcessId, handle: u32) -> Option<NodeKey> {
+        if handle == 0 {
+            return self.context_manager.map(|cm| (cm, 0));
+        }
+        self.procs
+            .get(&proc)
+            .and_then(|p| p.handle_nodes.get(&handle))
+            .filter(|r| r.strong > 0)
+            .map(|r| r.node)
+    }
+
+    fn update_handle_count(
+        &mut self,
+        proc: rb::ProcessId,
+        handle: u32,
+        increment: bool,
+        strong: bool,
+    ) {
+        if increment && handle == 0 {
+            if let Some(cm) = self.context_manager
+                && cm != proc
+                && let Some(p) = self.procs.get_mut(&proc)
+            {
+                let key = (cm, 0);
+                match p.handle_nodes.get_mut(&0) {
+                    Some(entry) if entry.node == key => {
+                        if strong {
+                            entry.strong = entry.strong.saturating_add(1);
+                        } else {
+                            entry.weak = entry.weak.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        p.handle_nodes.insert(
+                            0,
+                            HandleRef {
+                                node: key,
+                                strong: u32::from(strong),
+                                weak: u32::from(!strong),
+                            },
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+            return;
+        }
+        let mut removed = false;
+        if let Some(p) = self.procs.get_mut(&proc)
+            && let Some(entry) = p.handle_nodes.get_mut(&handle)
+        {
+            if strong && entry.strong == 0 {
+                return;
+            }
+            if increment {
+                if strong {
+                    entry.strong = entry.strong.saturating_add(1);
+                } else {
+                    entry.weak = entry.weak.saturating_add(1);
+                }
+            } else {
+                if strong {
+                    entry.strong = entry.strong.saturating_sub(1);
+                } else {
+                    entry.weak = entry.weak.saturating_sub(1);
+                }
+                if entry.strong == 0 && entry.weak == 0 {
+                    p.handle_nodes.remove(&handle);
+                    removed = true;
+                }
+            }
+        }
+        if removed {
+            self.freeze_watches
+                .retain(|w| !(w.watcher == proc && w.handle == handle));
+        }
+    }
+
+    fn release_buffer_handles(&mut self, proc: rb::ProcessId, handles: &[(u32, bool)]) {
+        for &(handle, strong) in handles {
+            self.update_handle_count(proc, handle, false, strong);
+        }
     }
 
     fn has_deliverable_work(&self, thread: Thread) -> bool {
@@ -951,8 +1052,8 @@ impl<F> State<F> {
                             Item::Delivery(d) => {
                                 let matched = self.take_matching_parcel(key.proc.0, d);
                                 if let Some(meta) = matched {
-                                    // Record handle -> NodeKey for every translated handle in this parcel.
-                                    self.record_received_handles(
+                                    // Record handle -> NodeKey and refcounts for every translated handle.
+                                    d.held_handles = self.record_received_handles(
                                         key.proc.0,
                                         &d.data,
                                         &d.offsets,
@@ -1042,18 +1143,32 @@ impl<F> State<F> {
         data: &[u8],
         broker_offsets: &[u8],
         obj_nodes: &[Option<NodeKey>],
-    ) {
+    ) -> Vec<(u32, bool)> {
         let Ok(located) = walk(data, broker_offsets, 0) else {
-            return;
+            return Vec::new();
         };
         let Some(p) = self.procs.get_mut(&to_proc) else {
-            return;
+            return Vec::new();
         };
+        let mut held = Vec::new();
         for (loc, node) in located.iter().zip(obj_nodes.iter()) {
-            if let (Object::Handle { handle, .. }, Some(key)) = (loc.object, *node) {
-                p.handle_nodes.insert(handle, key);
+            if let (Object::Handle { weak, handle, .. }, Some(key)) = (loc.object, *node) {
+                let strong = !weak;
+                let entry = p.handle_nodes.entry(handle).or_insert(HandleRef {
+                    node: key,
+                    strong: 0,
+                    weak: 0,
+                });
+                entry.node = key;
+                if strong {
+                    entry.strong = entry.strong.saturating_add(1);
+                } else {
+                    entry.weak = entry.weak.saturating_add(1);
+                }
+                held.push((handle, strong));
             }
         }
+        held
     }
 
     fn notify_freeze_watchers(&mut self, target: rb::ProcessId, is_frozen: bool) {
@@ -1118,20 +1233,38 @@ impl<F> State<F> {
             }
             Command::FreeBuffer(addr) => {
                 let p = self.procs.get_mut(&proc).ok_or(Error::Invalid)?;
-                let id = p.buffers.remove(&addr);
+                let rec = p.buffers.remove(&addr);
                 if let Some(area) = p.area.as_mut() {
                     area.free(addr);
                 }
-                match id {
+                match rec {
                     // An address the process was not given is passed over, as the driver does.
-                    None | Some(NOTHING_TO_RETURN) => return Ok(()),
-                    Some(id) => ToBroker::FreeBuffer(id),
+                    None => return Ok(()),
+                    Some(rec) => {
+                        self.release_buffer_handles(proc, &rec.handles);
+                        if rec.broker_id == NOTHING_TO_RETURN {
+                            return Ok(());
+                        }
+                        ToBroker::FreeBuffer(rec.broker_id)
+                    }
                 }
             }
-            Command::IncRefs(h) => ToBroker::IncRefs(h),
-            Command::Acquire(h) => ToBroker::Acquire(h),
-            Command::Release(h) => ToBroker::Release(h),
-            Command::DecRefs(h) => ToBroker::DecRefs(h),
+            Command::IncRefs(h) => {
+                self.update_handle_count(proc, h, true, false);
+                ToBroker::IncRefs(h)
+            }
+            Command::Acquire(h) => {
+                self.update_handle_count(proc, h, true, true);
+                ToBroker::Acquire(h)
+            }
+            Command::Release(h) => {
+                self.update_handle_count(proc, h, false, true);
+                ToBroker::Release(h)
+            }
+            Command::DecRefs(h) => {
+                self.update_handle_count(proc, h, false, false);
+                ToBroker::DecRefs(h)
+            }
             Command::IncRefsDone(p) => ToBroker::IncRefsDone(node(p)),
             Command::AcquireDone(p) => ToBroker::AcquireDone(node(p)),
             Command::RegisterLooper => ToBroker::RegisterLooper,
@@ -1331,7 +1464,7 @@ impl<F> State<F> {
                 None => (None, 0, false),
             }
         } else {
-            match self.resolve_handle(from_proc, tr.handle()) {
+            match self.resolve_strong_handle(from_proc, tr.handle()) {
                 Some(key) => {
                     let accepts = self.node_accepts_fds.get(&key).copied().unwrap_or(false);
                     (Some(key.0), key.1, accepts)
@@ -1679,6 +1812,7 @@ impl<F> State<F> {
         let area = p.area.as_mut().ok_or(Error::Invalid)?;
         let Some(addr) = area.alloc(data_room + offsets_room + sg_room + ctx_len) else {
             // The broker counted room this area does not have in one piece.
+            self.release_buffer_handles(thread.proc.0, &d.held_handles);
             if d.buffer != NOTHING_TO_RETURN {
                 let mut out = Vec::new();
                 let frame = ToBroker::FreeBuffer(d.buffer);
@@ -1770,7 +1904,13 @@ impl<F> State<F> {
             host.write(ctx_at, &c)?;
         }
         if let Some(p) = self.procs.get_mut(&thread.proc.0) {
-            p.buffers.insert(addr, d.buffer);
+            p.buffers.insert(
+                addr,
+                BufferRecord {
+                    broker_id: d.buffer,
+                    handles: d.held_handles,
+                },
+            );
         }
         let tr = TransactionData {
             target: d.target.ptr,
@@ -1882,6 +2022,7 @@ fn item_of<F>(frame: FromBroker<'_>, files: &mut Option<Vec<F>>) -> Item<F> {
                 Vec::new()
             },
             sg: None,
+            held_handles: Vec::new(),
         }),
         FromBroker::HelloOk { .. }
         | FromBroker::ThreadOk
