@@ -181,6 +181,7 @@ pub const INTERP_FEATURE_MAP: &[(anzu_interp::Features, Features)] = &[
     (anzu_interp::Features::CSSC, Features::FEAT_CSSC),
     (anzu_interp::Features::HBC, Features::FEAT_HBC),
     (anzu_interp::Features::WFXT, Features::FEAT_WFXT),
+    (anzu_interp::Features::ECV, Features::FEAT_ECV),
 ];
 
 /// Converts an [`anzu_interp::Features`] bitset into [`Features`] via
@@ -1130,7 +1131,7 @@ mod tests {
         assert_eq!(m.hwcap(), 0x2FB3_F7FB);
         assert_eq!(
             m.hwcap2(),
-            HWCAP2_DCPODP | HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_BF16 | HWCAP2_I8MM
+            HWCAP2_DCPODP | HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_BF16 | HWCAP2_I8MM | HWCAP2_ECV
         );
         // SME, SME2, BTI, EBF16 must not be advertised.
         assert_eq!(
@@ -1160,6 +1161,7 @@ mod tests {
                 | HWCAP2_CSSC
                 | HWCAP2_HBC
                 | HWCAP2_WFXT
+                | HWCAP2_ECV
         );
         assert_eq!(
             m.hwcap2()
@@ -1170,7 +1172,6 @@ mod tests {
                     | HWCAP2_SME2P1
                     | HWCAP2_BTI
                     | HWCAP2_EBF16
-                    | HWCAP2_ECV
                     | HWCAP2_AFP
                     | HWCAP2_RPRES),
             0
@@ -1289,7 +1290,8 @@ mod tests {
         assert_eq!(r.get(SYSREG_ID_AA64ISAR0_EL1), Some(0x0021_1001_1021_2120));
         assert_eq!(r.get(SYSREG_ID_AA64ISAR1_EL1), Some(0x0010_1011_0021_1002));
         assert_eq!(r.get(SYSREG_ID_AA64MMFR2_EL1), Some(1 << 32));
-        assert_eq!(r.get(SYSREG_ID_AA64MMFR0_EL1), Some(0xFF00_0000));
+        // TGran4/TGran64 not implemented, ECV=1 (the M4 has FEAT_ECV).
+        assert_eq!(r.get(SYSREG_ID_AA64MMFR0_EL1), Some(0x1000_0000_FF00_0000));
         assert_eq!(r.get(SYSREG_ID_AA64DFR0_EL1), Some(0x6));
         assert_eq!(r.get(SYSREG_ID_AA64PFR1_EL1), Some(0));
         assert_eq!(r.get(SYSREG_ID_AA64ZFR0_EL1), Some(0));
@@ -1443,7 +1445,6 @@ mod tests {
             Features::FEAT_MOPS,
             Features::FEAT_GCS,
             Features::FEAT_EBF16,
-            Features::FEAT_ECV,
             Features::FEAT_AFP,
             Features::FEAT_RPRES,
         ];
@@ -1455,7 +1456,7 @@ mod tests {
             all_defined_cpu |= flag.bits();
         }
         // Every defined single-bit flag in cpu::Features is accounted for
-        // (bits 0..=48, 32 interpreter + 17 host-only/never-advertised).
+        // (bits 0..=48, 33 interpreter + 16 host-only/never-advertised).
         assert_eq!(all_defined_cpu, (1u64 << 49) - 1);
 
         // FEAT_FP16 is the composite of FEAT_FPHP and FEAT_ASIMDHP.
