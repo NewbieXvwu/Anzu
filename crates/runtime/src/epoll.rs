@@ -859,6 +859,88 @@ mod tests {
     use anzu_abi::uapi::EFD_NONBLOCK;
 
     use crate::eventfd::EventFd;
+    #[test]
+    fn stale_poll_and_waiter_cannot_commit_after_rearm() {
+        use std::sync::Barrier;
+        struct Paused {
+            q: WaitQueue,
+            pause: AtomicU32,
+            gate: Barrier,
+        }
+        impl Paused {
+            fn checkpoint(&self, phase: u32) {
+                if self
+                    .pause
+                    .compare_exchange(phase, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    self.gate.wait();
+                    self.gate.wait();
+                }
+            }
+        }
+        impl Pollable for Paused {
+            fn poll_id(&self) -> PollableId {
+                self.q.id()
+            }
+            fn poll_events(&self) -> u32 {
+                self.checkpoint(1);
+                EPOLLIN
+            }
+            fn register_waiter(
+                &self,
+                mask: u32,
+                exclusive: bool,
+                cb: WaitCallback,
+            ) -> Option<WaitKey> {
+                self.checkpoint(2);
+                self.q.register(mask, exclusive, cb)
+            }
+            fn unregister_waiter(&self, key: WaitKey) {
+                self.q.unregister(key);
+            }
+        }
+        let ep = Epoll::create1(0).unwrap();
+        let h = Arc::new(Paused {
+            q: WaitQueue::new(),
+            pause: AtomicU32::new(0),
+            gate: Barrier::new(2),
+        });
+        let t = as_pollable(&h);
+        let arm = |data| EpollEvent::new(EPOLLIN | EPOLLONESHOT, data);
+        for replace in [false, true] {
+            ep.ctl_add(1, &t, arm(1)).unwrap();
+            h.pause.store(1, Ordering::SeqCst);
+            thread::scope(|scope| {
+                let old = scope.spawn(|| ep.collect_ready(&mut [EpollEvent::default()]));
+                h.gate.wait();
+                if replace {
+                    ep.ctl_del(1, &t).unwrap();
+                    ep.ctl_add(1, &t, arm(2)).unwrap();
+                } else {
+                    ep.ctl_mod(1, &t, arm(2)).unwrap();
+                }
+                h.gate.wait();
+                assert_eq!(old.join().unwrap(), Ok(0));
+            });
+            let mut out = [EpollEvent::default()];
+            assert_eq!(ep.collect_ready(&mut out), Ok(1));
+            assert_eq!(out[0].data, 2);
+            h.pause.store(2, Ordering::SeqCst);
+            thread::scope(|scope| {
+                let old = scope.spawn(|| ep.ctl_mod(1, &t, EpollEvent::new(EPOLLOUT, 3)));
+                h.gate.wait();
+                ep.ctl_mod(1, &t, EpollEvent::new(EPOLLPRI, 4)).unwrap();
+                h.gate.wait();
+                old.join().unwrap().unwrap();
+            });
+            assert_eq!(h.q.waiter_count(), 1);
+            assert_eq!(h.q.notify(EPOLLOUT), 0);
+            assert_eq!(h.q.notify(EPOLLPRI), 1);
+            ep.ctl_del(1, &t).unwrap();
+            assert_eq!(h.q.waiter_count(), 0);
+        }
+    }
 
     /// Synthetic pollable for testing `EPOLLERR`, `EPOLLHUP`, `EPOLLRDHUP`,
     /// `EPOLLPRI`, and `supports_poll() == false` (`EPERM`).
