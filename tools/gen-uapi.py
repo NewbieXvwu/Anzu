@@ -226,9 +226,18 @@ def fetch(ref, dest, cache_dir=None):
             data = download_with_retry(url)
             if cache_file is not None:
                 cache_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp_file = cache_file.with_suffix(".tmp")
-                tmp_file.write_bytes(data)
-                os.replace(tmp_file, cache_file)
+                # Independent generators can miss the same cache entry.
+                # Close this writer's private file before atomic publication.
+                tmp = tempfile.NamedTemporaryFile(dir=cache_file.parent,
+                                                  prefix=cache_file.name + ".",
+                                                  suffix=".tmp", delete=False)
+                try:
+                    with tmp:
+                        tmp.write(data)
+                    os.replace(tmp.name, cache_file)
+                except BaseException:
+                    Path(tmp.name).unlink(missing_ok=True)
+                    raise
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             if hasattr(tarfile, "data_filter"):
                 archive.extractall(dest / path, filter="data")
