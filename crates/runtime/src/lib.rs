@@ -22,6 +22,7 @@ pub mod futex;
 pub mod inotify;
 pub mod interp;
 pub mod mm;
+pub mod mount;
 pub mod netlink;
 pub mod pidfd;
 pub mod procfs;
