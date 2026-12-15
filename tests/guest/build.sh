@@ -25,6 +25,7 @@ mkdir -p "$out"
     "$here/files.c" -o "$out/files"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/signals.c" -o "$out/signals"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld "$here/sigwait.c" -o "$out/sigwait"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/sigframe.c" -o "$out/sigframe"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \

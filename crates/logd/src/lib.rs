@@ -12,16 +12,30 @@
 //!   priority specs (such as `*:I`), and forwards entries to a pluggable
 //!   [`Sink`].
 
+pub mod control;
 pub mod format;
+pub mod reader;
 pub mod wire;
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::Arc;
 
+pub use control::{
+    AID_LOG, AID_LOGD, AID_ROOT, CallerCredentials, ControlAction, DEFAULT_PRUNE_LIST,
+    DefaultPermissions, FnPermissionChecker, PermissionChecker, handle_control_bytes,
+    handle_control_command, package_string,
+};
 pub use format::{Filter, FilterParseError, format_binary_payload, format_threadtime};
+pub use reader::{
+    ParseReaderError, ReaderMode, ReaderOptions, ReaderPoll, ReaderSession, ReaderSignal,
+    all_logs_mask, parse_reader_command,
+};
 pub use wire::{
     Credentials, DecodeError, DecodedDatagram, EventValue, LOG_HEADER_SIZE,
-    LOGGER_ENTRY_MAX_PAYLOAD, LogId, LogTime, Payload, Priority, decode_datagram,
+    LOGGER_ENTRY_HEADER_SIZE, LOGGER_ENTRY_MAX_LEN, LOGGER_ENTRY_MAX_PAYLOAD, LogId, LogTime,
+    LoggerEntryPacket, Payload, Priority, decode_datagram, decode_logger_entry,
+    encode_logger_entry,
 };
 
 /// Default per-buffer ring size (`kDefaultLogBufferSize` in `logd/LogSize.h`).
@@ -199,13 +213,25 @@ impl RingBuffer {
     }
 }
 
+/// Opaque handle returned by [`Logd::subscribe_listener`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ListenerId(u64);
+
+/// Callback invoked whenever a new entry is ingested or reader state changes.
+pub type ReaderListener = Arc<dyn Fn() + Send + Sync>;
+
 /// Stand-in `logd` instance holding per-buffer ring stores, sequence counter,
-/// malformed-datagram counter, and an optional [`Sink`].
+/// malformed-datagram counter, prune-list string, reader listeners, permission
+/// checker, and an optional [`Sink`].
 pub struct Logd {
     buffers: [RingBuffer; LogId::COUNT],
     next_sequence: u64,
     dropped_malformed: u64,
+    prune_list: String,
     sink: Option<Box<dyn Sink>>,
+    permissions: Box<dyn PermissionChecker>,
+    listeners: Vec<(ListenerId, ReaderListener)>,
+    next_listener_id: u64,
 }
 
 impl Default for Logd {
@@ -227,13 +253,81 @@ impl Logd {
             buffers: std::array::from_fn(|_| RingBuffer::new(buffer_size)),
             next_sequence: 1,
             dropped_malformed: 0,
+            prune_list: DEFAULT_PRUNE_LIST.to_owned(),
             sink: None,
+            permissions: Box::new(DefaultPermissions),
+            listeners: Vec::new(),
+            next_listener_id: 1,
         }
     }
 
     /// Attaches or replaces the sink notified on every valid ingested entry.
     pub fn set_sink(&mut self, sink: Option<Box<dyn Sink>>) {
         self.sink = sink;
+    }
+
+    /// Replaces the [`PermissionChecker`] used for `/dev/socket/logd` control
+    /// commands and security-log access checks.
+    pub fn set_permission_checker(&mut self, checker: Box<dyn PermissionChecker>) {
+        self.permissions = checker;
+    }
+
+    /// Checks whether `cred` is permitted to perform `action`.
+    #[must_use]
+    pub fn check_permission(&self, cred: &CallerCredentials, action: ControlAction) -> bool {
+        self.permissions.allow(cred, action)
+    }
+
+    /// Returns the currently stored prune list string.
+    #[must_use]
+    pub fn prune_list(&self) -> &str {
+        &self.prune_list
+    }
+
+    /// Replaces the stored prune list string (stored for `getPruneList` /
+    /// `setPruneList`; does not retroactively prune entries).
+    pub fn set_prune_list(&mut self, list: impl Into<String>) {
+        self.prune_list = list.into();
+    }
+
+    /// Subscribes a reader wakeup callback invoked on every newly ingested entry.
+    pub fn subscribe_listener(&mut self, listener: ReaderListener) -> ListenerId {
+        let id = ListenerId(self.next_listener_id);
+        self.next_listener_id += 1;
+        self.listeners.push((id, listener));
+        id
+    }
+
+    /// Unsubscribes a previously registered reader listener.
+    pub fn unsubscribe_listener(&mut self, id: ListenerId) {
+        self.listeners.retain(|(existing, _)| *existing != id);
+    }
+
+    /// Wakes all subscribed reader listeners.
+    pub fn notify_readers(&self) {
+        for (_, listener) in &self.listeners {
+            listener();
+        }
+    }
+
+    /// Opens a `/dev/socket/logdr` [`ReaderSession`] from raw command bytes,
+    /// stripping `LOG_ID_SECURITY` unless permitted by the active
+    /// [`PermissionChecker`].
+    pub fn open_reader(
+        &self,
+        cred: &CallerCredentials,
+        command: &[u8],
+    ) -> Result<ReaderSession, ParseReaderError> {
+        let mut session = ReaderSession::from_command(command)?;
+        let allow_sec = self.check_permission(cred, ControlAction::ReadSecurityLog);
+        session.strip_security_if_denied(allow_sec);
+        Ok(session)
+    }
+
+    /// Executes a `/dev/socket/logd` control command using this instance's
+    /// [`PermissionChecker`] and returns the reply string.
+    pub fn handle_control(&mut self, cred: &CallerCredentials, cmd: &str) -> String {
+        handle_control_command(self, cred, cmd)
     }
 
     /// Sets the ring-buffer size for `log_id`, enforcing `logd`'s
@@ -302,7 +396,10 @@ impl Logd {
         if let Some(sink) = self.sink.as_deref_mut() {
             sink.log(&entry);
         }
-        Ok(self.buffers[decoded.log_id.index()].push(entry))
+        let idx = decoded.log_id.index();
+        self.buffers[idx].push(entry);
+        self.notify_readers();
+        Ok(self.buffers[idx].entries.back().expect("just pushed"))
     }
 }
 

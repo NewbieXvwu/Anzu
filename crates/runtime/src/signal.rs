@@ -512,15 +512,16 @@ impl Thread {
     }
 
     /// Applies mask, `SS_AUTODISARM`, and `SA_RESETHAND` after the signal frame
-    /// has been written to guest memory.
+    /// has been written to guest memory. The handler's mask is `active_mask`,
+    /// the mask in force when the signal was taken, plus the action's mask.
     pub fn commit_delivery(
         &mut self,
         actions: &mut Actions,
         sig: u32,
-        saved_mask: u64,
+        active_mask: u64,
         action: Action,
     ) {
-        self.mask = saved_mask | action.mask;
+        self.mask = active_mask | action.mask;
         if action.flags & SA_NODEFER == 0 {
             self.mask |= bit(sig);
         }

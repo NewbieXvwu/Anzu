@@ -27,6 +27,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anzu_abi::errno::*;
 use anzu_abi::nr;
@@ -86,6 +87,8 @@ static ROUTE_ALL: AtomicBool = AtomicBool::new(false);
 pub(super) struct TaskSignals {
     thread: Shared<Thread>,
     pending: AtomicU64,
+    /// Signals accepted synchronously even while blocked by the guest.
+    wanted: AtomicU64,
     info: Shared<[SigInfo; NSIG as usize]>,
     /// The mask a delivered frame restores while `rt_sigsuspend` has
     /// another.
@@ -98,6 +101,7 @@ impl Default for TaskSignals {
         TaskSignals {
             thread: Shared::new(Thread::default()),
             pending: AtomicU64::new(0),
+            wanted: AtomicU64::new(0),
             info: Shared::new([[0; 128]; NSIG as usize]),
             saved_mask: Shared::new(None),
             switch: Shared::new(Switch {
@@ -114,7 +118,11 @@ struct PendingFrame {
     bytes: [u8; FRAME_SIZE],
     sig: u32,
     saved_ctx: Context,
+    /// The mask the frame restores on `sigreturn`.
     saved_mask: u64,
+    /// The mask in force when the signal was taken; the handler's mask
+    /// builds on it.
+    active_mask: u64,
     delivery: PreparedDelivery,
 }
 
@@ -362,6 +370,9 @@ fn prepare_frame(
     saved_mask: u64,
     esr: Option<u64>,
 ) -> Option<PendingFrame> {
+    // The handler inherits the active mask. Only sigreturn restores the
+    // pre-suspend mask written into the frame below.
+    let active_mask = thread().mask;
     let delivery = thread().prepare_delivery(actions(), ctx, s)?;
     let fault = if SYNCHRONOUS & bit(s) != 0 {
         u64::from_le_bytes(info[16..24].try_into().unwrap())
@@ -384,6 +395,7 @@ fn prepare_frame(
         sig: s,
         saved_ctx: *ctx,
         saved_mask,
+        active_mask,
         delivery,
     })
 }
@@ -411,7 +423,7 @@ fn try_deliver_sigsegv_in_handler(
         if let Some(pf) = prepare_frame(ctx, sig::SIGSEGV, &info, saved_mask, None)
             && guest::write(pf.at, &pf.bytes) == FRAME_SIZE
         {
-            thread().commit_delivery(actions(), sig::SIGSEGV, saved_mask, pf.delivery.action);
+            thread().commit_delivery(actions(), sig::SIGSEGV, pf.active_mask, pf.delivery.action);
             to_mcontext(&pf.delivery.handler, mc);
             return true;
         }
@@ -434,7 +446,7 @@ fn deliver_in_handler(
     if let Some(pf) = prepare_frame(ctx, s, info, saved_mask, esr)
         && guest::write(pf.at, &pf.bytes) == FRAME_SIZE
     {
-        thread().commit_delivery(actions(), s, saved_mask, pf.delivery.action);
+        thread().commit_delivery(actions(), s, pf.active_mask, pf.delivery.action);
         to_mcontext(&pf.delivery.handler, mc);
         return true;
     }
@@ -526,7 +538,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         let sw = unsafe { task.signals.switch.get() };
         let resumed = if let Some(pf) = sw.frame.take() {
             if guest::write(pf.at, &pf.bytes) == FRAME_SIZE {
-                thread().commit_delivery(actions(), pf.sig, pf.saved_mask, pf.delivery.action);
+                thread().commit_delivery(actions(), pf.sig, pf.active_mask, pf.delivery.action);
                 to_mcontext(&sw.ctx, mc);
                 true
             } else {
@@ -581,7 +593,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         // guest code; in host code, the EINTR this caused is enough.
         if in_guest {
             deliver_pending(mc, uc.cast());
-        } else if next_deliverable().is_some() {
+        } else if deliverable_pending() {
             super::futex::signalled(task);
         }
         return;
@@ -637,7 +649,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
     if in_guest {
         deliver_pending(mc, uc.cast());
-    } else if thread().mask & bit(s) == 0 {
+    } else if thread().mask & bit(s) == 0 || sigs().wanted.load(Ordering::SeqCst) & bit(s) != 0 {
         super::futex::signalled(task);
     }
 }
@@ -686,6 +698,13 @@ pub(super) fn queue_to(task: &task::Task, s: u32, info: SigInfo) {
 /// Sends `parent` the `SIGCHLD` for child `pid`, which ended with Linux
 /// wait status `status`.
 pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
+    // The exiting child is still installed, including on a borrowed thread.
+    let uid = super::ids::with(|c| c.uid);
+    let info = child_info(pid, status, uid);
+    parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
+}
+
+pub(super) fn child_info(pid: i32, status: i32, uid: u32) -> SigInfo {
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     let (code, st) = if status & 0x7f == 0 {
@@ -693,10 +712,7 @@ pub(super) fn child_ended(parent: &task::Process, pid: i32, status: i32) {
     } else {
         (CLD_KILLED, status & 0x7f)
     };
-    // The exiting child is still installed, including on a borrowed thread.
-    let uid = super::ids::with(|c| c.uid);
-    let info = siginfo_child(code, pid as u32, uid, st);
-    parent.with_thread(|t| queue_to(t, sig::SIGCHLD, info));
+    siginfo_child(code, pid as u32, uid, st)
 }
 
 /// The signal mask of `t`, the calling thread's task.
@@ -773,7 +789,30 @@ fn restartable(nr: u32) -> bool {
 
 /// Whether a signal the calling thread would take now is pending.
 pub(super) fn deliverable_pending() -> bool {
-    next_deliverable().is_some()
+    pending().load(Ordering::SeqCst) & sigs().wanted.load(Ordering::SeqCst) != 0
+        || next_deliverable().is_some()
+}
+
+/// Wait until a deliverable signal arrives, returning the time left,
+/// or None on expiry. Register before testing pending signals (in
+/// interruptible), so a wake just before parking is remembered.
+pub(super) fn wait_for_signal(timeout: Option<Duration>) -> Option<Duration> {
+    let start = Instant::now();
+    loop {
+        let left = timeout.map(|d| d.saturating_sub(start.elapsed()));
+        if left == Some(Duration::ZERO) {
+            return None;
+        }
+        if deliverable_pending() || task::this().zap.load(Ordering::SeqCst) {
+            return Some(left.unwrap_or_default());
+        }
+        if park() {
+            continue;
+        }
+        super::futex::interruptible(|w| {
+            w.wait_until(timeout.and_then(|d| start.checked_add(d)));
+        });
+    }
 }
 
 /// Answers the system call `frame` holds, then delivers what is pending.
@@ -789,6 +828,7 @@ pub(super) fn syscall(frame: &mut Frame) {
             nr::RT_SIGACTION => sigaction(a[0], a[1], a[2], a[3]),
             nr::RT_SIGPROCMASK => sigprocmask(a[0], a[1], a[2], a[3]),
             nr::RT_SIGPENDING => sigpending(a[0], a[1]),
+            nr::RT_SIGTIMEDWAIT => sigtimedwait(a[0], a[1], a[2], a[3]),
             nr::RT_SIGSUSPEND => sigsuspend(a[0], a[1]),
             nr::SIGALTSTACK => sigaltstack(a[0], a[1], frame as *const Frame as u64 + 816),
             nr::CLONE => super::process::clone(frame, a),
@@ -806,6 +846,7 @@ pub(super) fn syscall(frame: &mut Frame) {
             nr,
             nr::RT_SIGACTION
                 | nr::RT_SIGPROCMASK
+                | nr::RT_SIGTIMEDWAIT
                 | nr::RT_SIGPENDING
                 | nr::RT_SIGSUSPEND
                 | nr::SIGALTSTACK
@@ -844,7 +885,11 @@ pub(super) fn syscall(frame: &mut Frame) {
     }
     let pc = return_pc(frame);
     let mut ctx = frame_context(frame, pc);
-    if r == -EINTR && restartable(nr) && a.flags & SA_RESTART != 0 {
+    // Timed futex waits use Linux restart-block semantics: a caught
+    // signal exposes EINTR even under SA_RESTART. An internal wake with
+    // no handler still retries above.
+    let timed_futex = nr == nr::FUTEX && args[3] != 0;
+    if r == -EINTR && restartable(nr) && !timed_futex && a.flags & SA_RESTART != 0 {
         // Back to the svc, with x0 as the call had it.
         ctx.pc = pc - 4;
         ctx.x[0] = args[0];
@@ -966,6 +1011,47 @@ pub(super) fn with_wait_mask<T>(set: u64, f: impl FnOnce() -> Result<T, i64>) ->
         restore_mask(&old);
     }
     r
+}
+
+fn sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> i64 {
+    if size != 8 {
+        return -EINVAL;
+    }
+    if set == 0 {
+        return -EFAULT;
+    }
+    let delay = if timeout == 0 {
+        None
+    } else {
+        match super::futex::timespec(timeout).and_then(|t| t.to_duration()) {
+            Ok(d) => Some(d),
+            Err(e) => return -e,
+        }
+    };
+    // SAFETY: the guest supplied an arm64 signal set.
+    let wanted = unsafe { (set as *const u64).read_unaligned() } & !UNBLOCKABLE;
+    sigs().wanted.store(wanted, Ordering::SeqCst);
+    let interrupted = wait_for_signal(delay).is_some();
+    let old = block_all();
+    sigs().wanted.store(0, Ordering::SeqCst);
+    // Check even for a zero timeout. Leave unrelated signals pending for
+    // normal delivery on the way back to the guest.
+    let ready = pending().load(Ordering::SeqCst) & wanted;
+    let result = if ready != 0 {
+        let index = ready.trailing_zeros();
+        pending().fetch_and(!(1u64 << index), Ordering::SeqCst);
+        if info != 0 {
+            // SAFETY: host signals are blocked and info names a guest siginfo_t.
+            unsafe { (info as *mut SigInfo).write(sigs().info.get()[index as usize]) };
+        }
+        i64::from(index + 1)
+    } else if interrupted {
+        -EINTR
+    } else {
+        -EAGAIN
+    };
+    restore_mask(&old);
+    result
 }
 
 fn sigsuspend(set: u64, size: u64) -> i64 {
