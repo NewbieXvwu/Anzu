@@ -214,10 +214,13 @@ join and the Linux behaviour they follow.
   locally only when CI is unclear, there is a conflict, or unsafe or
   concurrent code has no test.
 - **After the review.** A pull request with `astra-review: LGTM` and green
-  required CI is merged by `gpt-astra-review` itself, or by the Claude
-  reviewer after a quick check of that comment and the CI results.
-  `gpt-astra-review` never merges its own pull requests; the Claude reviewer
-  merges those after its light review. One
+  required CI is added to the merge queue ("Merge when ready", or "Add to
+  merge queue") by `gpt-astra-review` itself, or by the Claude reviewer
+  after a quick check of that comment and the CI results. The queue tests it
+  on top of the latest `main` and merges it, so nobody merges `main` into a
+  branch by hand only to bring it up to date. `gpt-astra-review` never queues
+  its own pull requests; the Claude reviewer queues those after its light
+  review. One
   with `astra-review: changes requested` waits until its author has pushed
   fixes and the reviewer has posted a new `astra-review:` comment.
 
@@ -228,7 +231,7 @@ isolation between guest processes, or between a guest and the host, is
 recorded privately before it is public.
 
 - **Where.** The reviewer files it as an issue in the private repository
-  `NewbieXvwu/Anzu-security`, with the details, reproduction and test. A
+  `ProjectAnzu/Anzu-security`, with the details, reproduction and test. A
   public issue or review comment about it says only which component is
   affected and links nothing private.
 - **Who fixes it.** `mac-local` or `gpt-astra`, which work from the
