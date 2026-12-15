@@ -292,10 +292,9 @@ where
     // exclusive monitor starts closed.
     cpu.inner.excl = None;
 
-    if lookup(cpu.inner.pc) {
-        return Exit::Translated { pc: cpu.inner.pc };
-    }
-
+    // AArch64 PC alignment faults precede instruction fetch, including
+    // transfer to a translated page after a branch or syscall.
+    let mut check = true;
     loop {
         let start_pc = cpu.inner.pc;
         if start_pc & 3 != 0 {
@@ -307,6 +306,9 @@ where
             };
         }
 
+        if check && lookup(start_pc) {
+            return Exit::Translated { pc: start_pc };
+        }
         let idx = BlockCache::slot_index(start_pc);
         let hit = matches!(&cache.slots[idx], Some(b) if b.start == start_pc);
         if !hit {
@@ -327,20 +329,14 @@ where
 
         match outcome {
             BlockOutcome::Continue { check_lookup } => {
-                if check_lookup && lookup(cpu.inner.pc) {
-                    return Exit::Translated { pc: cpu.inner.pc };
-                }
+                check = check_lookup;
             }
             BlockOutcome::Syscall { imm } => {
                 let next_pc = cpu.inner.pc.wrapping_add(4);
                 cpu.inner.pc = next_pc;
                 cpu.inner.excl = None;
                 syscall(cpu, mem, cache, imm);
-                if (cpu.inner.pc != next_pc || next_pc.is_multiple_of(PAGE_SIZE))
-                    && lookup(cpu.inner.pc)
-                {
-                    return Exit::Translated { pc: cpu.inner.pc };
-                }
+                check = cpu.inner.pc != next_pc || next_pc.is_multiple_of(PAGE_SIZE);
             }
             BlockOutcome::Exit(exit) => {
                 // Cached instructions can bypass step_insn on faults.

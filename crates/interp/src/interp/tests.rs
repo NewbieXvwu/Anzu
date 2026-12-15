@@ -2323,3 +2323,46 @@ fn strip_pac_follows_apple_tcr_layout() {
         0xffff_8000_0000_1000
     );
 }
+
+#[test]
+fn dispatch_checks_alignment_before_translated_lookup() {
+    for op in [
+        None,
+        Some(0xd61f0000u32),
+        Some(0xd65f03c0),
+        Some(0xd63f0000),
+        Some(0xd4000001),
+    ] {
+        for target in 0x30000..0x30004 {
+            let mut mem = scratch();
+            let start = mem.base();
+            mem.map(start, PAGE_SIZE, Prot::rx()).unwrap();
+            let mut cpu = crate::Interpreter::new(target, 0x20000);
+            if let Some(word) = op {
+                mem.write_init(start, &word.to_le_bytes()).unwrap();
+                cpu.set_pc(start);
+                cpu.x_mut()[0] = target;
+                cpu.x_mut()[30] = target;
+            }
+            let mut lookups = Vec::new();
+            let exit = crate::Dispatcher::new().run_until_translated(
+                &mut cpu,
+                &mut mem,
+                &mut DefaultSysRegs::default(),
+                |pc| {
+                    lookups.push(pc);
+                    (0x30000..0x31000).contains(&pc)
+                },
+                |cpu, _, _, _| cpu.set_pc(target),
+            );
+            assert_eq!(cpu.pc(), target);
+            if target == 0x30000 {
+                assert_eq!(exit, crate::Exit::Translated { pc: target });
+            } else {
+                let next = cpu.inner.step(&mut mem, &mut DefaultSysRegs::default());
+                assert_eq!(Some(exit), next, "op {op:?}");
+                assert!(!lookups.contains(&target));
+            }
+        }
+    }
+}
