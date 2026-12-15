@@ -112,7 +112,8 @@ impl Process {
         let p = Process::new(pid);
         p.ppid.store(parent.pid(), Ordering::Relaxed);
         *p.parent.lock().unwrap() = Arc::downgrade(parent);
-        *p.files.lock().unwrap() = parent.files.lock().unwrap().clone();
+        let files = super::files::fork_table(parent);
+        *p.files.lock().unwrap() = files;
         *p.creds.lock().unwrap() = parent.creds.lock().unwrap().clone();
         *p.attrs.lock().unwrap() = parent.attrs.lock().unwrap().fork_clone();
         *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
@@ -306,6 +307,10 @@ pub(super) struct Task {
     pub binder: super::binder::Waiting,
     /// The process the thread belongs to.
     pub process: Arc<Process>,
+    /// The descriptor table the thread shares with the threads it has
+    /// `CLONE_FILES` with, once it has a private one; `None` means the
+    /// process's table in [`Process::files`].
+    pub private_files: Mutex<Option<super::files::Shared>>,
     /// Set when another thread's `execve` ends this one: it exits at its
     /// next system-call return, or at once if it runs guest code.
     pub zap: AtomicBool,
@@ -326,6 +331,7 @@ impl Task {
             futex: Default::default(),
             binder: Default::default(),
             process,
+            private_files: Mutex::new(None),
             zap: AtomicBool::new(false),
             parked: AtomicU64::new(0),
         }
@@ -426,10 +432,29 @@ pub(super) fn not_started() {
     process().starting.fetch_sub(1, Ordering::SeqCst);
 }
 
-/// Gives the calling host thread, a new guest thread, its task.
-pub(super) fn start(tid: i32, clear_tid: u64, process: Arc<Process>) -> Result<(), String> {
+/// The descriptor table a new thread or program of `process` inherits
+/// from the calling thread: its private table when the caller is a thread
+/// of `process` that has unshared one (`CLONE_FILES`), else `None`, which
+/// means the process's table.
+pub(super) fn inherited_files(process: &Arc<Process>) -> Option<super::files::Shared> {
+    let task = current()?;
+    if !Arc::ptr_eq(&task.process, process) {
+        return None;
+    }
+    task.private_files.lock().unwrap().clone()
+}
+
+/// Gives the calling host thread, a new guest thread, its task, sharing
+/// the descriptor table `files`.
+pub(super) fn start(
+    tid: i32,
+    clear_tid: u64,
+    process: Arc<Process>,
+    files: Option<super::files::Shared>,
+) -> Result<(), String> {
     let p = process.clone();
-    let task = Task::new(tid, process);
+    let mut task = Task::new(tid, process);
+    task.private_files = Mutex::new(files);
     task.clear_tid.store(clear_tid, Ordering::Relaxed);
     let r = install(task);
     // A thread that starts while an execve ends the others goes too.

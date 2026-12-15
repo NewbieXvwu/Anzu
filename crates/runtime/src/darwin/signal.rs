@@ -1054,19 +1054,23 @@ struct Start {
     clear_tid: u64,
     mask: u64,
     process: std::sync::Arc<task::Process>,
+    private_files: Option<super::files::Shared>,
 }
 
 /// Starts a guest thread at `ctx` with thread pointer `tp` on a new host
 /// thread. It inherits the caller's signal mask and has no alternate
 /// stack, as after a Linux `clone(CLONE_THREAD)`.
 pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> Result<(), i64> {
+    let process = task::this().process.clone();
+    let private_files = task::inherited_files(&process);
     let start = Box::into_raw(Box::new(Start {
         ctx,
         tp,
         tid,
         clear_tid,
         mask: thread().mask,
-        process: task::this().process.clone(),
+        process,
+        private_files,
     }));
     // The new host thread starts with every host signal blocked, and
     // unblocks the synchronous ones once it has a task.
@@ -1098,8 +1102,8 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
 extern "C" fn thread_start(p: *mut libc::c_void) -> *mut libc::c_void {
     // SAFETY: spawn_thread passed a boxed Start.
     let s = unsafe { Box::from_raw(p.cast::<Start>()) };
-    if let Err(e) =
-        task::start(s.tid, s.clear_tid, s.process.clone()).and_then(|()| host_altstack())
+    if let Err(e) = task::start(s.tid, s.clear_tid, s.process.clone(), s.private_files)
+        .and_then(|()| host_altstack())
     {
         eprintln!("anzu: starting guest thread {}: {e}", s.tid);
         // SAFETY: plain exit.
@@ -1162,6 +1166,7 @@ struct ProgramStart {
     argv: Vec<std::ffi::CString>,
     envp: Vec<std::ffi::CString>,
     mask: u64,
+    private_files: Option<super::files::Shared>,
 }
 
 /// Starts `program` for `process`, a fork child that called `execve`, on a
@@ -1176,6 +1181,7 @@ pub(super) fn spawn_program(
 ) -> Result<(), i64> {
     process.add_starting();
     let p = process.clone();
+    let private_files = task::inherited_files(&process);
     let start = Box::into_raw(Box::new(ProgramStart {
         process,
         pid,
@@ -1183,6 +1189,7 @@ pub(super) fn spawn_program(
         argv,
         envp,
         mask,
+        private_files,
     }));
     // SAFETY: as in spawn_thread; program_start takes over `start`. The
     // caller has every host signal blocked, which the thread inherits.
@@ -1208,7 +1215,9 @@ pub(super) fn spawn_program(
 extern "C" fn program_start(p: *mut libc::c_void) -> *mut libc::c_void {
     // SAFETY: spawn_program passed a boxed ProgramStart.
     let s = unsafe { Box::from_raw(p.cast::<ProgramStart>()) };
-    if let Err(e) = task::start(s.pid, 0, s.process.clone()).and_then(|()| host_altstack()) {
+    if let Err(e) = task::start(s.pid, 0, s.process.clone(), s.private_files.clone())
+        .and_then(|()| host_altstack())
+    {
         eprintln!("anzu: starting process {}: {e}", s.pid);
         // SAFETY: plain exit.
         unsafe { libc::_exit(127) };

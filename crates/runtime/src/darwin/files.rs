@@ -92,9 +92,54 @@ impl File {
     }
 }
 
-/// The calling process's descriptor table.
+/// The descriptor table a thread shares with the threads that have the
+/// same one: a task's private table once it has unshared it with
+/// `CLOSE_RANGE_UNSHARE`, or the process's table.
+pub(super) type Shared = Arc<Mutex<FdTable<Arc<File>>>>;
+
+/// The calling thread's descriptor table: its private one when
+/// `CLOSE_RANGE_UNSHARE` gave it one, the process's table otherwise.
 fn with<R>(f: impl FnOnce(&mut FdTable<Arc<File>>) -> R) -> R {
+    let private =
+        super::task::current().and_then(|task| task.private_files.lock().unwrap().clone());
+    if let Some(table) = private {
+        return f(&mut table.lock().unwrap());
+    }
     f(&mut super::task::process().files.lock().unwrap())
+}
+
+/// The descriptor table a child of `parent` starts with: the calling
+/// thread's table when it is the forking thread of `parent` and has
+/// unshared one, else `parent`'s. `fork(2)` gives the child a copy of the
+/// calling thread's table, not of the process's.
+pub(super) fn fork_table(parent: &Arc<super::task::Process>) -> FdTable<Arc<File>> {
+    if let Some(task) = super::task::current()
+        && Arc::ptr_eq(&task.process, parent)
+    {
+        let private = task.private_files.lock().unwrap().clone();
+        if let Some(table) = private {
+            return table.lock().unwrap().clone();
+        }
+    }
+    parent.files.lock().unwrap().clone()
+}
+
+/// Gives the calling thread a private copy of its descriptor table, for
+/// `CLOSE_RANGE_UNSHARE`. A table that no other thread shares is already
+/// private: Linux's `unshare_fd()` copies only when the table is shared.
+fn unshare_table() {
+    let task = super::task::this();
+    let mut slot = task.private_files.lock().unwrap();
+    let Some(table) = slot.as_ref() else {
+        let copy = super::task::process().files.lock().unwrap().clone();
+        *slot = Some(Arc::new(Mutex::new(copy)));
+        return;
+    };
+    if Arc::strong_count(table) == 1 {
+        return;
+    }
+    let copy = table.lock().unwrap().clone();
+    *slot = Some(Arc::new(Mutex::new(copy)));
 }
 
 fn set_host_cloexec(fd: RawFd, on: bool) {
@@ -173,12 +218,16 @@ const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
 /// `close_range(2)`: closes, or with `CLOSE_RANGE_CLOEXEC` marks
 /// close-on-exec, the open descriptors from `first` to `last`, as
-/// `__close_range()` in Linux's `fs/file.c`. Every guest process has a
-/// table of its own and threads share it, so `CLOSE_RANGE_UNSHARE` gives a
-/// thread no private copy: the range closes for the whole process.
+/// `__close_range()` in Linux's `fs/file.c`. With `CLOSE_RANGE_UNSHARE`
+/// the calling thread first gets a private copy of its descriptor table
+/// (`unshare_fd()`), then the close or CLOEXEC applies only to that table:
+/// threads that shared the old table keep their descriptors unchanged.
 pub fn close_range(first: u32, last: u32, flags: u32) -> i64 {
     if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
         return -EINVAL;
+    }
+    if flags & CLOSE_RANGE_UNSHARE != 0 {
+        unshare_table();
     }
     // Dropped after the lock, as in `close`.
     let closed = with(|t| t.close_range(first, last, flags & CLOSE_RANGE_CLOEXEC != 0));
