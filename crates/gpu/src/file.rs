@@ -626,6 +626,15 @@ impl<B: Backend + 'static> DrmFile<B> {
     ) -> Result<(), i64> {
         let fd = read_i32(kbuf, 8);
         let dmabuf = mem.get_dmabuf(fd)?;
+        // Creating a GEM handle on a 3D-enabled file runs
+        // `drm_gem_handle_create_tail` (`drivers/gpu/drm/drm_gem.c`) ->
+        // `virtio_gpu_gem_object_open` (`drivers/gpu/drm/virtio/virtgpu_gem.c`),
+        // which calls `virtio_gpu_create_context` when the file still has no
+        // context. Do this before inserting the handle so an error does not
+        // leak a handle.
+        if self.device.lock().unwrap().backend.features().has_virgl_3d {
+            self.ensure_context()?;
+        }
         let handle = self.prime_dmabuf_to_handle(&dmabuf);
         write_u32(kbuf, 0, handle);
         Ok(())
@@ -664,6 +673,15 @@ impl<B: Backend + 'static> DrmFile<B> {
         let size = page_align(u64::from(raw_size)).ok_or(EINVAL)?;
         if size == 0 || size > u64::from(u32::MAX) {
             return Err(EINVAL);
+        }
+
+        // `virtio_gpu_mode_dumb_create` -> `virtio_gpu_gem_create` ->
+        // `drm_gem_handle_create_tail` (`drivers/gpu/drm/drm_gem.c`) ->
+        // `virtio_gpu_gem_object_open` (`drivers/gpu/drm/virtio/virtgpu_gem.c`)
+        // implicitly initializes the default 3D context when `has_virgl_3d` is
+        // enabled.
+        if self.device.lock().unwrap().backend.features().has_virgl_3d {
+            self.ensure_context()?;
         }
 
         let params = ResourceCreateParams {

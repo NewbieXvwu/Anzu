@@ -9,14 +9,15 @@
 use anzu_abi::drm::{
     DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB,
     DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
-    DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,
+    DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,
     DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
     DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_RDWR,
     VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE, VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
     VIRTGPU_BLOB_FLAG_USE_SHAREABLE, VIRTGPU_BLOB_MEM_GUEST, VIRTGPU_BLOB_MEM_HOST3D,
-    VIRTGPU_BLOB_MEM_HOST3D_GUEST,
+    VIRTGPU_BLOB_MEM_HOST3D_GUEST, VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
+    VIRTGPU_CONTEXT_PARAM_NUM_RINGS, VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN,
 };
-use anzu_abi::errno::{EBADF, EFAULT, EINVAL, ENOENT, ENOSYS};
+use anzu_abi::errno::{EBADF, EEXIST, EFAULT, EINVAL, ENOENT, ENOMEM, ENOSYS};
 use anzu_gpu::{
     BackendFeatures, DrmDevice, DrmFile, FakeBackend, NoMemory, TestMemory, TransferBox,
 };
@@ -739,5 +740,222 @@ fn prime_export_double_import_and_resource_lifetime_rule() {
     assert_eq!(
         device.with_backend(|b| b.destroyed_resources().to_vec()),
         vec![res_id]
+    );
+}
+
+fn encode_context_init(num_params: u32, params_ptr: u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    put_u32(&mut b, 0, num_params);
+    put_u64(&mut b, 8, params_ptr);
+    b
+}
+
+fn encode_context_param(param: u64, value: u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    put_u64(&mut b, 0, param);
+    put_u64(&mut b, 8, value);
+    b
+}
+
+#[test]
+fn mode_create_dumb_and_prime_import_implicitly_create_3d_context() {
+    // Regression test for #457: on Linux (`drivers/gpu/drm/virtio/virtgpu_gem.c`,
+    // `virtio_gpu_gem_object_open`), creating a GEM handle on a 3D file via
+    // `MODE_CREATE_DUMB` or `PRIME_FD_TO_HANDLE` lazily creates the default
+    // context so a subsequent `VIRTGPU_CONTEXT_INIT` returns `EEXIST`.
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file_a = device.open();
+    let mut file_b = device.open();
+    let mut mem = TestMemory::new();
+
+    assert!(file_a.context().is_none());
+    let mut dumb = encode_create_dumb(32, 32, 32);
+    file_a
+        .ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb, &mut mem)
+        .unwrap();
+    let handle_a = get_u32(&dumb, 16);
+
+    assert_eq!(file_a.context().map(|c| c.ctx_id), file_a.ctx_id());
+    assert_eq!(device.with_backend(|b| b.created_contexts().len()), 1);
+
+    let mut ctx_init = encode_context_init(0, 0);
+    assert_eq!(
+        file_a.ioctl(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut ctx_init, &mut mem),
+        Err(EEXIST)
+    );
+
+    // Export the dumb buffer from file_a and import it on a fresh 3D file_b.
+    let mut export = encode_prime(handle_a, DRM_CLOEXEC, -1);
+    file_a
+        .ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut export, &mut mem)
+        .unwrap();
+    let prime_fd = get_i32(&export, 8);
+
+    assert!(file_b.context().is_none());
+    let mut import = encode_prime(0, 0, prime_fd);
+    file_b
+        .ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut import, &mut mem)
+        .unwrap();
+
+    assert_eq!(file_b.context().map(|c| c.ctx_id), file_b.ctx_id());
+    assert_eq!(device.with_backend(|b| b.created_contexts().len()), 2);
+
+    let mut ctx_init_b = encode_context_init(0, 0);
+    assert_eq!(
+        file_b.ioctl(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut ctx_init_b, &mut mem),
+        Err(EEXIST)
+    );
+}
+
+#[test]
+fn failed_dumb_create_and_prime_import_do_not_create_context_or_leak() {
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file_a = device.open();
+    let mut file_b = device.open();
+    let mut mem = TestMemory::new();
+
+    // Invalid dumb-buffer arguments (`EINVAL`) must not create a context.
+    let mut bad_dumb = encode_create_dumb(32, 32, 24);
+    assert_eq!(
+        file_a.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut bad_dumb, &mut mem),
+        Err(EINVAL)
+    );
+    assert!(file_a.context().is_none());
+
+    // Invalid PRIME fd (`EBADF`) must not create a context.
+    let mut bad_prime = encode_prime(0, 0, 999);
+    assert_eq!(
+        file_a.ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut bad_prime, &mut mem),
+        Err(EBADF)
+    );
+    assert!(file_a.context().is_none());
+    assert!(device.with_backend(|b| b.created_contexts().is_empty()));
+
+    // Explicit `VIRTGPU_CONTEXT_INIT` still succeeds afterwards.
+    let mut ctx_init = encode_context_init(0, 0);
+    file_a
+        .ioctl(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut ctx_init, &mut mem)
+        .unwrap();
+
+    // Create and export a dumb buffer from file_a so file_b can attempt import
+    // while `create_context` is injected to fail.
+    let mut dumb = encode_create_dumb(16, 16, 32);
+    file_a
+        .ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb, &mut mem)
+        .unwrap();
+    let mut export = encode_prime(get_u32(&dumb, 16), DRM_CLOEXEC, -1);
+    file_a
+        .ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut export, &mut mem)
+        .unwrap();
+    let prime_fd = get_i32(&export, 8);
+
+    device.with_backend_mut(|b| b.set_fail_create_context(Some(ENOMEM)));
+
+    let mut dumb_b = encode_create_dumb(16, 16, 32);
+    assert_eq!(
+        file_b.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb_b, &mut mem),
+        Err(ENOMEM)
+    );
+    assert_eq!(file_b.gem_handle_count(), 0);
+    assert_eq!(device.with_backend(|b| b.created_resources().len()), 1);
+
+    let mut import_b = encode_prime(0, 0, prime_fd);
+    assert_eq!(
+        file_b.ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut import_b, &mut mem),
+        Err(ENOMEM)
+    );
+    assert_eq!(file_b.gem_handle_count(), 0);
+}
+
+#[test]
+fn explicit_context_init_is_preserved_across_dumb_create_and_prime_import() {
+    let device = DrmDevice::new(FakeBackend::new());
+    let mut file_a = device.open();
+    let mut file_b = device.open();
+    let mut mem = TestMemory::new();
+
+    let mut params = [0u8; 32];
+    params[..16].copy_from_slice(&encode_context_param(
+        u64::from(VIRTGPU_CONTEXT_PARAM_CAPSET_ID),
+        u64::from(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN),
+    ));
+    params[16..].copy_from_slice(&encode_context_param(
+        u64::from(VIRTGPU_CONTEXT_PARAM_NUM_RINGS),
+        4,
+    ));
+    let params_ptr = mem.alloc_bytes(&params);
+
+    let mut init_a = encode_context_init(2, params_ptr);
+    file_a
+        .ioctl(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut init_a, &mut mem)
+        .unwrap();
+    let mut init_b = encode_context_init(2, params_ptr);
+    file_b
+        .ioctl(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut init_b, &mut mem)
+        .unwrap();
+
+    let mut dumb = encode_create_dumb(16, 16, 32);
+    file_a
+        .ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb, &mut mem)
+        .unwrap();
+    let mut export = encode_prime(get_u32(&dumb, 16), DRM_CLOEXEC, -1);
+    file_a
+        .ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut export, &mut mem)
+        .unwrap();
+    let mut import = encode_prime(0, 0, get_i32(&export, 8));
+    file_b
+        .ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut import, &mut mem)
+        .unwrap();
+
+    assert_eq!(
+        file_a.context().unwrap().capset_id,
+        Some(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN)
+    );
+    assert_eq!(file_a.context().unwrap().num_rings, 4);
+    assert_eq!(
+        file_b.context().unwrap().capset_id,
+        Some(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN)
+    );
+    assert_eq!(file_b.context().unwrap().num_rings, 4);
+    assert_eq!(device.with_backend(|b| b.created_contexts().len()), 2);
+}
+
+#[test]
+fn mode_create_dumb_and_prime_import_2d_only_skip_context_creation() {
+    let features = BackendFeatures {
+        has_virgl_3d: false,
+        has_context_init: false,
+        ..BackendFeatures::default()
+    };
+    let device = DrmDevice::new(FakeBackend::new().with_features(features));
+    let mut file_a = device.open();
+    let mut file_b = device.open();
+    let mut mem = TestMemory::new();
+
+    let mut dumb = encode_create_dumb(16, 16, 32);
+    file_a
+        .ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb, &mut mem)
+        .unwrap();
+    let mut export = encode_prime(get_u32(&dumb, 16), DRM_CLOEXEC, -1);
+    file_a
+        .ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut export, &mut mem)
+        .unwrap();
+    let mut import = encode_prime(0, 0, get_i32(&export, 8));
+    file_b
+        .ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut import, &mut mem)
+        .unwrap();
+
+    assert!(file_a.context().is_none());
+    assert!(file_b.context().is_none());
+    assert!(device.with_backend(|b| b.created_contexts().is_empty()));
+
+    let mut ctx_init = encode_context_init(0, 0);
+    assert_eq!(
+        file_a.ioctl(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut ctx_init, &mut mem),
+        Err(EINVAL)
+    );
+    assert_eq!(
+        file_b.ioctl(DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut ctx_init, &mut mem),
+        Err(EINVAL)
     );
 }
