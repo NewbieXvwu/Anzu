@@ -16,11 +16,15 @@
 //!   with `NLM_F_MULTI` messages that carry the request's sequence number and
 //!   the requester's port ID, followed by `NLMSG_DONE`. `NLMSG_DONE` comes in
 //!   its own datagram, except after an `AF_INET6`-only address dump, where
-//!   Linux appends it to the last one.
+//!   Linux appends it to the last one. Dumps of tables the model does not
+//!   hold (`RTM_GETNEIGH`, `RTM_GETRULE`, …) are empty: only `NLMSG_DONE`.
+//!   A dump ends the processing of its datagram.
 //! - A single `RTM_GETLINK` looks up `ifi_index` when it is positive, else
 //!   `IFLA_IFNAME` or `IFLA_ALT_IFNAME` (`EINVAL` with neither, `ENODEV`
 //!   when nothing matches). A single `AF_INET6` `RTM_GETADDR` looks up
-//!   `IFA_ADDRESS` or `IFA_LOCAL`.
+//!   `IFA_ADDRESS` or `IFA_LOCAL` (`EADDRNOTAVAIL` when nothing matches).
+//!   Other single requests, route lookups among them, fail with
+//!   `EOPNOTSUPP`.
 //! - `NLM_F_ACK` produces `NLMSG_ERROR` with error 0, `NLM_F_CAPPED` and
 //!   only the request header. Errors echo the whole request.
 //! - Changes (`RTM_NEW*`, `RTM_DEL*`, `RTM_SET*`) need `CAP_NET_ADMIN` in
