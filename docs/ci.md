@@ -35,6 +35,8 @@ gh variable delete ANZU_MAC_RUNNER               # SME job on self-hosted runner
 
 ## When the macOS jobs are skipped
 
+- `guest / art` runs only on `main`, the daily run and manual runs until
+  translated `dalvikvm64` runs Hello (#179); pull requests skip it.
 - A draft pull request runs only the Linux jobs. Marking it ready for review
   starts a run with the macOS jobs.
 - A pull request whose files cannot change the macOS build or run skips them:
