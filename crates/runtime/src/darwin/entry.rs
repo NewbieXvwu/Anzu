@@ -107,7 +107,7 @@ global_asm!(
     ldr w10, [x10, {check_flag}@PAGEOFF]
     cbz w10, 1f
     ldr w10, [x9]
-    cbnz w10, {asm_fail}
+    cbnz w10, 9f
 1:
     mov w10, #1
     str w10, [x9]
@@ -134,11 +134,11 @@ _anzu_syscall_exit_clear_in_host:
     ldr w10, [x10, {check_flag}@PAGEOFF]
     cbz w10, 2f
     ldr w10, [x9]
-    cbnz w10, {asm_fail}
+    cbnz w10, 9f
     .if \sme
     mrs x10, S3_3_C13_C0_5
     cmp x10, x11
-    b.ne {asm_fail}
+    b.ne 9f
     .endif
 2:
     ldp x9, x10, [sp, #256]
@@ -150,6 +150,10 @@ _anzu_syscall_exit_clear_in_host:
     ANZU_SAVE_RESTORE ldp
     add sp, sp, #800
     ret
+    // Mach-O has no relocation for a conditional branch to an external
+    // symbol, so the invariant checks above branch here instead.
+9:
+    b {asm_fail}
     .endm
 
     .text
@@ -166,10 +170,10 @@ _anzu_enter:
     ldr w6, [x6, {check_flag}@PAGEOFF]
     cbz w6, 3f
     ldr w5, [x4]
-    cbz w5, {asm_fail}
+    cbz w5, 9f
     cbz x3, 3f
     mrs x5, S3_3_C13_C0_5
-    cbnz x5, {asm_fail}
+    cbnz x5, 9f
 3:
     cbz x3, 1f
     msr S3_3_C13_C0_5, x2
@@ -181,11 +185,11 @@ _anzu_enter_clear_in_host:
     ldr w6, [x6, {check_flag}@PAGEOFF]
     cbz w6, 4f
     ldr w5, [x4]
-    cbnz w5, {asm_fail}
+    cbnz w5, 9f
     cbz x3, 4f
     mrs x5, S3_3_C13_C0_5
     cmp x5, x2
-    b.ne {asm_fail}
+    b.ne 9f
 4:
     mov sp, x1
     mov x16, x0
@@ -220,6 +224,9 @@ _anzu_enter_clear_in_host:
     mov x30, xzr
     msr nzcv, xzr
     br x16
+    // Invariant check failure (see ANZU_ENTRY).
+9:
+    b {asm_fail}
 
     // The runtime's SIGTRAP handler recognises this instruction and
     // resumes the context the runtime left for it (see signal.rs).
