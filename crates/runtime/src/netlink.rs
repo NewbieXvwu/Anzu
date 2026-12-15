@@ -117,6 +117,10 @@ struct SocketState {
     queued_bytes: usize,
     enobufs_pending: bool,
     queue: VecDeque<Datagram>,
+    /// Reply datagrams from a port-zero handler that did not fit in `rcvbuf`
+    /// when the request was sent. They move into `queue` in order as the
+    /// reader frees space, as Linux continues a dump from `recvmsg`.
+    deferred: VecDeque<Datagram>,
 }
 
 struct SocketInner {
@@ -166,6 +170,60 @@ impl SocketInner {
                 Ok(())
             }
             None => Err(ENOBUFS),
+        }
+    }
+
+    /// Queues the replies of a port-zero handler in order. A reply that does
+    /// not fit in the receive buffer now is kept in `deferred` and moved into
+    /// `queue` as the reader frees space, as Linux continues a dump from
+    /// `recvmsg`. A multipart reply therefore completes in order instead of
+    /// silently losing its tail under receive pressure, with or without
+    /// `NETLINK_NO_ENOBUFS`. Multicast and peer datagrams keep the overflow
+    /// report-and-drop behavior of [`enqueue`](Self::enqueue).
+    fn enqueue_replies(&self, replies: Vec<Vec<u8>>) {
+        let mut notify = 0u32;
+        {
+            let mut st = self.state.lock().unwrap();
+            for reply in replies {
+                let dgram = Datagram {
+                    payload: reply,
+                    sender_pid: 0,
+                    sender_groups: 0,
+                    cred: KERNEL_UCRED,
+                };
+                // The first datagram is admitted even when it alone exceeds
+                // `rcvbuf`, as Linux `netlink_attachskb` admits the first skb
+                // so that an empty queue always makes progress.
+                let fits = st.deferred.is_empty()
+                    && (st.queue.is_empty()
+                        || st.queued_bytes.saturating_add(dgram.payload.len()) <= st.rcvbuf);
+                if fits {
+                    st.queued_bytes = st.queued_bytes.saturating_add(dgram.payload.len());
+                    st.queue.push_back(dgram);
+                    notify |= EPOLLIN | EPOLLRDNORM;
+                } else {
+                    st.deferred.push_back(dgram);
+                }
+            }
+        }
+        if notify != 0 {
+            self.waitq.notify(notify);
+        }
+    }
+
+    /// Moves deferred replies into `queue` while they fit, preserving order.
+    /// A reply is always admitted into an empty queue (Linux first-skb rule),
+    /// so a multipart reply larger than `rcvbuf` still drains completely.
+    fn promote_deferred(st: &mut SocketState) {
+        while let Some(next) = st.deferred.front() {
+            let fits = st.queue.is_empty()
+                || st.queued_bytes.saturating_add(next.payload.len()) <= st.rcvbuf;
+            if !fits {
+                break;
+            }
+            let dgram = st.deferred.pop_front().unwrap();
+            st.queued_bytes = st.queued_bytes.saturating_add(dgram.payload.len());
+            st.queue.push_back(dgram);
         }
     }
 }
@@ -275,6 +333,7 @@ impl NetlinkHub {
                 queued_bytes: 0,
                 enobufs_pending: false,
                 queue: VecDeque::new(),
+                deferred: VecDeque::new(),
             }),
             waitq: WaitQueue::new(),
         });
@@ -593,14 +652,7 @@ impl NetlinkSocket {
                 Arc::clone(&tbl.handler)
             };
             let replies = handler.handle_unicast(my_pid, payload)?;
-            for reply in replies {
-                let _ = self.inner.enqueue(Datagram {
-                    payload: reply,
-                    sender_pid: 0,
-                    sender_groups: 0,
-                    cred: KERNEL_UCRED,
-                });
-            }
+            self.inner.enqueue_replies(replies);
             return Ok(payload.len());
         }
 
@@ -694,6 +746,8 @@ impl NetlinkSocket {
             let popped = st.queue.pop_front();
             if let Some(ref d) = popped {
                 st.queued_bytes = st.queued_bytes.saturating_sub(d.payload.len());
+                // The reader freed space: continue the deferred multipart reply.
+                SocketInner::promote_deferred(&mut st);
             }
             popped
         };
@@ -1312,5 +1366,41 @@ mod tests {
     #[test]
     fn unicast_multipart_replies_drain_with_notifications_prefill_and_peek() {
         run_multipart_case(false, true, true);
+    }
+
+    /// A reply larger than the whole receive buffer is admitted to an empty
+    /// queue, as Linux `netlink_attachskb` always accepts the first skb, so
+    /// the reader makes progress instead of waiting for room that never comes.
+    #[test]
+    fn unicast_reply_larger_than_rcvbuf_is_admitted() {
+        struct OversizedProto;
+        impl NetlinkProtocol for OversizedProto {
+            fn handle_unicast(
+                &self,
+                _sender_pid: u32,
+                _payload: &[u8],
+            ) -> Result<Vec<Vec<u8>>, i64> {
+                Ok(vec![vec![b'x'; RECORD_LEN * 3]])
+            }
+        }
+
+        let hub = NetlinkHub::new();
+        hub.register_protocol(0 /* NETLINK_ROUTE */, Arc::new(OversizedProto));
+        let sock = hub.socket(SOCK_DGRAM | SOCK_NONBLOCK, 0).unwrap();
+        sock.bind(nl_addr(0, 0), 0x306).unwrap();
+        sock.setsockopt_u32(SOL_SOCKET, SO_RCVBUF, RCVBUF).unwrap();
+        sock.setsockopt_u32(SOL_NETLINK, NETLINK_NO_ENOBUFS, 1)
+            .unwrap();
+
+        let sent = sock.sendmsg(Some(nl_addr(0, 0)), b"big", 0x306, KERNEL_UCRED);
+        assert_eq!(sent, Ok(3));
+        let mut buf = [0u8; 512];
+        let msg = sock.recvmsg(&mut buf, 0, None).unwrap();
+        assert_eq!(msg.len, RECORD_LEN * 3);
+        assert_eq!(msg.flags, 0);
+        assert_eq!(
+            sock.recvmsg(&mut buf, MSG_DONTWAIT, None).err(),
+            Some(EAGAIN)
+        );
     }
 }
