@@ -6,19 +6,23 @@ jobs pass.
 
 ## Which macOS runner
 
-The macOS jobs run on GitHub's runners, which are free for this public
-repository. The owner's self-hosted Macs (`self-hosted, macOS, ARM64,
-anzu-mac`) run only `guest / sme`: the guest programs with `--tp sme`,
-which needs FEAT_SME, which GitHub's runners lack.
+Pull requests skip `guest / macos` and `guest / art-boot`; the merge queue
+is their macOS gate, so each change runs them once, on top of the latest
+`main`. In the queue `guest / macos` runs on the owner's self-hosted Macs
+(`self-hosted, macOS, ARM64, anzu-mac`), so it never waits behind other runs
+for GitHub's few macOS runners. The other macOS jobs run on GitHub's
+runners, which are free for this public repository. The self-hosted Macs
+also run `guest / sme`: the guest programs with `--tp sme`, which needs
+FEAT_SME, which GitHub's runners lack.
 
-| Run | macOS jobs | `guest / sme` |
-| --- | --- | --- |
-| Push to `main` | GitHub's `macos-26` | self-hosted |
-| Pull request from a branch of this repository | GitHub's `macos-26` | self-hosted if it changes thread-pointer code, otherwise skipped |
-| Pull request from a fork | GitHub's `macos-26` | skipped |
-| Merge queue | GitHub's `macos-26` | skipped |
-| Daily schedule | GitHub's `macos-15` | skipped |
-| Manual run | the runner chosen in the form | skipped |
+| Run | `guest / macos` | `guest / art-boot` | `guest / sme` |
+| --- | --- | --- | --- |
+| Push to `main` | GitHub's `macos-26` | GitHub's `macos-26` | self-hosted |
+| Pull request from a branch of this repository | skipped | skipped | self-hosted if it changes thread-pointer code, otherwise skipped |
+| Pull request from a fork | skipped | skipped | skipped |
+| Merge queue | self-hosted | skipped | skipped |
+| Daily schedule | GitHub's `macos-15` | GitHub's `macos-15` | skipped |
+| Manual run | the runner chosen in the form | the runner chosen in the form | skipped |
 
 Thread-pointer code is `crates/translate`, `crates/interp`, `crates/elf`,
 the Darwin entry, signal, fork, task and translated-code modules,
@@ -27,33 +31,31 @@ workflows; the pattern is in `ci.yml`. The self-hosted runners never run
 code from a fork's pull request. The
 `Interpreter Diff` workflow runs on GitHub's `macos-15` and `macos-26`.
 
-The merge queue on `main` requires the Linux jobs and `guest / macos`;
-`guest / sme` is never required, so the self-hosted Macs never hold up a
-merge.
+The merge queue on `main` requires the Linux jobs and `guest / macos`; a
+skipped required job counts as passed, so pull requests can enter the queue
+without a macOS run. `guest / sme` is never required.
 
 Setting the repository variable `ANZU_MAC_RUNNER` to `github` (Settings →
-Secrets and variables → Actions → Variables) skips `guest / sme`, so no job
-waits for the self-hosted runners. A self-hosted job waits while no runner
+Secrets and variables → Actions → Variables) skips `guest / sme` and runs the
+queue's `guest / macos` on GitHub's `macos-26`, so no job waits for the
+self-hosted runners. A self-hosted job waits while no runner
 with the `anzu-mac` label is online; it does not fall back by itself, so set
 the variable while the runners are off for long. Delete it, or set any other
 value, to use them again.
 
 ```sh
 gh variable set ANZU_MAC_RUNNER --body github   # no self-hosted jobs
-gh variable delete ANZU_MAC_RUNNER               # SME job on self-hosted runners
+gh variable delete ANZU_MAC_RUNNER               # self-hosted runners again
 ```
 
 ## When the macOS jobs are skipped
 
 - `guest / art` runs only on `main`, the daily run and manual runs until
-  translated `dalvikvm64` runs Hello (#179); pull requests skip it.
-- A draft pull request runs only the Linux jobs. Marking it ready for review
-  starts a run with the macOS jobs.
-- A pull request whose files cannot change the macOS build or run skips them:
-  documentation, templates, `experiments/`, `tests/guest/run.sh` (qemu only),
-  the generator scripts and the Linux-only workflows. The list is in the
-  `changes` job of `.github/workflows/ci.yml`; anything not on it runs them.
-- Pushes to `main` always run them.
+  translated `dalvikvm64` runs Hello (#179); pull requests and the merge
+  queue skip it.
+- Pull requests skip `guest / macos` and `guest / art-boot`; the merge queue
+  runs `guest / macos`, and `main` runs both on every push.
+- A draft pull request also skips `guest / sme`.
 
 ## Self-hosted runner requirements
 
