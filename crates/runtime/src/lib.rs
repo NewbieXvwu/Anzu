@@ -33,6 +33,8 @@ pub mod signal;
 pub mod signalfd;
 pub mod sigqueue;
 pub mod stack;
+#[cfg(any(test, target_vendor = "apple"))]
+mod thread_group;
 pub mod timerfd;
 pub mod tmpfs;
 pub mod uffd;

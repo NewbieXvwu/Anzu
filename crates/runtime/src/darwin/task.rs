@@ -38,12 +38,10 @@ pub(super) struct Process {
     /// thread, with what puts the parent back.
     pub borrow: Mutex<Option<Box<super::fork::Borrow>>>,
     /// Live guest threads, by thread id.
-    threads: Mutex<HashMap<i32, usize>>,
+    threads: Mutex<crate::thread_group::ThreadGroup>,
     /// The Linux wait status of the first thread, if it left while others
     /// ran on.
     first_exit: AtomicI32,
-    /// Host threads created for guest threads that have no task yet.
-    starting: AtomicUsize,
     /// Set while one thread's `execve` ends the others.
     execing: AtomicBool,
     /// The task of the thread that has the others stopped for an emulated
@@ -84,9 +82,8 @@ impl Process {
             children: Mutex::new(Vec::new()),
             child_ended: Condvar::new(),
             borrow: Mutex::new(None),
-            threads: Mutex::new(HashMap::new()),
+            threads: Mutex::default(),
             first_exit: AtomicI32::new(-1),
-            starting: AtomicUsize::new(0),
             execing: AtomicBool::new(false),
             stopper: AtomicUsize::new(0),
             stop_gen: AtomicU64::new(0),
@@ -140,28 +137,29 @@ impl Process {
 
     /// Whether the process has one thread and starts no other.
     pub fn is_single_threaded(&self) -> bool {
-        self.threads.lock().unwrap().len() == 1 && self.starting.load(Ordering::SeqCst) == 0
+        let threads = self.threads.lock().unwrap();
+        threads.live.len() == 1 && threads.starting == 0
     }
 
     /// Forgets thread `tid`, which leaves without [`exit`].
     pub fn remove_thread(&self, tid: i32) {
-        self.threads.lock().unwrap().remove(&tid);
+        self.threads.lock().unwrap().live.remove(&tid);
     }
 
     /// Counts a host thread about to start a guest thread here, until
     /// [`start`].
     pub fn add_starting(&self) {
-        self.starting.fetch_add(1, Ordering::SeqCst);
+        self.threads.lock().unwrap().reserve();
     }
 
     /// Undoes [`Process::add_starting`] for a thread that was not created.
     pub fn remove_starting(&self) {
-        self.starting.fetch_sub(1, Ordering::SeqCst);
+        self.threads.lock().unwrap().cancel();
     }
 
     /// The number of live guest threads.
     pub fn thread_count(&self) -> usize {
-        self.threads.lock().unwrap().len()
+        self.threads.lock().unwrap().live.len()
     }
 
     /// Calls `f` with one live thread of this process, its first if it
@@ -169,8 +167,9 @@ impl Process {
     pub fn with_thread<R>(&self, f: impl FnOnce(&Task) -> R) -> Option<R> {
         let threads = self.threads.lock().unwrap();
         let t = threads
+            .live
             .get(&self.pid())
-            .or_else(|| threads.values().next())?;
+            .or_else(|| threads.live.values().next())?;
         // SAFETY: a task leaves the table before it is freed, and the lock
         // keeps it there.
         Some(f(unsafe { &*(*t as *const Task) }))
@@ -260,7 +259,7 @@ pub(super) fn with_task<R>(tgid: Option<i32>, tid: i32, f: impl FnOnce(&Task) ->
     };
     for p in procs {
         let threads = p.threads.lock().unwrap();
-        if let Some(&t) = threads.get(&tid) {
+        if let Some(&t) = threads.live.get(&tid) {
             // SAFETY: a task leaves the table before it is freed, and the
             // lock keeps it there.
             return Some(f(unsafe { &*(t as *const Task) }));
@@ -369,7 +368,7 @@ pub(super) fn init() -> Result<(), String> {
     ANZU_TASK_KEY.store(key, Ordering::SeqCst);
     process();
     let first = FIRST.get().expect("created above").clone();
-    let task = install(Task::new(first.pid(), first))?;
+    let task = install(Task::new(first.pid(), first), false)?;
     if direct(key) != task.cast() {
         return Err("this host's thread-specific data layout is not the expected one".into());
     }
@@ -377,7 +376,7 @@ pub(super) fn init() -> Result<(), String> {
 }
 
 /// Makes `task` the calling host thread's and records it as live.
-fn install(task: Task) -> Result<*mut Task, String> {
+fn install(task: Task, reserved: bool) -> Result<*mut Task, String> {
     let tid = task.tid();
     let task = Box::into_raw(Box::new(task));
     let key = ANZU_TASK_KEY.load(Ordering::Relaxed);
@@ -389,7 +388,12 @@ fn install(task: Task) -> Result<*mut Task, String> {
     }
     // SAFETY: just made, and freed only by its own thread.
     let p = unsafe { &(*task).process };
-    p.threads.lock().unwrap().insert(tid, task as usize);
+    let mut threads = p.threads.lock().unwrap();
+    if reserved {
+        threads.finish_start(tid, task as usize);
+    } else {
+        threads.live.insert(tid, task as usize);
+    }
     Ok(task)
 }
 
@@ -400,7 +404,7 @@ pub(super) fn next_tid() -> i32 {
     let in_use = |id: i32| {
         all.iter().any(|p| {
             p.pid() == id
-                || p.threads.lock().unwrap().contains_key(&id)
+                || p.threads.lock().unwrap().live.contains_key(&id)
                 || p.children.lock().unwrap().iter().any(|c| c.pid == id)
         })
     };
@@ -418,12 +422,12 @@ pub(super) fn next_tid() -> i32 {
 
 /// Counts a host thread about to start a guest thread, until [`start`].
 pub(super) fn starting() {
-    process().starting.fetch_add(1, Ordering::SeqCst);
+    process().add_starting();
 }
 
 /// Undoes [`starting`] for a thread that was not created.
 pub(super) fn not_started() {
-    process().starting.fetch_sub(1, Ordering::SeqCst);
+    process().remove_starting();
 }
 
 /// Gives the calling host thread, a new guest thread, its task.
@@ -431,7 +435,7 @@ pub(super) fn start(tid: i32, clear_tid: u64, process: Arc<Process>) -> Result<(
     let p = process.clone();
     let task = Task::new(tid, process);
     task.clear_tid.store(clear_tid, Ordering::Relaxed);
-    let r = install(task);
+    let r = install(task, true);
     // A thread that starts while an execve ends the others goes too.
     if p.execing.load(Ordering::SeqCst)
         && let Ok(t) = r
@@ -439,7 +443,9 @@ pub(super) fn start(tid: i32, clear_tid: u64, process: Arc<Process>) -> Result<(
         // SAFETY: just installed, and only this thread frees it.
         unsafe { (*t).zap.store(true, Ordering::SeqCst) };
     }
-    p.starting.fetch_sub(1, Ordering::SeqCst);
+    if r.is_err() {
+        p.remove_starting();
+    }
     let t = r?;
     // SAFETY: just installed, and only this thread frees it.
     wait_while_stopped(unsafe { &*t });
@@ -458,7 +464,7 @@ pub(super) fn install_forked(
     let mut task = Task::new(tid, process);
     task.exit_stack = exit_stack;
     task.clear_tid.store(clear_tid, Ordering::Relaxed);
-    install(task)
+    install(task, false)
 }
 
 /// Makes `parent` the calling host thread's task again and frees the
@@ -493,15 +499,19 @@ pub(super) fn zap_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
     }
     let me = this() as *const Task as usize;
     loop {
-        let others: Vec<usize> = {
+        let (others, starting): (Vec<usize>, _) = {
             let threads = p.threads.lock().unwrap();
-            threads
-                .iter()
-                .filter(|&(_, &t)| t != me)
-                .map(|(_, &t)| t)
-                .collect()
+            (
+                threads
+                    .live
+                    .iter()
+                    .filter(|&(_, &t)| t != me)
+                    .map(|(_, &t)| t)
+                    .collect(),
+                threads.starting,
+            )
         };
-        if others.is_empty() && p.starting.load(Ordering::SeqCst) == 0 {
+        if others.is_empty() && starting == 0 {
             break;
         }
         if stop_requested(this()) {
@@ -512,7 +522,7 @@ pub(super) fn zap_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
             // Asking again is harmless; a thread may have been between
             // checks the first time. The lock keeps the task alive.
             let threads = p.threads.lock().unwrap();
-            if threads.values().any(|&x| x == t) {
+            if threads.live.values().any(|&x| x == t) {
                 // SAFETY: still in the table, so not freed.
                 let task = unsafe { &*(t as *const Task) };
                 task.zap.store(true, Ordering::SeqCst);
@@ -527,8 +537,8 @@ pub(super) fn zap_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
     t.tid.store(pid, Ordering::Relaxed);
     t.clear_tid.store(0, Ordering::Relaxed);
     let mut threads = p.threads.lock().unwrap();
-    threads.remove(&old);
-    threads.insert(pid, me);
+    threads.live.remove(&old);
+    threads.live.insert(pid, me);
     p.first_exit.store(-1, Ordering::Relaxed);
     p.execing.store(false, Ordering::SeqCst);
     true
@@ -565,27 +575,31 @@ pub(super) fn stop_others(wake: impl Fn(&Task), park: impl Fn()) -> bool {
     }
     let gen_ = p.stop_gen.fetch_add(1, Ordering::SeqCst) + 1;
     loop {
-        let others: Vec<usize> = {
+        let (others, starting): (Vec<usize>, _) = {
             let threads = p.threads.lock().unwrap();
-            threads
-                .values()
-                .copied()
-                .filter(|&x| {
-                    // SAFETY: in the table, so not freed.
-                    x != me
-                        && unsafe { &*(x as *const Task) }
-                            .parked
-                            .load(Ordering::SeqCst)
-                            != gen_
-                })
-                .collect()
+            (
+                threads
+                    .live
+                    .values()
+                    .copied()
+                    .filter(|&x| {
+                        // SAFETY: in the table, so not freed.
+                        x != me
+                            && unsafe { &*(x as *const Task) }
+                                .parked
+                                .load(Ordering::SeqCst)
+                                != gen_
+                    })
+                    .collect(),
+                threads.starting,
+            )
         };
-        if others.is_empty() && p.starting.load(Ordering::SeqCst) == 0 {
+        if others.is_empty() && starting == 0 {
             return true;
         }
         for x in others {
             let threads = p.threads.lock().unwrap();
-            if threads.values().any(|&y| y == x) {
+            if threads.live.values().any(|&y| y == x) {
                 // SAFETY: still in the table, so not freed.
                 wake(unsafe { &*(x as *const Task) });
             }
@@ -654,11 +668,11 @@ pub(super) fn exit(status: i32) {
     let tid = t.tid();
     let p = &t.process;
     let mut threads = p.threads.lock().unwrap();
-    threads.remove(&tid);
+    let last = threads.leave(tid);
     if tid == p.pid() {
         p.first_exit.store(status, Ordering::Relaxed);
     }
-    if threads.is_empty() {
+    if last {
         let first = p.first_exit.load(Ordering::Relaxed);
         let status = if first >= 0 { first } else { status };
         drop(threads);

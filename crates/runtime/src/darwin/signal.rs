@@ -1085,13 +1085,14 @@ pub(super) fn spawn_thread(ctx: Context, tp: u64, tid: i32, clear_tid: u64) -> R
         libc::pthread_attr_destroy(&mut attr);
         r
     };
-    restore_mask(&old);
     if r != 0 {
         task::not_started();
+        restore_mask(&old);
         // SAFETY: the thread was not created, so `start` is still ours.
         drop(unsafe { Box::from_raw(start) });
         return Err(EAGAIN);
     }
+    restore_mask(&old);
     Ok(())
 }
 
