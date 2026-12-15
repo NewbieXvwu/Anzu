@@ -85,7 +85,9 @@ jobs:
     # a Mac. Draft pull requests skip it; docs/ci.md says which runner.
     needs: [sources, boot-root]
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ${{ github.event_name == 'schedule' && 'macos-15' || github.event_name == 'workflow_dispatch' && inputs.macos || vars.ANZU_MAC_RUNNER != 'github' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","anzu-mac"]') || 'macos-26' }}
+    # GitHub's runners only until #247 is fixed: host ART hangs at heap start-up
+    # on the self-hosted macOS 27 runners.
+    runs-on: ${{ github.event_name == 'schedule' && 'macos-15' || github.event_name == 'workflow_dispatch' && inputs.macos || 'macos-26' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4

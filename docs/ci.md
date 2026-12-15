@@ -13,7 +13,8 @@ Linux jobs pass.
 | Daily schedule | GitHub's `macos-15` |
 | Manual run | the runner chosen in the form |
 
-The self-hosted runners never run code from a fork's pull request.
+The self-hosted runners never run code from a fork's pull request. `art /
+macos` stays on GitHub's runners until host ART runs on macOS 27 (#247).
 
 Setting the repository variable `ANZU_MAC_RUNNER` to `github` (Settings →
 Secrets and variables → Actions → Variables) sends every self-hosted run to
