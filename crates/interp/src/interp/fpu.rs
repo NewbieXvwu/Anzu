@@ -1869,8 +1869,8 @@ mod tests {
     }
 
     /// `FEAT_AFP`: each expectation was checked against `FADD`/`FMUL`/
-    /// `FMAX`/`FMAXNM`/`FMIN`/`FNEG`/`FABS`/`FRECPE`/`FRSQRTE`/`FRECPS` on an
-    /// Apple M5 with the same `FPCR`.
+    /// `FMAX`/`FMAXNM`/`FMIN`/`FMINNM`/`FNEG`/`FABS`/`FRECPE`/`FRSQRTE`/
+    /// `FRECPS` on an Apple M5 with the same `FPCR`.
     #[test]
     fn afp_fiz_and_ah() {
         const AH: u32 = FPCR_AH;
@@ -1881,11 +1881,15 @@ mod tests {
         let fmax: Op = |a, b, e| max_min(a, b, true, false, S, e);
         let fmin: Op = |a, b, e| max_min(a, b, false, false, S, e);
         let fmaxnm: Op = |a, b, e| max_min(a, b, true, true, S, e);
+        let fminnm: Op = |a, b, e| max_min(a, b, false, true, S, e);
         let frecpe: Op = |a, _, e| recip_est(a, S, e);
         let frsqrte: Op = |a, _, e| rsqrt_est(a, S, e);
         let frecps: Op = |a, b, e| step_fused(a, b, false, S, e);
         let tiny = 1; // the smallest single-precision subnormal
+        let tiny_neg = 0x8000_0001; // its negative
         let (one, inf, q, sn) = (0x3F80_0000, 0x7F80_0000, 0x7FC0_0001, 0x7F80_0002);
+        let qsn = 0x7FC0_0002; // the quieted form of `sn`
+        let (zp, zn) = (0, 0x8000_0000);
         // (1 − 2^-23)·(2^-126 + 2^-149): tiny before rounding, not after.
         let (ta, tb) = (0x3F7F_FFFE, 0x0080_0001);
         #[rustfmt::skip]
@@ -1913,13 +1917,42 @@ mod tests {
             ("fmax", fmax, AH | FZ, tiny, 0, tiny, IDC),
             ("fmaxnm", fmaxnm, AH, q, 0x7FC0_0002, q, 0),
             ("fmaxnm", fmaxnm, AH, q, one, one, 0),
-            // AH: estimates and steps flush and raise nothing.
+            // AH: estimates and steps flush and raise nothing. Under FZ alone
+            // a subnormal input flushes with IDC; estimates still report
+            // divide-by-zero for the flushed zero, while steps return 2.0.
             ("frecpe", frecpe, AH, 0, 0, inf, 0),
             ("frecpe", frecpe, 0, 0, 0, inf, DZC),
+            ("frecpe", frecpe, FZ, tiny, 0, inf, IDC | DZC),
+            ("frecpe", frecpe, AH | FZ, tiny, 0, inf, 0),
+            ("frecpe", frecpe, FZ, tiny_neg, 0, 0xFF80_0000, IDC | DZC),
+            ("frecpe", frecpe, AH | FZ, tiny_neg, 0, 0xFF80_0000, 0),
+            ("frecpe", frecpe, FPCR_FIZ, tiny, 0, inf, DZC),
             ("frecpe", frecpe, AH, tiny, 0, inf, 0),
             ("frecpe", frecpe, AH, 0x7F80_0001, 0, q, 0),
+            ("frsqrte", frsqrte, 0, 0xBF80_0000, 0, 0x7FC0_0000, IOC),
             ("frsqrte", frsqrte, AH, 0xBF80_0000, 0, 0xFFC0_0000, 0),
+            ("frsqrte", frsqrte, FZ, tiny, 0, inf, IDC | DZC),
+            ("frsqrte", frsqrte, AH | FZ, tiny, 0, inf, 0),
+            ("frsqrte", frsqrte, FZ, tiny_neg, 0, 0xFF80_0000, IDC | DZC),
+            ("frsqrte", frsqrte, AH | FZ, tiny_neg, 0, 0xFF80_0000, 0),
+            ("frsqrte", frsqrte, FPCR_FIZ, tiny, 0, inf, DZC),
+            ("frecps", frecps, 0, inf, 0, 0x4000_0000, 0),
+            ("frecps", frecps, 0, 0, inf, 0x4000_0000, 0),
             ("frecps", frecps, AH, inf, 0, 0x4000_0000, 0),
+            ("frecps", frecps, AH, 0, inf, 0x4000_0000, 0),
+            ("frecps", frecps, AH, 0xFF80_0000, 0, 0x4000_0000, 0),
+            ("frecps", frecps, AH, 0, 0xFF80_0000, 0x4000_0000, 0),
+            ("frecps", frecps, FZ, tiny, one, 0x4000_0000, IDC),
+            ("frecps", frecps, AH | FZ, tiny, one, 0x4000_0000, 0),
+            ("frecps", frecps, FZ, one, tiny, 0x4000_0000, IDC),
+            ("frecps", frecps, AH | FZ, one, tiny, 0x4000_0000, 0),
+            ("frecps", frecps, FZ, tiny_neg, one, 0x4000_0000, IDC),
+            ("frecps", frecps, AH | FZ, tiny_neg, one, 0x4000_0000, 0),
+            ("frecps", frecps, FZ, tiny, inf, 0x4000_0000, IDC),
+            ("frecps", frecps, AH | FZ, tiny, inf, 0x4000_0000, 0),
+            ("frecps", frecps, FZ, tiny, 0, 0x4000_0000, IDC),
+            ("frecps", frecps, AH | FZ, tiny, 0, 0x4000_0000, 0),
+            ("frecps", frecps, FPCR_FIZ, tiny, one, 0x4000_0000, 0),
             // AH: tininess is detected after rounding.
             ("fmul", fmul, AH, ta, tb, 0x0080_0000, IXC),
             ("fmul", fmul, 0, ta, tb, 0x0080_0000, IXC | UFC),
@@ -1935,11 +1968,112 @@ mod tests {
                 "{name} {a:#x} {b:#x} fpcr={fpcr:#x}"
             );
         }
-        // AH: FNEG/FABS leave a NaN alone.
-        let ah = Env { fpcr: AH, fpsr: 0 };
-        assert_eq!(neg(q, S, ah), q);
-        assert_eq!(neg(q, S, env()), 0xFFC0_0001);
-        assert_eq!(abs(0xFFC0_0001, S, ah), 0xFFC0_0001);
+        // FMAX/FMIN/FMAXNM/FMINNM with both operand orders for qNaN, sNaN and
+        // opposite signed zeros, under AH=0 and AH=1. Pairs in order:
+        // (q,one), (one,q), (sn,one), (one,sn), (q,sn), (sn,q), (+0,-0), (-0,+0).
+        #[rustfmt::skip]
+        let minmax: &[(&str, Op, u32, u64, u64, u64, u32)] = &[
+            // FMAX with AH=0.
+            ("fmax", fmax, 0, q, one, q, 0),
+            ("fmax", fmax, 0, one, q, q, 0),
+            ("fmax", fmax, 0, sn, one, qsn, IOC),
+            ("fmax", fmax, 0, one, sn, qsn, IOC),
+            ("fmax", fmax, 0, q, sn, qsn, IOC),
+            ("fmax", fmax, 0, sn, q, qsn, IOC),
+            ("fmax", fmax, 0, zp, zn, zp, 0),
+            ("fmax", fmax, 0, zn, zp, zp, 0),
+            // FMAX with AH=1.
+            ("fmax", fmax, AH, q, one, one, IOC),
+            ("fmax", fmax, AH, one, q, q, IOC),
+            ("fmax", fmax, AH, sn, one, one, IOC),
+            ("fmax", fmax, AH, one, sn, sn, IOC),
+            ("fmax", fmax, AH, q, sn, sn, IOC),
+            ("fmax", fmax, AH, sn, q, q, IOC),
+            ("fmax", fmax, AH, zp, zn, zn, 0),
+            ("fmax", fmax, AH, zn, zp, zp, 0),
+            // FMIN with AH=0.
+            ("fmin", fmin, 0, q, one, q, 0),
+            ("fmin", fmin, 0, one, q, q, 0),
+            ("fmin", fmin, 0, sn, one, qsn, IOC),
+            ("fmin", fmin, 0, one, sn, qsn, IOC),
+            ("fmin", fmin, 0, q, sn, qsn, IOC),
+            ("fmin", fmin, 0, sn, q, qsn, IOC),
+            ("fmin", fmin, 0, zp, zn, zn, 0),
+            ("fmin", fmin, 0, zn, zp, zn, 0),
+            // FMIN with AH=1.
+            ("fmin", fmin, AH, q, one, one, IOC),
+            ("fmin", fmin, AH, one, q, q, IOC),
+            ("fmin", fmin, AH, sn, one, one, IOC),
+            ("fmin", fmin, AH, one, sn, sn, IOC),
+            ("fmin", fmin, AH, q, sn, sn, IOC),
+            ("fmin", fmin, AH, sn, q, q, IOC),
+            ("fmin", fmin, AH, zp, zn, zn, 0),
+            ("fmin", fmin, AH, zn, zp, zp, 0),
+            // FMAXNM with AH=0.
+            ("fmaxnm", fmaxnm, 0, q, one, one, 0),
+            ("fmaxnm", fmaxnm, 0, one, q, one, 0),
+            ("fmaxnm", fmaxnm, 0, sn, one, qsn, IOC),
+            ("fmaxnm", fmaxnm, 0, one, sn, qsn, IOC),
+            ("fmaxnm", fmaxnm, 0, q, sn, qsn, IOC),
+            ("fmaxnm", fmaxnm, 0, sn, q, qsn, IOC),
+            ("fmaxnm", fmaxnm, 0, zp, zn, zp, 0),
+            ("fmaxnm", fmaxnm, 0, zn, zp, zp, 0),
+            // FMAXNM with AH=1.
+            ("fmaxnm", fmaxnm, AH, q, one, one, 0),
+            ("fmaxnm", fmaxnm, AH, one, q, one, 0),
+            ("fmaxnm", fmaxnm, AH, sn, one, qsn, IOC),
+            ("fmaxnm", fmaxnm, AH, one, sn, qsn, IOC),
+            ("fmaxnm", fmaxnm, AH, q, sn, q, IOC),
+            ("fmaxnm", fmaxnm, AH, sn, q, qsn, IOC),
+            ("fmaxnm", fmaxnm, AH, zp, zn, zp, 0),
+            ("fmaxnm", fmaxnm, AH, zn, zp, zp, 0),
+            // FMINNM with AH=0.
+            ("fminnm", fminnm, 0, q, one, one, 0),
+            ("fminnm", fminnm, 0, one, q, one, 0),
+            ("fminnm", fminnm, 0, sn, one, qsn, IOC),
+            ("fminnm", fminnm, 0, one, sn, qsn, IOC),
+            ("fminnm", fminnm, 0, q, sn, qsn, IOC),
+            ("fminnm", fminnm, 0, sn, q, qsn, IOC),
+            ("fminnm", fminnm, 0, zp, zn, zn, 0),
+            ("fminnm", fminnm, 0, zn, zp, zn, 0),
+            // FMINNM with AH=1.
+            ("fminnm", fminnm, AH, q, one, one, 0),
+            ("fminnm", fminnm, AH, one, q, one, 0),
+            ("fminnm", fminnm, AH, sn, one, qsn, IOC),
+            ("fminnm", fminnm, AH, one, sn, qsn, IOC),
+            ("fminnm", fminnm, AH, q, sn, q, IOC),
+            ("fminnm", fminnm, AH, sn, q, qsn, IOC),
+            ("fminnm", fminnm, AH, zp, zn, zn, 0),
+            ("fminnm", fminnm, AH, zn, zp, zn, 0),
+        ];
+        for &(name, op, fpcr, a, b, want, flags) in minmax {
+            let mut e = Env { fpcr, fpsr: 0 };
+            let got = op(a, b, &mut e);
+            assert_eq!(
+                (got, e.fpsr),
+                (want, flags),
+                "{name} {a:#x} {b:#x} fpcr={fpcr:#x}"
+            );
+        }
+        // FABS/FNEG on qNaN and sNaN: under AH=0 they clear or flip the sign
+        // bit; under AH=1 a NaN passes through unchanged. Neither raises
+        // invalid for a signalling NaN.
+        let (qneg, snneg) = (0xFFC0_0001, 0xFF80_0002);
+        for (a, abs0, abs1, neg0, neg1) in [
+            (q, q, q, qneg, q),
+            (qneg, q, qneg, q, qneg),
+            (sn, sn, sn, snneg, sn),
+            (snneg, sn, snneg, sn, snneg),
+        ] {
+            for (fpcr, want_abs, want_neg) in [(0, abs0, neg0), (AH, abs1, neg1)] {
+                let e = Env { fpcr, fpsr: 0 };
+                assert_eq!(abs(a, S, e), want_abs, "fabs {a:#x} fpcr={fpcr:#x}");
+                assert_eq!(e.fpsr, 0, "fabs {a:#x} fpcr={fpcr:#x}");
+                let e = Env { fpcr, fpsr: 0 };
+                assert_eq!(neg(a, S, e), want_neg, "fneg {a:#x} fpcr={fpcr:#x}");
+                assert_eq!(e.fpsr, 0, "fneg {a:#x} fpcr={fpcr:#x}");
+            }
+        }
     }
 
     #[test]
