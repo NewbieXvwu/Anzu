@@ -71,7 +71,10 @@ def cached_get(url: str, cache) -> bytes:
         return path.read_bytes()
     data = get(url)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    # Atomic, since two runners may share the cache directory.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}")
+    tmp.write_bytes(data)
+    tmp.replace(path)
     return data
 
 
