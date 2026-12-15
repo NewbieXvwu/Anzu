@@ -800,6 +800,38 @@ impl Registry {
         }
     }
 
+    // Linux fs/userfaultfd.c reports a positive short count and EAGAIN
+    // whenever some pages were installed. The backend errno is visible
+    // only if it stopped before the first page completed.
+    fn install_pages(
+        &self,
+        claim: Claim,
+        count: &mut i64,
+        mut install: impl FnMut(u64, u64) -> Result<(), i64>,
+    ) -> Result<(), i64> {
+        let ps = claim.page_size();
+        let requested = claim.requested_len();
+        let mut done = 0;
+        for dst in claim.pages() {
+            if let Err(e) = install(dst, ps) {
+                if done == 0 {
+                    self.finish(claim, 0);
+                    *count = -e;
+                    return Err(e);
+                }
+                break;
+            }
+            done += ps;
+        }
+        self.finish(claim, done);
+        *count = done as i64;
+        if done < requested {
+            Err(EAGAIN)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Full `UFFDIO_COPY` ioctl logic driven by a caller-supplied per-page copy
     /// callback `copy_page(dst_page, src_addr, page_size)`.
     ///
@@ -807,8 +839,8 @@ impl Registry {
     ///   accepts `0` and `UFFDIO_COPY_MODE_DONTWAKE`.
     /// - Sets `req.copy` to `-errno` on a zero-byte error (`EINVAL`, `ENOENT`,
     ///   `EEXIST`, or a callback error on page 0), to the partial byte count
-    ///   with `Err(EAGAIN)` when stopping at a present/installing/unregistered
-    ///   page, and to `req.len` with `Ok(())` when all pages succeed.
+    ///   with `Err(EAGAIN)` on any short installation, and to
+    ///   `req.len` with `Ok(())` when all pages succeed.
     pub fn ioctl_copy(
         &self,
         uffd: &Userfaultfd,
@@ -849,21 +881,9 @@ impl Registry {
             }
         };
 
-        let ps = claim.page_size();
-        let partial = claim.is_partial();
-        let mut done = 0u64;
-        for dst_page in claim.pages() {
-            let src_addr = req.src + done;
-            if let Err(e) = copy_page(dst_page, src_addr, ps) {
-                self.finish(claim, done);
-                req.copy = if done > 0 { done as i64 } else { -e };
-                return Err(e);
-            }
-            done += ps;
-        }
-        self.finish(claim, done);
-        req.copy = done as i64;
-        if partial { Err(EAGAIN) } else { Ok(()) }
+        self.install_pages(claim, &mut req.copy, |dst, ps| {
+            copy_page(dst, req.src + (dst - req.dst), ps)
+        })
     }
 
     /// Full `UFFDIO_ZEROPAGE` ioctl logic driven by a caller-supplied per-page
@@ -877,7 +897,7 @@ impl Registry {
         &self,
         uffd: &Userfaultfd,
         req: &mut uffdio_zeropage,
-        mut zero_page: impl FnMut(u64, u64) -> Result<(), i64>,
+        zero_page: impl FnMut(u64, u64) -> Result<(), i64>,
     ) -> Result<(), i64> {
         // Pre-API, unknown-mode, and range/alignment errors leave req.zeropage untouched.
         if !uffd.is_initialized() {
@@ -902,20 +922,7 @@ impl Registry {
             }
         };
 
-        let ps = claim.page_size();
-        let partial = claim.is_partial();
-        let mut done = 0u64;
-        for dst_page in claim.pages() {
-            if let Err(e) = zero_page(dst_page, ps) {
-                self.finish(claim, done);
-                req.zeropage = if done > 0 { done as i64 } else { -e };
-                return Err(e);
-            }
-            done += ps;
-        }
-        self.finish(claim, done);
-        req.zeropage = done as i64;
-        if partial { Err(EAGAIN) } else { Ok(()) }
+        self.install_pages(claim, &mut req.zeropage, zero_page)
     }
 
     /// Marks every registered page overlapping `[start, start + len)` as
@@ -1485,7 +1492,7 @@ mod tests {
                 n += 1;
                 if n == 2 { Err(EFAULT) } else { Ok(()) }
             }),
-            Err(EFAULT)
+            Err(EAGAIN)
         );
         assert_eq!(c_fault.copy, P as i64);
         assert_eq!(reg.state(base), Page::Present);
