@@ -559,7 +559,8 @@ impl FutexTable {
     /// Wakes up to `max_wake` waiters on `word` and requeues up to `max_requeue`
     /// remaining waiters from `word` to `word2`.
     ///
-    /// Matches Linux `FUTEX_REQUEUE`: returns only the number of waiters woken.
+    /// Matches Linux `FUTEX_REQUEUE`: returns the number of waiters woken plus
+    /// the number moved (`kernel/futex/requeue.c:597-680`).
     pub fn requeue(
         &self,
         word: &AtomicU32,
@@ -569,10 +570,10 @@ impl FutexTable {
     ) -> usize {
         let addr1 = (word as *const AtomicU32).addr();
         let addr2 = (word2 as *const AtomicU32).addr();
-        let (woken, _requeued) = self
+        let (woken, requeued) = self
             .requeue_addrs(addr1, max_wake, max_requeue, addr2, None)
             .unwrap();
-        woken
+        woken + requeued
     }
 
     /// Checks `*word == expected`; if equal, wakes up to `max_wake` waiters on
@@ -835,9 +836,10 @@ impl FutexTable {
                 if (val as i32) < 0 || (val2 as i32) < 0 {
                     return Err(EINVAL);
                 }
-                let (woken, _) =
+                // Linux futex_requeue() returns woken plus moved waiters.
+                let (woken, requeued) =
                     self.requeue_addrs(uaddr, val as usize, val2 as usize, uaddr2, None)?;
-                Ok(woken)
+                Ok(woken + requeued)
             }
             FUTEX_CMP_REQUEUE => {
                 Self::validate_addr(uaddr)?;
