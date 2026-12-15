@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anzu_abi::errno::*;
 
+use super::files::guest;
 use super::files::{self, File, Object};
 use super::futex::interruptible;
 use super::{signal, task};
@@ -57,26 +58,117 @@ fn timerfd(fd: u64) -> Result<Arc<TimerFd>, i64> {
     }
 }
 
+fn read_i64_array<const N: usize>(addr: u64) -> Result<[i64; N], i64> {
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let mut bytes = vec![0u8; N * 8];
+    if guest::read(addr, &mut bytes) != bytes.len() {
+        return Err(EFAULT);
+    }
+    let mut out = [0i64; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = i64::from_ne_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
+    }
+    Ok(out)
+}
+
+fn read_u64(addr: u64) -> Result<u64, i64> {
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let mut bytes = [0u8; 8];
+    if guest::read(addr, &mut bytes) != bytes.len() {
+        return Err(EFAULT);
+    }
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+fn read_itimerspec(addr: u64) -> Result<Itimerspec, i64> {
+    let raw = read_i64_array::<4>(addr)?;
+    Ok(Itimerspec {
+        it_interval: anzu_abi::uapi::timespec {
+            tv_sec: raw[0],
+            tv_nsec: raw[1],
+        },
+        it_value: anzu_abi::uapi::timespec {
+            tv_sec: raw[2],
+            tv_nsec: raw[3],
+        },
+    })
+}
+
+fn write_itimerspec(addr: u64, spec: &Itimerspec) -> Result<(), i64> {
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let mut bytes = [0u8; 32];
+    bytes[0..8].copy_from_slice(&spec.it_interval.tv_sec.to_ne_bytes());
+    bytes[8..16].copy_from_slice(&spec.it_interval.tv_nsec.to_ne_bytes());
+    bytes[16..24].copy_from_slice(&spec.it_value.tv_sec.to_ne_bytes());
+    bytes[24..32].copy_from_slice(&spec.it_value.tv_nsec.to_ne_bytes());
+    if guest::write(addr, &bytes) != bytes.len() {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+fn read_epoll_event(addr: u64) -> Result<EpollEvent, i64> {
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let mut bytes = [0u8; 16];
+    if guest::read(addr, &mut bytes) != bytes.len() {
+        return Err(EFAULT);
+    }
+    let events = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+    let data = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+    Ok(EpollEvent::new(events, data))
+}
+
+fn write_epoll_event(addr: u64, index: usize, ev: EpollEvent) -> Result<(), i64> {
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let Some(off) = (index as u64).checked_mul(16) else {
+        return Err(EFAULT);
+    };
+    let Some(dst) = addr.checked_add(off) else {
+        return Err(EFAULT);
+    };
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&ev.events.to_ne_bytes());
+    bytes[8..16].copy_from_slice(&ev.data.to_ne_bytes());
+    if guest::write(dst, &bytes) != bytes.len() {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
 /// `timerfd_settime(fd, flags, new, old)`.
+///
+/// Matches Linux `SYSCALL_DEFINE4(timerfd_settime)`: reads `new` before
+/// changing the timer so a bad `new` returns `EFAULT` leaving the timer
+/// untouched, then writes `old` (if non-null) after the update.
 pub(super) fn timerfd_settime(fd: u64, flags: u64, new: u64, old: u64) -> i64 {
+    let spec = match read_itimerspec(new) {
+        Ok(s) => s,
+        Err(e) => return -e,
+    };
     let t = match timerfd(fd) {
         Ok(t) => t,
         Err(e) => return -e,
     };
-    if new == 0 {
-        return -EFAULT;
-    }
-    // SAFETY: the guest passed a struct itimerspec.
-    let spec = unsafe { std::ptr::read_unaligned(new as *const Itimerspec) };
     // The timer thread may start here; it must take no guest signal.
     let mask = signal::block_all();
     let r = t.settime(flags as u32, &spec);
     signal::restore_mask(&mask);
     match r {
         Ok(prev) => {
-            if old != 0 {
-                // SAFETY: the guest passed room for a struct itimerspec.
-                unsafe { std::ptr::write_unaligned(old as *mut Itimerspec, prev) };
+            if old != 0
+                && let Err(e) = write_itimerspec(old, &prev)
+            {
+                return -e;
             }
             0
         }
@@ -91,14 +183,10 @@ pub(super) fn timerfd_gettime(fd: u64, cur: u64) -> i64 {
         Err(e) => return -e,
     };
     match t.gettime() {
-        Ok(v) => {
-            if cur == 0 {
-                return -EFAULT;
-            }
-            // SAFETY: the guest passed room for a struct itimerspec.
-            unsafe { std::ptr::write_unaligned(cur as *mut Itimerspec, v) };
-            0
-        }
+        Ok(v) => match write_itimerspec(cur, &v) {
+            Ok(()) => 0,
+            Err(e) => -e,
+        },
         Err(e) => -e,
     }
 }
@@ -124,6 +212,20 @@ fn epoll(fd: u64) -> Result<Arc<Epoll>, i64> {
 
 /// `epoll_ctl(epfd, op, fd, event)`.
 pub(super) fn epoll_ctl(epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
+    const EPOLL_CTL_ADD: u64 = 1;
+    const EPOLL_CTL_DEL: u64 = 2;
+    const EPOLL_CTL_MOD: u64 = 3;
+
+    // Linux copies `event` before modifying the set, except for EPOLL_CTL_DEL
+    // which ignores the event pointer entirely (man 2 epoll_ctl).
+    let ev = match op {
+        EPOLL_CTL_ADD | EPOLL_CTL_MOD => match read_epoll_event(event) {
+            Ok(ev) => Some(ev),
+            Err(e) => return -e,
+        },
+        EPOLL_CTL_DEL => None,
+        _ => return -EINVAL,
+    };
     let ep = match epoll(epfd) {
         Ok(e) => e,
         Err(e) => return -e,
@@ -138,10 +240,6 @@ pub(super) fn epoll_ctl(epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
         }
         return -EPERM;
     };
-    let ev = (event != 0).then(|| {
-        // SAFETY: the guest passed a struct epoll_event.
-        unsafe { std::ptr::read_unaligned(event as *const EpollEvent) }
-    });
     match ep.ctl(op as u32, fd as i32, &target, ev) {
         Ok(()) => 0,
         Err(e) => -e,
@@ -155,54 +253,103 @@ pub(super) fn epoll_pwait(a: [u64; 6]) -> i64 {
         Err(e) => return -e,
     };
     let max = a[2] as i32;
-    if max <= 0 || a[1] == 0 {
+    if max <= 0 {
         return -EINVAL;
     }
-    let mut events = vec![EpollEvent::default(); max as usize];
-    let mut wait = || interruptible(|w| ep.pwait(&mut events, a[3] as i32, Some(w)));
-    let r = if a[4] != 0 {
+    let sigmask = if a[4] != 0 {
         if a[5] != 8 {
             return -EINVAL;
         }
-        // SAFETY: a guest pointer to a sigset_t.
-        let set = unsafe { *(a[4] as *const u64) };
-        signal::with_wait_mask(set, wait)
+        match read_u64(a[4]) {
+            Ok(set) => Some(set),
+            Err(e) => return -e,
+        }
     } else {
-        wait()
+        None
+    };
+    let out_addr = a[1];
+    let wait = || {
+        interruptible(|w| {
+            ep.pwait_with(max as usize, a[3] as i32, Some(w), |idx, ev| {
+                write_epoll_event(out_addr, idx, ev)
+            })
+        })
+    };
+    let r = match sigmask {
+        Some(set) => signal::with_wait_mask(set, wait),
+        None => wait(),
     };
     match r {
-        Ok(n) => {
-            // SAFETY: the guest passed room for maxevents events.
-            unsafe {
-                std::ptr::copy_nonoverlapping(events.as_ptr(), a[1] as *mut EpollEvent, n);
-            }
-            n as i64
-        }
+        Ok(n) => n as i64,
         Err(e) => -e,
     }
 }
 
 /// `read` on a runtime object; `None` for other files.
 pub(super) fn read(f: &File, buf: u64, len: u64) -> Option<i64> {
-    // SAFETY: the guest passed a buffer of len bytes.
-    let b = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
     Some(match f.object.as_ref()? {
-        Object::EventFd(e) => result(interruptible(|w| e.read(b, Some(w)))),
-        Object::TimerFd(t) => result(interruptible(|w| t.read(b, Some(w)))),
+        Object::EventFd(e) => {
+            if len < 8 {
+                return Some(-EINVAL);
+            }
+            let mut tmp = [0u8; 8];
+            match interruptible(|w| e.read(&mut tmp, Some(w))) {
+                Ok(n) => guest::output(buf, &tmp[..n], n as i64),
+                Err(e) => -e,
+            }
+        }
+        Object::TimerFd(t) => {
+            if len < 8 {
+                return Some(-EINVAL);
+            }
+            let mut tmp = [0u8; 8];
+            match interruptible(|w| t.read(&mut tmp, Some(w))) {
+                Ok(n) => guest::output(buf, &tmp[..n], n as i64),
+                Err(e) => -e,
+            }
+        }
         Object::Epoll(_) => -EINVAL,
-        Object::PropSock(p) => result(p.recv(b)),
+        Object::PropSock(p) => {
+            let max = match guest::io_len(buf, len, true) {
+                Ok(n) => n,
+                Err(e) => return Some(-e),
+            };
+            let mut tmp = vec![0u8; max];
+            match p.recv(&mut tmp) {
+                Ok(n) => guest::output(buf, &tmp[..n], n as i64),
+                Err(e) => -e,
+            }
+        }
         Object::Userfaultfd(u) => super::uffd::read(u, len),
     })
 }
 
 /// `write` on a runtime object; `None` for other files.
 pub(super) fn write(f: &File, buf: u64, len: u64) -> Option<i64> {
-    // SAFETY: the guest passed a buffer of len bytes.
-    let b = unsafe { std::slice::from_raw_parts(buf as *const u8, len as usize) };
     Some(match f.object.as_ref()? {
-        Object::EventFd(e) => result(interruptible(|w| e.write(b, Some(w)))),
+        Object::EventFd(e) => {
+            if len < 8 {
+                return Some(-EINVAL);
+            }
+            let mut tmp = [0u8; 8];
+            if guest::read(buf, &mut tmp) != tmp.len() {
+                return Some(-EFAULT);
+            }
+            result(interruptible(|w| e.write(&tmp, Some(w))))
+        }
         Object::TimerFd(_) | Object::Epoll(_) | Object::Userfaultfd(_) => -EINVAL,
-        Object::PropSock(p) => result(p.send(b)),
+        Object::PropSock(p) => {
+            let max = match guest::io_len(buf, len, false) {
+                Ok(n) => n,
+                Err(e) => return Some(-e),
+            };
+            let mut tmp = vec![0u8; max];
+            let got = guest::read(buf, &mut tmp);
+            if got == 0 && max > 0 {
+                return Some(-EFAULT);
+            }
+            result(p.send(&tmp[..got]))
+        }
     })
 }
 
@@ -232,6 +379,7 @@ const POLLHUP: i16 = 0x10;
 const POLLNVAL: i16 = 0x20;
 const POLLWRNORM: i16 = 0x100;
 const POLLWRBAND: i16 = 0x200;
+
 /// What poll reports whether asked or not.
 const ALWAYS: i16 = POLLERR | POLLHUP | POLLNVAL;
 /// The bits Linux and Darwin agree on: IN, PRI, OUT, ERR, HUP, NVAL,
@@ -260,6 +408,50 @@ fn from_host(revents: i16, events: i16) -> i16 {
     l
 }
 
+fn read_pollfds(addr: u64, nfds: usize) -> Result<Vec<PollFd>, i64> {
+    if nfds == 0 {
+        return Ok(Vec::new());
+    }
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let mut raw = vec![0u8; nfds * 8];
+    if guest::read(addr, &mut raw) != raw.len() {
+        return Err(EFAULT);
+    }
+    let mut fds = Vec::with_capacity(nfds);
+    for chunk in raw.as_chunks::<8>().0 {
+        fds.push(PollFd {
+            fd: i32::from_ne_bytes(chunk[0..4].try_into().unwrap()),
+            events: i16::from_ne_bytes(chunk[4..6].try_into().unwrap()),
+            revents: i16::from_ne_bytes(chunk[6..8].try_into().unwrap()),
+        });
+    }
+    Ok(fds)
+}
+
+fn write_poll_revents(addr: u64, fds: &[PollFd]) -> Result<(), i64> {
+    if fds.is_empty() {
+        return Ok(());
+    }
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    for (i, p) in fds.iter().enumerate() {
+        let Some(off) = (i as u64).checked_mul(8).and_then(|o| o.checked_add(6)) else {
+            return Err(EFAULT);
+        };
+        let Some(dst) = addr.checked_add(off) else {
+            return Err(EFAULT);
+        };
+        let revents = p.revents.to_ne_bytes();
+        if guest::write(dst, &revents) != revents.len() {
+            return Err(EFAULT);
+        }
+    }
+    Ok(())
+}
+
 /// `ppoll(fds, nfds, timeout, sigmask, sigsetsize)`.
 pub(super) fn ppoll(a: [u64; 6]) -> i64 {
     let nfds = a[1] as usize;
@@ -269,31 +461,42 @@ pub(super) fn ppoll(a: [u64; 6]) -> i64 {
     let timeout = if a[2] == 0 {
         None
     } else {
-        // SAFETY: a guest pointer to a struct timespec.
-        let ts = unsafe { *(a[2] as *const [i64; 2]) };
+        let ts = match read_i64_array::<2>(a[2]) {
+            Ok(ts) => ts,
+            Err(e) => return -e,
+        };
         if ts[0] < 0 || !(0..1_000_000_000).contains(&ts[1]) {
             return -EINVAL;
         }
         Some(Duration::new(ts[0] as u64, ts[1] as u32))
     };
-    let fds: &mut [PollFd] = if nfds == 0 {
-        &mut []
-    } else {
-        // SAFETY: the guest passed nfds pollfd structures.
-        unsafe { std::slice::from_raw_parts_mut(a[0] as *mut PollFd, nfds) }
-    };
-    let mut wait = || poll(fds, timeout);
-    let r = if a[3] != 0 {
+    let sigmask = if a[3] != 0 {
         if a[4] != 8 {
             return -EINVAL;
         }
-        // SAFETY: a guest pointer to a sigset_t.
-        let set = unsafe { *(a[3] as *const u64) };
-        signal::with_wait_mask(set, wait)
+        match read_u64(a[3]) {
+            Ok(set) => Some(set),
+            Err(e) => return -e,
+        }
     } else {
-        wait()
+        None
     };
-    result(r)
+    let mut fds = match read_pollfds(a[0], nfds) {
+        Ok(fds) => fds,
+        Err(e) => return -e,
+    };
+    let mut wait = || poll(&mut fds, timeout);
+    let r = match sigmask {
+        Some(set) => signal::with_wait_mask(set, wait),
+        None => wait(),
+    };
+    match r {
+        Ok(n) => match write_poll_revents(a[0], &fds) {
+            Ok(()) => n as i64,
+            Err(e) => -e,
+        },
+        Err(e) => -e,
+    }
 }
 
 /// Polls `fds` until one is ready, `timeout` passes or a signal is due.

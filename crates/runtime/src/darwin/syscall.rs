@@ -505,12 +505,25 @@ fn clock(id: u64) -> Option<libc::clockid_t> {
 fn sleep(id: u64, flags: u64, req: u64, rem: u64) -> i64 {
     use std::time::Duration;
 
+    // Kernel order (kernel/time/posix-timers.c, clock_nanosleep): an unknown
+    // clock id is EINVAL, a clock with no sleep callback is EOPNOTSUPP, and
+    // both checks happen before req is read.  The alarm clocks sleep on the
+    // host's realtime clock; CPU-time clocks and CLOCK_TAI have no host sleep
+    // here and stay unsupported.
     let clock = match id {
-        0 | 1 | 7 => clock(id).unwrap(),
-        4..=6 => return -EOPNOTSUPP,
+        0 | 1 | 7 | 8 | 9 => clock(id).unwrap(),
+        3..=6 => return -EOPNOTSUPP,
         _ => return -EINVAL,
     };
-    let mut delay = match super::futex::timespec(req).and_then(|t| t.to_duration()) {
+    let mut raw = [0u8; 16];
+    if req == 0 || guest::read(req, &mut raw) != raw.len() {
+        return -EFAULT;
+    }
+    let ts = crate::futex::Timespec {
+        tv_sec: i64::from_le_bytes(raw[0..8].try_into().unwrap()),
+        tv_nsec: i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+    };
+    let mut delay = match ts.to_duration() {
         Ok(d) => d,
         Err(e) => return -e,
     };
@@ -528,11 +541,12 @@ fn sleep(id: u64, flags: u64, req: u64, rem: u64) -> i64 {
         return 0;
     };
     if !absolute && rem != 0 {
-        // SAFETY: the guest supplied a writable arm64 timespec.
-        unsafe {
-            (rem as *mut [i64; 2])
-                .write_unaligned([left.as_secs() as i64, left.subsec_nanos().into()])
-        };
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&(left.as_secs() as i64).to_le_bytes());
+        out[8..16].copy_from_slice(&i64::from(left.subsec_nanos()).to_le_bytes());
+        if guest::write(rem, &out) != out.len() {
+            return -EFAULT;
+        }
     }
     -EINTR
 }
@@ -823,19 +837,56 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             }
             nr::CLOCK_GETTIME | nr::CLOCK_GETRES => match clock(a[0]) {
                 Some(id) => {
-                    let ts = a[1] as *mut libc::timespec;
-                    if nr == nr::CLOCK_GETTIME {
-                        ret(libc::clock_gettime(id, ts).into())
-                    } else if ts.is_null() {
+                    if nr == nr::CLOCK_GETRES && a[1] == 0 {
                         0
+                    } else if a[1] == 0 {
+                        -EFAULT
                     } else {
-                        ret(libc::clock_getres(id, ts).into())
+                        let mut ts = libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 0,
+                        };
+                        let r = if nr == nr::CLOCK_GETTIME {
+                            ret(libc::clock_gettime(id, &mut ts).into())
+                        } else {
+                            ret(libc::clock_getres(id, &mut ts).into())
+                        };
+                        if r == 0 {
+                            let mut bytes = [0u8; 16];
+                            bytes[0..8].copy_from_slice(&ts.tv_sec.to_ne_bytes());
+                            bytes[8..16].copy_from_slice(&ts.tv_nsec.to_ne_bytes());
+                            guest::output(a[1], &bytes, 0)
+                        } else {
+                            r
+                        }
                     }
                 }
                 None => -EINVAL,
             },
             nr::GETTIMEOFDAY => {
-                ret(libc::gettimeofday(a[0] as *mut _, std::ptr::null_mut()).into())
+                if a[0] != 0 {
+                    let mut tv = libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                    };
+                    let r = ret(libc::gettimeofday(&mut tv, std::ptr::null_mut()).into());
+                    if r != 0 {
+                        return r;
+                    }
+                    let mut bytes = [0u8; 16];
+                    bytes[0..8].copy_from_slice(&tv.tv_sec.to_ne_bytes());
+                    bytes[8..16].copy_from_slice(&(tv.tv_usec as i64).to_ne_bytes());
+                    if guest::write(a[0], &bytes) != bytes.len() {
+                        return -EFAULT;
+                    }
+                }
+                if a[1] != 0 {
+                    let tz = [0u8; 8];
+                    if guest::write(a[1], &tz) != tz.len() {
+                        return -EFAULT;
+                    }
+                }
+                0
             }
             nr::NANOSLEEP => sleep(1, 0, a[0], a[1]),
             nr::CLOCK_NANOSLEEP => sleep(a[0], a[1], a[2], a[3]),
