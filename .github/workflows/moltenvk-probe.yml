@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Runs experiments/moltenvk-probe on both GitHub's macos-26 runner (Apple
+# Paravirtual device) and the self-hosted Apple Silicon runner (same-repository
+# pull requests only, per docs/ci.md), downloading the pinned MoltenVK release
+# verified by SHA-256 and uploading both Markdown reports as workflow artifacts.
+
+name: moltenvk probe
+
+on:
+  pull_request:
+    paths:
+      - experiments/moltenvk-probe/**
+      - .github/workflows/moltenvk-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MOLTENVK_TAG: v1.4.2
+  MOLTENVK_URL: https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar
+  MOLTENVK_SHA256: f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
+
+jobs:
+  github:
+    name: moltenvk-probe (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch pinned MoltenVK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/moltenvk"
+          curl -fsSL "$MOLTENVK_URL" -o "$RUNNER_TEMP/MoltenVK-macos.tar"
+          echo "$MOLTENVK_SHA256  $RUNNER_TEMP/MoltenVK-macos.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/MoltenVK-macos.tar" -C "$RUNNER_TEMP/moltenvk"
+      - name: Lint and test
+        run: |
+          cargo clippy -p anzu-moltenvk-probe --all-targets -- -D warnings
+          cargo test -p anzu-moltenvk-probe
+      - name: Build
+        run: cargo build --release -p anzu-moltenvk-probe
+      - name: Probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/moltenvk-probe \
+            --moltenvk "$RUNNER_TEMP/moltenvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" \
+            | tee moltenvk-probe-macos-26.md
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moltenvk-probe-macos-26
+          path: moltenvk-probe-macos-26.md
+          if-no-files-found: warn
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f moltenvk-probe-macos-26.md ]; then
+            cat moltenvk-probe-macos-26.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  self-hosted:
+    name: moltenvk-probe (anzu-mac)
+    if: >-
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      vars.ANZU_MAC_RUNNER != 'github'
+    runs-on: [self-hosted, macOS, ARM64, anzu-mac]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: ./.github/actions/rust-target
+      - name: Fetch pinned MoltenVK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/moltenvk"
+          curl -fsSL "$MOLTENVK_URL" -o "$RUNNER_TEMP/MoltenVK-macos.tar"
+          echo "$MOLTENVK_SHA256  $RUNNER_TEMP/MoltenVK-macos.tar" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/MoltenVK-macos.tar" -C "$RUNNER_TEMP/moltenvk"
+      - name: Lint and test
+        run: |
+          cargo clippy -p anzu-moltenvk-probe --all-targets -- -D warnings
+          cargo test -p anzu-moltenvk-probe
+      - name: Build
+        run: cargo build --release -p anzu-moltenvk-probe
+      - name: Probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/moltenvk-probe \
+            --moltenvk "$RUNNER_TEMP/moltenvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" \
+            | tee moltenvk-probe-anzu-mac.md
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moltenvk-probe-anzu-mac
+          path: moltenvk-probe-anzu-mac.md
+          if-no-files-found: warn
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f moltenvk-probe-anzu-mac.md ]; then
+            cat moltenvk-probe-anzu-mac.md >> "$GITHUB_STEP_SUMMARY"
+          fi
