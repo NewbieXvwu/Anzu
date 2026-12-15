@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "anzu-blob-memory-probe"
+description = "Measures Darwin IOSurface and MTLBuffer mach_vm_remap aliasing, minigbm linear stride parity, and allocation/memcpy cost for host-visible blobs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "blob-memory-probe"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+mach2.workspace = true
+# MIT OR Apache-2.0
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", features = [
+    "CFBase",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "objc2",
+] }
+objc2-foundation = { version = "0.3", features = ["NSAutoreleasePool", "NSError", "NSString"] }
+objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef", "IOSurfaceTypes", "objc2"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLHeap",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+    "objc2-io-surface",
+] }
+
+[lints]
+workspace = true
