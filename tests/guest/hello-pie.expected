@@ -10,6 +10,8 @@ system call keeps registers: ok
 uname: ok
 machine aarch64
 monotonic clock: ok
+coarse realtime clock: ok
+coarse monotonic clock: ok
 mmap: ok
 munmap: ok
 bad fd gives EBADF: ok
