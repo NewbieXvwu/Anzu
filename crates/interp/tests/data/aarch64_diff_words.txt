@@ -3709,6 +3709,31 @@ d5031000 wfet x0
 d503103f wfit xzr
 d5031021 wfit x1
 
+# [EBF16]
+2e43fc5e bfdot v30.2s, v2.4h, v3.4h
+2e55feeb bfdot v11.2s, v23.4h, v21.4h
+2e56ffb8 bfdot v24.2s, v29.4h, v22.4h
+2e41fec5 bfdot v5.2s, v22.4h, v1.4h
+2e54fecb bfdot v11.2s, v22.4h, v20.4h
+2e5bfcbb bfdot v27.2s, v5.4h, v27.4h
+6e59ffa9 bfdot v9.4s, v29.8h, v25.8h
+6e5afc23 bfdot v3.4s, v1.8h, v26.8h
+6e51fc17 bfdot v23.4s, v0.8h, v17.8h
+6e58fcb8 bfdot v24.4s, v5.8h, v24.8h
+6e5efc4c bfdot v12.4s, v2.8h, v30.8h
+6e4efcef bfdot v15.4s, v7.8h, v14.8h
+0f54f19d bfdot v29.2s, v12.4h, v20.2h[0]
+0f72f8d6 bfdot v22.2s, v6.4h, v18.2h[3]
+0f6bf152 bfdot v18.2s, v10.4h, v11.2h[1]
+4f5af37e bfdot v30.4s, v27.8h, v26.2h[0]
+4f6af2a1 bfdot v1.4s, v21.8h, v10.2h[1]
+4f45f1cc bfdot v12.4s, v14.8h, v5.2h[0]
+6e47ef71 bfmmla v17.4s, v27.8h, v7.8h
+6e46ef0d bfmmla v13.4s, v24.8h, v6.8h
+6e43edaf bfmmla v15.4s, v13.8h, v3.8h
+6e46eed4 bfmmla v20.4s, v22.8h, v6.8h
+6e4aee65 bfmmla v5.4s, v19.8h, v10.8h
+6e5eed75 bfmmla v21.4s, v11.8h, v30.8h
 # [ECV]
 d53be0c0 mrs x0, cntvctss_el0
 d53be0c9 mrs x9, cntvctss_el0

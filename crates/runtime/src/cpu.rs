@@ -177,6 +177,7 @@ pub const INTERP_FEATURE_MAP: &[(anzu_interp::Features, Features)] = &[
     (anzu_interp::Features::SB, Features::FEAT_SB),
     (anzu_interp::Features::USCAT, Features::FEAT_LSE2),
     (anzu_interp::Features::BF16, Features::FEAT_BF16),
+    (anzu_interp::Features::EBF16, Features::FEAT_EBF16),
     (anzu_interp::Features::I8MM, Features::FEAT_I8MM),
     (anzu_interp::Features::CSSC, Features::FEAT_CSSC),
     (anzu_interp::Features::HBC, Features::FEAT_HBC),
@@ -687,12 +688,13 @@ const fn build_sysregs(
         0
     };
     let sb: u64 = if f.contains(Features::FEAT_SB) { 1 } else { 0 };
-    let bf16: u64 = if f.contains(Features::FEAT_EBF16) {
-        2
-    } else if f.contains(Features::FEAT_BF16) {
-        1
-    } else {
+    // EBF16 extends BF16: without BF16 the field stays 0.
+    let bf16: u64 = if !f.contains(Features::FEAT_BF16) {
         0
+    } else if f.contains(Features::FEAT_EBF16) {
+        2
+    } else {
+        1
     };
     let i8mm: u64 = if f.contains(Features::FEAT_I8MM) {
         1
@@ -1131,13 +1133,16 @@ mod tests {
         assert_eq!(m.hwcap(), 0x2FB3_F7FB);
         assert_eq!(
             m.hwcap2(),
-            HWCAP2_DCPODP | HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_BF16 | HWCAP2_I8MM | HWCAP2_ECV
+            HWCAP2_DCPODP
+                | HWCAP2_FLAGM2
+                | HWCAP2_FRINT
+                | HWCAP2_BF16
+                | HWCAP2_EBF16
+                | HWCAP2_I8MM
+                | HWCAP2_ECV
         );
-        // SME, SME2, BTI, EBF16 must not be advertised.
-        assert_eq!(
-            m.hwcap2() & (HWCAP2_SME | HWCAP2_SME2 | HWCAP2_BTI | HWCAP2_EBF16),
-            0
-        );
+        // SME, SME2, BTI must not be advertised.
+        assert_eq!(m.hwcap2() & (HWCAP2_SME | HWCAP2_SME2 | HWCAP2_BTI), 0);
         assert_eq!(m.regs().id_aa64smfr0_el1, 0);
         assert_eq!(m.regs().id_aa64zfr0_el1, 0);
         assert_eq!(m.regs().id_aa64pfr1_el1, 0);
@@ -1157,6 +1162,7 @@ mod tests {
                 | HWCAP2_FLAGM2
                 | HWCAP2_FRINT
                 | HWCAP2_BF16
+                | HWCAP2_EBF16
                 | HWCAP2_I8MM
                 | HWCAP2_CSSC
                 | HWCAP2_HBC
@@ -1171,7 +1177,6 @@ mod tests {
                     | HWCAP2_SME2
                     | HWCAP2_SME2P1
                     | HWCAP2_BTI
-                    | HWCAP2_EBF16
                     | HWCAP2_AFP
                     | HWCAP2_RPRES),
             0
@@ -1243,6 +1248,32 @@ mod tests {
         }
     }
 
+    /// `ID_AA64ISAR1_EL1.BF16 == 2`, `HWCAP2_EBF16` and `ebf16` in
+    /// `/proc/cpuinfo` appear together, only when the host has both
+    /// `FEAT_BF16` and `FEAT_EBF16` (Linux
+    /// `Documentation/arch/arm64/elf_hwcaps.rst`: `HWCAP2_EBF16` means
+    /// `ID_AA64ISAR1_EL1.BF16 == 0b0010`).
+    #[test]
+    fn ebf16_follows_model_and_needs_bf16() {
+        let base = host_m4();
+        let mut no_ebf = base;
+        no_ebf.features = no_ebf.features.difference(Features::FEAT_EBF16);
+        let mut no_bf = base;
+        no_bf.features = no_bf.features.difference(Features::FEAT_BF16);
+        for (host, field) in [(base, 2), (no_ebf, 1), (no_bf, 0)] {
+            let m = CpuModel::from_host(host);
+            assert_eq!(ufield(m.regs().id_aa64isar1_el1, 44), field);
+            assert_eq!(m.hwcap2() & HWCAP2_BF16 != 0, field >= 1);
+            assert_eq!(m.hwcap2() & HWCAP2_EBF16 != 0, field == 2);
+            let has_token = m
+                .cpuinfo()
+                .lines()
+                .filter(|l| l.starts_with("Features"))
+                .all(|l| l.split_whitespace().any(|t| t == "ebf16"));
+            assert_eq!(has_token, field == 2);
+        }
+    }
+
     #[test]
     fn cpuinfo_has_one_block_per_cpu_and_matches_hwcaps() {
         for host in [host_m1_vm(), host_m4(), host_m5()] {
@@ -1288,7 +1319,7 @@ mod tests {
         // Matches nixvm CpuFeatures::INTERP ID registers verbatim.
         assert_eq!(r.get(SYSREG_ID_AA64PFR0_EL1), Some(0x0001_0000_0011_0011));
         assert_eq!(r.get(SYSREG_ID_AA64ISAR0_EL1), Some(0x0021_1001_1021_2120));
-        assert_eq!(r.get(SYSREG_ID_AA64ISAR1_EL1), Some(0x0010_1011_0021_1002));
+        assert_eq!(r.get(SYSREG_ID_AA64ISAR1_EL1), Some(0x0010_2011_0021_1002));
         assert_eq!(r.get(SYSREG_ID_AA64MMFR2_EL1), Some(1 << 32));
         // TGran4/TGran64 not implemented, ECV=1 (the M4 has FEAT_ECV).
         assert_eq!(r.get(SYSREG_ID_AA64MMFR0_EL1), Some(0x1000_0000_FF00_0000));
@@ -1444,7 +1475,6 @@ mod tests {
             Features::FEAT_MTE3,
             Features::FEAT_MOPS,
             Features::FEAT_GCS,
-            Features::FEAT_EBF16,
             Features::FEAT_AFP,
             Features::FEAT_RPRES,
         ];
@@ -1456,7 +1486,7 @@ mod tests {
             all_defined_cpu |= flag.bits();
         }
         // Every defined single-bit flag in cpu::Features is accounted for
-        // (bits 0..=48, 33 interpreter + 16 host-only/never-advertised).
+        // (bits 0..=48, 34 interpreter + 15 host-only/never-advertised).
         assert_eq!(all_defined_cpu, (1u64 << 49) - 1);
 
         // FEAT_FP16 is the composite of FEAT_FPHP and FEAT_ASIMDHP.

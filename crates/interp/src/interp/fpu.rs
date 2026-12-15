@@ -1439,10 +1439,83 @@ fn bf_add(a: u64, b: u64) -> u64 {
     }
 }
 
+/// `FPCR.EBF` (`FEAT_EBF16`): `BFDOT` and `BFMMLA` follow the extended
+/// BFloat16 behaviour.
+pub(crate) const FPCR_EBF: u32 = 1 << 13;
+
 /// `BFDotAdd`: `addend + a0·b0 + a1·b1` with BF16 inputs (`BFDOT`/`BFMMLA`).
-pub(crate) fn bf_dot_add(addend: u64, a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+/// Only `FPCR` is read from `env`; `FPSR` is never updated.
+pub(crate) fn bf_dot_add(addend: u64, a0: u64, a1: u64, b0: u64, b1: u64, env: Env) -> u64 {
+    if env.fpcr & FPCR_EBF != 0 {
+        return ebf_dot_add(addend, a0, a1, b0, b1, env.fpcr);
+    }
     let prod = bf_add(bf_mul(a0 << 16, b0 << 16), bf_mul(a1 << 16, b1 << 16));
     bf_add(addend, prod)
+}
+
+/// `BFDotAdd` with `FPCR.EBF` set: `FPDot` of the two products with one
+/// rounding, then `FPAdd` of the addend, both under `FPCR` (`FZ` flushes
+/// subnormal inputs and tiny results, `RMode` rounds) with `DN` forced and
+/// no exceptions.
+fn ebf_dot_add(addend: u64, a0: u64, a1: u64, b0: u64, b1: u64, fpcr: u32) -> u64 {
+    // The flags are discarded; a set `IXC` lets `add` take the host path.
+    let mut env = Env {
+        fpcr: fpcr | FPCR_DN,
+        fpsr: IXC,
+    };
+    let prod = fp_dot(a0, a1, b0, b1, &mut env);
+    add(addend, prod, false, S, &mut env)
+}
+
+/// `FPDot` on BF16 operands (low 16 bits): `a0·b0 + a1·b1` rounded once to
+/// single precision. A BF16 value is the top half of a single-precision one,
+/// so it unpacks as one (`FPUnpackBase` with `isbfloat16`, flushing per `FZ`).
+fn fp_dot(a0: u64, a1: u64, b0: u64, b1: u64, env: &mut Env) -> u64 {
+    let ops = [a0, a1, b0, b1].map(|x| x << 16);
+    let un = ops.map(|x| unpack(x, S, env));
+    let [ua0, ua1, ub0, ub1] = un;
+    // `FPProcessNaNs4`: signaling NaNs first, then quiet ones, in operand
+    // order (with `DN` forced every pick gives the default NaN).
+    for kind in [Kind::SNaN, Kind::QNaN] {
+        if let Some(i) = (0..4).find(|&i| un[i].kind == kind) {
+            return process_nan(ops[i], kind, S, env);
+        }
+    }
+    let (inf, zero) = (|u: &Un| u.kind == Kind::Inf, |u: &Un| u.kind == Kind::Zero);
+    let (sa, sb) = (ua0.sign ^ ub0.sign, ua1.sign ^ ub1.sign);
+    let (inf_a, inf_b) = (inf(&ua0) || inf(&ub0), inf(&ua1) || inf(&ub1));
+    let (zero_a, zero_b) = (zero(&ua0) || zero(&ub0), zero(&ua1) || zero(&ub1));
+    let invalid = (inf_a && zero_a) || (inf_b && zero_b) || (inf_a && inf_b && sa != sb);
+    if invalid {
+        // `FPDefaultNaN`: with `DN` set, processing any quiet NaN gives it.
+        return process_nan(S.default_nan(), Kind::QNaN, S, env);
+    }
+    if (inf_a && !sa) || (inf_b && !sb) {
+        return S.infinity(false);
+    }
+    if inf_a || inf_b {
+        return S.infinity(true);
+    }
+    let prod = |x: &Un, y: &Un| (u128::from(x.mant) * u128::from(y.mant), x.exp + y.exp);
+    match (zero_a, zero_b) {
+        (true, true) if sa == sb => S.zero(sa),
+        (true, true) => cancel_zero(S, *env),
+        (false, true) => {
+            let (m, e) = prod(&ua0, &ub0);
+            round(sa, m, e, false, S, env)
+        }
+        (true, false) => {
+            let (m, e) = prod(&ua1, &ub1);
+            round(sb, m, e, false, S, env)
+        }
+        (false, false) => {
+            let ((ma, ea), (mb, eb)) = (prod(&ua0, &ub0), prod(&ua1, &ub1));
+            match add_exact(sa, ma, ea, sb, mb, eb) {
+                None => cancel_zero(S, *env),
+                Some((s, m, e, st)) => round(s, m, e, st, S, env),
+            }
+        }
+    }
 }
 
 // ---- estimates -------------------------------------------------------------------
@@ -1715,5 +1788,94 @@ mod tests {
         // FRSQRTE(1.0) = 0.998046875, FRSQRTE(4.0) = 0.4990234375.
         assert_eq!(rsqrt_est(1.0f32.to_bits().into(), S, &mut e), 0x3F7F_8000);
         assert_eq!(rsqrt_est(4.0f32.to_bits().into(), S, &mut e), 0x3EFF_8000);
+    }
+
+    /// `BFDotAdd` with `FPCR.EBF` clear and set. The expected values follow
+    /// the pseudocode by hand: with `EBF` clear, `BFMul`/`BFAdd` flush
+    /// subnormals and round each sum to odd; with it set, `FPDot` rounds the
+    /// two products' sum once and `FPAdd` adds the addend, both under `FZ`
+    /// and `RMode`, with `DN` forced. Each was also checked against `BFDOT`
+    /// on an Apple M5 (`FEAT_EBF16`) under the same `FPCR`; no case sets an
+    /// `FPSR` flag there.
+    #[test]
+    fn bf_dot_add_with_and_without_ebf() {
+        const EBF: u32 = FPCR_EBF;
+        const RP: u32 = 1 << 22;
+        const RM: u32 = 2 << 22;
+        const RZ: u32 = 3 << 22;
+        const FZ: u32 = FPCR_FZ;
+        // BF16 operands.
+        const ONE: u64 = 0x3F80;
+        const NEG_ONE: u64 = 0xBF80;
+        const HALF: u64 = 0x3F00;
+        const P24: u64 = 0x3380; // 2^-24
+        const P30: u64 = 0x3080; // 2^-30
+        const BMAX: u64 = 0x7F7F; // (2 - 2^-7) * 2^127
+        const INF: u64 = 0x7F80;
+        #[rustfmt::skip]
+        let cases: &[(u32, u64, [u64; 4], u64)] = &[
+            // (fpcr, addend, [a0, a1, b0, b1], result): addend + a0*b0 + a1*b1.
+            // 1 + 2^-24 is a tie: odd with EBF=0, then each RMode.
+            (0, 0x3F80_0000, [P24, 0, ONE, 0], 0x3F80_0001),
+            (EBF, 0x3F80_0000, [P24, 0, ONE, 0], 0x3F80_0000),
+            (EBF | RP, 0x3F80_0000, [P24, 0, ONE, 0], 0x3F80_0001),
+            (EBF | RM, 0x3F80_0000, [P24, 0, ONE, 0], 0x3F80_0000),
+            (EBF | RZ, 0x3F80_0000, [P24, 0, ONE, 0], 0x3F80_0000),
+            (0, 0xBF80_0000, [NEG_ONE, 0, P24, 0], 0xBF80_0001),
+            (EBF | RP, 0xBF80_0000, [NEG_ONE, 0, P24, 0], 0xBF80_0000),
+            (EBF | RM, 0xBF80_0000, [NEG_ONE, 0, P24, 0], 0xBF80_0001),
+            // The products' sum 1 + 2^-30 needs rounding.
+            (0, 0, [ONE, P30, ONE, ONE], 0x3F80_0001),
+            (EBF, 0, [ONE, P30, ONE, ONE], 0x3F80_0000),
+            (EBF | RP, 0, [ONE, P30, ONE, ONE], 0x3F80_0001),
+            // Exact cancellation: -0 only when rounding toward minus infinity.
+            (0, 0x3F80_0000, [NEG_ONE, 0, ONE, 0], 0),
+            (EBF, 0x3F80_0000, [NEG_ONE, 0, ONE, 0], 0),
+            (EBF | RM, 0x3F80_0000, [NEG_ONE, 0, ONE, 0], 0x8000_0000),
+            (EBF | RM, 0, [ONE, NEG_ONE, ONE, ONE], 0x8000_0000),
+            (EBF | RM, 0, [0, 0x8000, ONE, ONE], 0x8000_0000),
+            // Subnormals: EBF=0 always flushes; EBF=1 only under FZ.
+            (0, 0, [0x0040, 0, ONE, 0], 0),
+            (EBF, 0, [0x0040, 0, ONE, 0], 0x0040_0000),
+            (FZ, 0, [0x0040, 0, ONE, 0], 0),
+            (EBF | FZ, 0, [0x0040, 0, ONE, 0], 0),
+            (0, 1, [0, 0, 0, 0], 0),
+            (EBF, 1, [0, 0, 0, 0], 1),
+            (EBF | FZ, 1, [0, 0, 0, 0], 0),
+            (0, 0, [0x0080, 0, HALF, 0], 0),
+            (EBF, 0, [0x0080, 0, HALF, 0], 0x0040_0000),
+            (EBF | FZ, 0, [0x0080, 0, HALF, 0], 0),
+            // Infinities and NaNs: every NaN result is the default NaN.
+            (0, 0, [INF, 0, ONE, 0], 0x7F80_0000),
+            (EBF, 0, [INF, 0, ONE, 0], 0x7F80_0000),
+            (0, 0, [INF, 0, 0, 0], 0x7FC0_0000),
+            (EBF, 0, [INF, 0, 0, 0], 0x7FC0_0000),
+            (0, 0, [INF, 0xFF80, ONE, ONE], 0x7FC0_0000),
+            (EBF, 0, [INF, 0xFF80, ONE, ONE], 0x7FC0_0000),
+            (0, 0, [0x7F81, 0, ONE, 0], 0x7FC0_0000),
+            (EBF, 0, [0x7F81, 0, ONE, 0], 0x7FC0_0000),
+            (EBF, 0, [ONE, 0, 0xFFC1, 0], 0x7FC0_0000),
+            (EBF, 0xFFC0_0001, [ONE, 0, ONE, 0], 0x7FC0_0000),
+            (0, 0x7FC1_2345, [ONE, 0, ONE, 0], 0x7FC0_0000),
+            (EBF, 0x7FC1_2345, [ONE, 0, ONE, 0], 0x7FC0_0000),
+            (EBF, 0x7F80_0001, [ONE, 0, ONE, 0], 0x7FC0_0000),
+            // A sum that overflows: infinity or the largest normal by RMode.
+            (0, 0, [BMAX, BMAX, ONE, ONE], 0x7F80_0000),
+            (EBF, 0, [BMAX, BMAX, ONE, ONE], 0x7F80_0000),
+            (EBF | RP, 0, [BMAX, BMAX, ONE, ONE], 0x7F80_0000),
+            (EBF | RM, 0, [BMAX, BMAX, ONE, ONE], 0x7F7F_FFFF),
+            (EBF | RZ, 0, [BMAX, BMAX, ONE, ONE], 0x7F7F_FFFF),
+            (EBF | RP, 0, [0xFF7F, 0xFF7F, ONE, ONE], 0xFF7F_FFFF),
+            (EBF, 0x7F7F_FFFF, [BMAX, 0, ONE, 0], 0x7F80_0000),
+            (EBF | RZ, 0x7F7F_FFFF, [BMAX, 0, ONE, 0], 0x7F7F_FFFF),
+        ];
+        for &(fpcr, addend, [a0, a1, b0, b1], want) in cases {
+            let env = Env { fpcr, fpsr: 0 };
+            let got = bf_dot_add(addend, a0, a1, b0, b1, env);
+            assert_eq!(
+                got, want,
+                "fpcr={fpcr:#x} addend={addend:#x} a=({a0:#x}, {a1:#x}) b=({b0:#x}, {b1:#x})"
+            );
+        }
     }
 }

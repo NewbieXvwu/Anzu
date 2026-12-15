@@ -377,9 +377,9 @@ impl Aarch64Interp {
             NZCV => self.flags = Flags::from_nzcv((value >> 28) as u32),
             DIT => self.dit = (value >> 24) & 1 == 1,
             // FPCR: only the fields this CPU implements are writable (AHP, DN,
-            // FZ, RMode, FZ16; the trap enables are RES0 without trapping
-            // support).
-            FPCR => self.fpcr = value & FPCR_WRITABLE,
+            // FZ, RMode, FZ16, and EBF with FEAT_EBF16; the trap enables are
+            // RES0 without trapping support).
+            FPCR => self.fpcr = value & fpcr_writable(sysregs),
             FPSR => self.fpsr = value & FPSR_WRITABLE,
             TPIDR_EL0 => self.tpidr = value,
             k => return sysregs.write(k, value),
@@ -397,12 +397,31 @@ const TPIDRRO_EL0: u32 = sysreg(3, 3, 13, 0, 3);
 const DCZID_EL0: u32 = sysreg(3, 3, 0, 0, 7);
 
 /// `FPCR` bits with an effect on this CPU: `AHP`(26) `DN`(25) `FZ`(24)
-/// `RMode`(23:22) `FZ16`(19).
-pub(super) const FPCR_WRITABLE: u64 = 0x07C8_0000;
+/// `RMode`(23:22) `FZ16`(19), and `EBF`(13), which `MSR FPCR` writes only
+/// when the CPU model has `FEAT_EBF16` ([`fpcr_writable`]).
+pub(super) const FPCR_WRITABLE: u64 = 0x07C8_2000;
 
 /// `FPSR`: `QC`(27), `IDC`(7) and the cumulative `IXC`/`UFC`/`OFC`/`DZC`/
 /// `IOC` (4:0); everything else is RES0 in AArch64.
 pub(super) const FPSR_WRITABLE: u64 = 0x0800_009F;
+
+/// `FPCR.EBF`: the extended BFloat16 behaviour of `BFDOT` and `BFMMLA`.
+const FPCR_EBF: u64 = 1 << 13;
+
+/// The `FPCR` bits `MSR FPCR` writes: [`FPCR_WRITABLE`], with `EBF` only
+/// when the handler's CPU model has `FEAT_EBF16`
+/// (`ID_AA64ISAR1_EL1.BF16`, bits 47:44, at least 2); without it `EBF` is
+/// RES0.
+fn fpcr_writable<S: SysRegHandler>(sysregs: &mut S) -> u64 {
+    let ebf16 = sysregs
+        .read(crate::sysreg::ID_AA64ISAR1_EL1)
+        .is_some_and(|isar1| (isar1 >> 44) & 0xf >= 2);
+    if ebf16 {
+        FPCR_WRITABLE
+    } else {
+        FPCR_WRITABLE & !FPCR_EBF
+    }
+}
 
 /// `DCZID_EL0`: `BS`=4 → `DC ZVA` zeroes `4 << 4` = 64 bytes; `DZP`=0.
 const DCZID_EL0_VAL: u64 = 0x4;

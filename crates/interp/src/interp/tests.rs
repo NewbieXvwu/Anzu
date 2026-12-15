@@ -2204,8 +2204,8 @@ fn id_registers_match_advertised_features() {
     // AES=2 (with PMULL), SHA1=1, SHA2=2, CRC32=1, Atomic=2, RDM, SHA3,
     // DP, FHM, TS=2.
     assert_eq!(mrs(0xD538_0600), 0x0021_1001_1021_2120); // id_aa64isar0_el1
-    // DPB=2, JSCVT, FCMA, LRCPC=2, FRINTTS, SB, BF16, I8MM.
-    assert_eq!(mrs(0xD538_0620), 0x0010_1011_0021_1002); // id_aa64isar1_el1
+    // DPB=2, JSCVT, FCMA, LRCPC=2, FRINTTS, SB, BF16=2 (EBF16), I8MM.
+    assert_eq!(mrs(0xD538_0620), 0x0010_2011_0021_1002); // id_aa64isar1_el1
     assert_eq!(mrs(0xD538_0400), 0x0001_0000_0011_0011); // id_aa64pfr0_el1
     assert_eq!(mrs(0xD538_0740), 1 << 32); // id_aa64mmfr2_el1: AT (LSE2)
     assert_eq!(mrs(0xD538_0000), 0x410F_D0C0); // midr_el1
@@ -2240,11 +2240,11 @@ fn nzcv_fpcr_fpsr_roundtrip_and_masking() {
     assert!(c.flags.n && !c.flags.z && c.flags.c && !c.flags.v);
     exec(&mut c, 0xD53B_4202, &mut m); // mrs x2, nzcv
     assert_eq!(c.x[2], 0xA000_0000);
-    // FPCR keeps only AHP/DN/FZ/RMode; FPSR only QC/IDC/IXC..IOC.
+    // FPCR keeps only AHP/DN/FZ/RMode/FZ16/EBF; FPSR only QC/IDC/IXC..IOC.
     c.x[1] = u64::MAX;
     exec(&mut c, 0xD51B_4401, &mut m); // msr fpcr, x1
     exec(&mut c, 0xD53B_4402, &mut m); // mrs x2, fpcr
-    assert_eq!(c.x[2], 0x07C8_0000);
+    assert_eq!(c.x[2], 0x07C8_2000);
     exec(&mut c, 0xD51B_4421, &mut m); // msr fpsr, x1
     exec(&mut c, 0xD53B_4422, &mut m); // mrs x2, fpsr
     assert_eq!(c.x[2], 0x0800_009F);
@@ -2322,4 +2322,76 @@ fn strip_pac_follows_apple_tcr_layout() {
         strip_pac(0x0080_0000_0000_1000, false),
         0xffff_8000_0000_1000
     );
+}
+
+/// `FPCR.EBF` (bit 13) reads back only when the CPU model has `FEAT_EBF16`
+/// (`ID_AA64ISAR1_EL1.BF16` at least 2); with `BF16` = 1 it is RES0.
+#[test]
+fn fpcr_ebf_needs_ebf16() {
+    let (mut c, mut m) = (cpu(), scratch());
+    let mut on = DefaultSysRegs::default();
+    let isar1 = on.id_regs.id_aa64isar1_el1;
+    assert_eq!((isar1 >> 44) & 0xf, 2);
+    let mut off = on;
+    off.id_regs.id_aa64isar1_el1 = (isar1 & !(0xf << 44)) | (1 << 44);
+    for (sysregs, want) in [(&mut on, 1 << 13), (&mut off, 0)] {
+        c.x[1] = 1 << 13;
+        assert!(matches!(c.exec(0xD51B_4401, &mut m, sysregs), Step::Next)); // msr fpcr, x1
+        assert!(matches!(c.exec(0xD53B_4402, &mut m, sysregs), Step::Next)); // mrs x2, fpcr
+        assert_eq!(c.x[2], want);
+    }
+}
+
+/// `BFDOT` (vector and by element) and `BFMMLA` follow `FPCR.EBF`: with it
+/// clear each sum rounds to odd and subnormals flush; with it set the
+/// products' sum rounds once under `RMode`, and `FZ` decides flushing.
+/// Values from the `BFDotAdd` pseudocode (see `fpu::tests`), also seen on an
+/// Apple M5 under the same `FPCR`. `FPSR` never changes.
+#[test]
+fn bfdot_and_bfmmla_follow_fpcr_ebf() {
+    const EBF: u64 = 1 << 13;
+    const FZ: u64 = 1 << 24;
+    const RP: u64 = 1 << 22;
+    const RM: u64 = 2 << 22;
+    let lanes = |l: [u32; 4]| {
+        l.iter()
+            .enumerate()
+            .fold(0u128, |acc, (i, &x)| acc | (u128::from(x) << (32 * i)))
+    };
+    let (mut c, mut m) = (cpu(), scratch());
+    // BFDOT: Vn's BF16 pairs (2^-24, 0), (2^-127, 0), (-1, 0), (max, max);
+    // every pair of Vm is (1, 1); the addends are 1, 0, 1, 0.
+    let dot_n = lanes([0x3380, 0x0040, 0xBF80, 0x7F7F_7F7F]);
+    let dot_d = lanes([0x3F80_0000, 0, 0x3F80_0000, 0]);
+    // BFMMLA: Vn's rows (2^-24, 0, 0, 0) and (2^-127, 0, 2^-127, 0); Vm's
+    // rows all ones; the addends are 1, 1, 0, 0.
+    let mmla_n = lanes([0x3380, 0, 0x0040, 0x0040]);
+    let mmla_d = lanes([0x3F80_0000, 0x3F80_0000, 0, 0]);
+    let ones = lanes([0x3F80_3F80; 4]);
+    #[rustfmt::skip]
+    let cases: [(u64, [u32; 4], [u32; 4]); 7] = [
+        (0, [0x3F80_0001, 0, 0, 0x7F80_0000], [0x3F80_0001, 0x3F80_0001, 0, 0]),
+        (FZ | RM, [0x3F80_0001, 0, 0, 0x7F80_0000], [0x3F80_0001, 0x3F80_0001, 0, 0]),
+        (EBF, [0x3F80_0000, 0x0040_0000, 0, 0x7F80_0000], [0x3F80_0000, 0x3F80_0000, 0x0080_0000, 0x0080_0000]),
+        (EBF | RP, [0x3F80_0001, 0x0040_0000, 0, 0x7F80_0000], [0x3F80_0001, 0x3F80_0001, 0x0080_0000, 0x0080_0000]),
+        (EBF | RM, [0x3F80_0000, 0x0040_0000, 0x8000_0000, 0x7F7F_FFFF], [0x3F80_0000, 0x3F80_0000, 0x0080_0000, 0x0080_0000]),
+        (EBF | FZ, [0x3F80_0000, 0, 0, 0x7F80_0000], [0x3F80_0000, 0x3F80_0000, 0, 0]),
+        (EBF | FZ | RP, [0x3F80_0001, 0, 0, 0x7F80_0000], [0x3F80_0001, 0x3F80_0001, 0, 0]),
+    ];
+    for (fpcr, dot, mmla) in cases {
+        for (word, n, d, want) in [
+            (0x6E42_FC20, dot_n, dot_d, dot),    // bfdot v0.4s, v1.8h, v2.8h
+            (0x4F62_F020, dot_n, dot_d, dot),    // bfdot v0.4s, v1.8h, v2.2h[1]
+            (0x6E42_EC20, mmla_n, mmla_d, mmla), // bfmmla v0.4s, v1.8h, v2.8h
+        ] {
+            c.fpcr = fpcr;
+            c.fpsr = 0;
+            c.v[0] = d;
+            c.v[1] = n;
+            c.v[2] = ones;
+            assert!(matches!(exec(&mut c, word, &mut m), Step::Next));
+            assert_eq!(c.v[0], lanes(want), "{word:#010x} fpcr={fpcr:#x}");
+            assert_eq!(c.fpsr, 0);
+        }
+    }
 }
