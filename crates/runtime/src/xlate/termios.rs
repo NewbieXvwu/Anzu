@@ -10,21 +10,9 @@
 use anzu_abi::errno::{EINVAL, ENOTTY};
 use anzu_abi::uapi;
 
-/// Linux arm64 (`asm-generic/ioctls.h`) `_IOR`/`_IOW` TTY ioctl numbers not
-/// exported as plain constants in `anzu_abi::uapi`.
+/// Keep the existing request paths while sourcing the values from bionic.
 pub mod linux {
-    /// `_IOR('T', 0x2A, struct termios2)` (`sizeof(termios2) == 44`).
-    pub const TCGETS2: u32 = 0x802c_542a;
-    /// `_IOW('T', 0x2B, struct termios2)`.
-    pub const TCSETS2: u32 = 0x402c_542b;
-    /// `_IOW('T', 0x2C, struct termios2)`.
-    pub const TCSETSW2: u32 = 0x402c_542c;
-    /// `_IOW('T', 0x2D, struct termios2)`.
-    pub const TCSETSF2: u32 = 0x402c_542d;
-    /// `_IOR('T', 0x30, unsigned int)`.
-    pub const TIOCGPTN: u32 = 0x8004_5430;
-    /// `_IOW('T', 0x31, int)`.
-    pub const TIOCSPTLCK: u32 = 0x4004_5431;
+    pub use anzu_abi::uapi::{TCGETS2, TCSETS2, TCSETSF2, TCSETSW2, TIOCGPTN, TIOCSPTLCK};
 }
 
 /// Darwin (64-bit macOS arm64) `termios` / `ttycom` constants and ABI structs
@@ -776,6 +764,30 @@ mod tests {
         assert_eq!(d_raw.c_cc[darwin::VTIME], 5);
         assert_eq!(d_raw.c_ospeed, 115200);
         assert_eq!(termios_darwin_to_linux(&d_raw).c_cflag, raw.c_cflag);
+    }
+
+    #[test]
+    fn generated_termios2_requests_select_the_expected_actions() {
+        assert_eq!(
+            tty_ioctl_linux_to_darwin(uapi::TCGETS2),
+            Ok(TtyIoctlAction::GetTermios {
+                darwin_req: darwin::TIOCGETA,
+                termios2: true,
+            })
+        );
+        for (request, darwin_req) in [
+            (uapi::TCSETS2, darwin::TIOCSETA),
+            (uapi::TCSETSW2, darwin::TIOCSETAW),
+            (uapi::TCSETSF2, darwin::TIOCSETAF),
+        ] {
+            assert_eq!(
+                tty_ioctl_linux_to_darwin(request),
+                Ok(TtyIoctlAction::SetTermios {
+                    darwin_req,
+                    termios2: true,
+                })
+            );
+        }
     }
 
     #[test]
