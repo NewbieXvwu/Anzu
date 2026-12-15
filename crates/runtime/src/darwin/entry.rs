@@ -5,7 +5,7 @@
 //! A stub has already saved `x16` and `x30` on the guest stack. The entry
 //! saves every other register a Linux system call keeps (all of them but
 //! `x0`), the flags and the full vector registers, then calls
-//! [`anzu_syscall_dispatch`] on the guest stack. `x18` belongs to the host
+//! [`anzu_syscall_dispatch`] with the frame on the guest stack. `x18` belongs to the host
 //! and is left alone. The SME variant also parks the guest's `TPIDR2_EL0`
 //! and zeroes it while host code runs ([thread pointer] design).
 //!
@@ -107,8 +107,30 @@ global_asm!(
     .endif
     str x9, [sp, #272]
     ANZU_VECTORS stp
+    // A guest can discard, replace or protect unused pages immediately
+    // below SP. Only the fixed guest save area may stay there. Switch
+    // before the Rust prologue, whose stack probes alone span pages.
     mov x0, sp
+    mov x19, sp
+    mov w1, #0
+    cmp w8, #{madvise}
+    b.eq 8f
+    cmp w8, #{mprotect}
+    b.eq 8f
+    cmp w8, #{munmap}
+    b.eq 8f
+    cmp w8, #{mmap}
+    b.eq 8f
+    cmp w8, #{mremap}
+    b.ne 9f
+8:
+    ANZU_TASK x9, x10
+    ldr x9, [x9, #{host_stack}]
+    mov sp, x9
+    mov w1, #1
+9:
     bl {dispatch}
+    mov sp, x19
     ANZU_VECTORS ldp
     ldr x9, [sp, #272]
     .if \sme
@@ -201,6 +223,12 @@ _anzu_restore_rt_sme:
     brk #0xa28
 "#,
     dispatch = sym anzu_syscall_dispatch,
+    host_stack = const std::mem::offset_of!(super::task::Task, exit_stack),
+    madvise = const anzu_abi::nr::MADVISE,
+    mprotect = const anzu_abi::nr::MPROTECT,
+    munmap = const anzu_abi::nr::MUNMAP,
+    mmap = const anzu_abi::nr::MMAP,
+    mremap = const anzu_abi::nr::MREMAP,
     task_key = sym ANZU_TASK_KEY,
 );
 
@@ -214,6 +242,6 @@ unsafe extern "C" {
 }
 
 /// Called by the system-call entry with the guest's registers.
-extern "C" fn anzu_syscall_dispatch(frame: &mut Frame) {
-    super::signal::syscall(frame);
+extern "C" fn anzu_syscall_dispatch(frame: &mut Frame, on_host_stack: bool) {
+    super::signal::syscall(frame, on_host_stack);
 }

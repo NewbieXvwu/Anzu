@@ -717,7 +717,7 @@ pub(super) fn wait_for_signal(timeout: Option<Duration>) -> Option<Duration> {
 }
 
 /// Answers the system call `frame` holds, then delivers what is pending.
-pub(super) fn syscall(frame: &mut Frame) {
+pub(super) fn syscall(frame: &mut Frame, on_host_stack: bool) {
     let nr = frame.x[8] as u32;
     let args = [
         frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
@@ -740,7 +740,13 @@ pub(super) fn syscall(frame: &mut Frame) {
         }
         // A call another thread's fork interrupted goes on as if nothing
         // happened, unless a signal is due meanwhile.
-        if park() && r == -EINTR && next_deliverable().is_none() {
+        // Do not switch back to the top of an already active host stack.
+        let parked = if on_host_stack {
+            task::wait_while_stopped(task::this())
+        } else {
+            park()
+        };
+        if parked && r == -EINTR && next_deliverable().is_none() {
             continue;
         }
         if matches!(
