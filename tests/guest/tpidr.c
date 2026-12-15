@@ -186,13 +186,22 @@ static void futex_fn(void *arg) {
 }
 
 static atomic_int fork_spin_count, fork_spin_stop, fork_spin_mismatch;
+static atomic_int fork_check_req, fork_check_ack;
 
 static void fork_spin_fn(void *arg) {
     (void)arg;
     uint64_t want = (uint64_t)tls_fork;
     while (!atomic_load(&fork_spin_stop)) {
+        // Sample the post-wait request before reading TP. Only an iteration
+        // that saw the request acknowledges below, after its TP check, so an
+        // increment before the pause cannot stand in for the post-resume check.
+        int check_req = atomic_load(&fork_check_req);
+        __asm__ volatile("" ::: "memory");  // keep read_tp() after the sample
         if (read_tp() != want) {
             atomic_store(&fork_spin_mismatch, 1);
+        }
+        if (check_req) {
+            atomic_fetch_add(&fork_check_ack, 1);
         }
         atomic_fetch_add(&fork_spin_count, 1);
     }
@@ -285,6 +294,19 @@ int main(void) {
     }
     int st = -1;
     pid_t w = pid > 0 ? waitpid(pid, &st, 0) : -1;
+    // Require an iteration whose TP check starts after waitpid returned: the
+    // worker samples the request before reading TP and acknowledges after the
+    // check, so an iteration that finished before the pause cannot pass it.
+    atomic_store(&fork_check_req, 1);
+    for (int i = 0; i < 5000 && atomic_load(&fork_check_ack) == 0; i++) {
+        pause_ms(1);
+    }
+    if (atomic_load(&fork_check_ack) == 0) {
+        fail(fork_what, "worker did not check tpidr_el0 after waitpid");
+    }
+    if (atomic_load(&fork_spin_mismatch)) {
+        fail(fork_what, "tpidr_el0 mismatch in fork worker");
+    }
     int after = atomic_load(&fork_spin_count);
     for (int i = 0; i < 5000 && after <= before; i++) {
         pause_ms(1);
