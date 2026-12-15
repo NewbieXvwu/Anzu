@@ -216,6 +216,64 @@ pub(super) fn epoll_pwait(a: [u64; 6]) -> i64 {
     }
 }
 
+/// `epoll_pwait2(epfd, events, maxevents, timeout, sigmask, sigsetsize)`:
+/// `epoll_pwait` with a `struct timespec` timeout, none when null (man 2
+/// epoll_wait).
+pub(super) fn epoll_pwait2(a: [u64; 6]) -> i64 {
+    let ep = match epoll(a[0]) {
+        Ok(e) => e,
+        Err(e) => return -e,
+    };
+    let max = a[2] as i32;
+    if max <= 0 || a[1] == 0 {
+        return -EINVAL;
+    }
+    let timeout = match timespec(a[3]) {
+        Ok(t) => t,
+        Err(e) => return -e,
+    };
+    let mut events = vec![EpollEvent::default(); max as usize];
+    let mut wait = || {
+        timed(timeout, |t| {
+            interruptible(|w| ep.wait(&mut events, t, Some(w)))
+        })
+    };
+    let r = if a[4] != 0 {
+        if a[5] != 8 {
+            return -EINVAL;
+        }
+        // SAFETY: a guest pointer to a sigset_t.
+        let set = unsafe { *(a[4] as *const u64) };
+        signal::with_wait_mask(set, wait)
+    } else {
+        wait()
+    };
+    match r {
+        Ok(n) => {
+            // SAFETY: the guest passed room for maxevents events.
+            unsafe {
+                std::ptr::copy_nonoverlapping(events.as_ptr(), a[1] as *mut EpollEvent, n);
+            }
+            n as i64
+        }
+        Err(e) => -e,
+    }
+}
+
+/// The guest's `struct timespec` at `at` as a timeout: none when `at` is
+/// null, `EINVAL` when out of range.
+fn timespec(at: u64) -> Result<Option<Duration>, i64> {
+    if at == 0 {
+        return Ok(None);
+    }
+    // SAFETY: a guest pointer to a struct timespec.
+    let ts = unsafe { *(at as *const [i64; 2]) };
+    if ts[0] < 0 || !(0..1_000_000_000).contains(&ts[1]) {
+        return Err(EINVAL);
+    }
+    Ok(Some(Duration::new(ts[0] as u64, ts[1] as u32)))
+}
+
 /// `read` on a runtime object; `None` for other files.
 pub(super) fn read(f: &File, buf: u64, len: u64) -> Option<i64> {
     // SAFETY: the guest passed a buffer of len bytes.

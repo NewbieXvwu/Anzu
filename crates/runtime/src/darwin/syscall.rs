@@ -680,7 +680,9 @@ pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
             nr,
             nr::IOCTL
                 | nr::EPOLL_PWAIT
+                | nr::EPOLL_PWAIT2
                 | nr::PPOLL
+                | nr::PSELECT6
                 | nr::FUTEX
                 | nr::WAITID
                 | nr::WAIT4
@@ -783,6 +785,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EPOLL_CREATE1 => super::events::epoll_create1(a[0]),
             nr::EPOLL_CTL => super::events::epoll_ctl(a[0], a[1], a[2], a[3]),
             nr::EPOLL_PWAIT => super::events::epoll_pwait(a),
+            nr::EPOLL_PWAIT2 => super::events::epoll_pwait2(a),
             nr::PPOLL => super::events::ppoll(a),
             nr::CLOSE => files::close(a[0] as i32),
             nr::FSTAT => on_fd(a[0], |fd| {

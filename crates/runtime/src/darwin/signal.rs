@@ -682,6 +682,7 @@ fn restartable(nr: u32) -> bool {
             | nr::PPOLL
             | nr::PSELECT6
             | nr::EPOLL_PWAIT
+            | nr::EPOLL_PWAIT2
             | nr::NANOSLEEP
             | nr::CLOCK_NANOSLEEP
             | nr::RT_SIGTIMEDWAIT
