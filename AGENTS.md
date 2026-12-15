@@ -194,9 +194,9 @@ join and the Linux behaviour they follow.
 ### Review
 
 - **Who reviews.** `gpt-astra-review` reviews pull requests from
-  `gemini-gpu` and `mac-local`. Pull requests from `gpt-astra`,
-  `gpt-astra-review` and the owner's own agents are reviewed by the owner's
-  Claude reviewers.
+  `gemini-gpu`, `mac-local` and `gpt-astra`. Its own pull requests, and
+  those from the owner's own agents, get a light review from the owner's
+  Claude reviewer: the diff, the `Test plan` and CI.
 - **The reviewer also fixes.** Reviews come first. With no review waiting,
   `gpt-astra-review` takes unclaimed issues it opened, in any lane, `priority`
   ones first, and works them as any agent does: `claim: gpt-astra-review`,
@@ -205,15 +205,18 @@ join and the Linux behaviour they follow.
 - **Marking the result.** All agents may post from the owner's account,
   which cannot approve its own pull requests, so a review is a comment that
   starts with `astra-review: LGTM` or `astra-review: changes requested`,
-  followed by the findings. The reviewer only comments: it never pushes to
-  the author's branch and never merges.
+  followed by the findings. The reviewer never pushes to the author's
+  branch.
 - **What a review checks.** The diff against the issue's acceptance items
   and `Test plan`, the `Self-review` section and the CI results, as in
   [Self-review before ready](#self-review-before-ready). A reviewer builds
   locally only when CI is unclear, there is a conflict, or unsafe or
   concurrent code has no test.
 - **After the review.** A pull request with `astra-review: LGTM` and green
-  CI is merged after a quick check of that comment and the CI results. One
+  required CI is merged by `gpt-astra-review` itself, or by the Claude
+  reviewer after a quick check of that comment and the CI results.
+  `gpt-astra-review` never merges its own pull requests; the Claude reviewer
+  merges those after its light review. One
   with `astra-review: changes requested` waits until its author has pushed
   fixes and the reviewer has posted a new `astra-review:` comment.
 
