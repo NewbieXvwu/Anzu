@@ -505,9 +505,14 @@ fn clock(id: u64) -> Option<libc::clockid_t> {
 fn sleep(id: u64, flags: u64, req: u64, rem: u64) -> i64 {
     use std::time::Duration;
 
+    // Kernel order (kernel/time/posix-timers.c, clock_nanosleep): an unknown
+    // clock id is EINVAL, a clock with no sleep callback is EOPNOTSUPP, and
+    // both checks happen before req is read.  The alarm clocks sleep on the
+    // host's realtime clock; CPU-time clocks and CLOCK_TAI have no host sleep
+    // here and stay unsupported.
     let clock = match id {
-        0 | 1 | 7 => clock(id).unwrap(),
-        4..=6 => return -EOPNOTSUPP,
+        0 | 1 | 7 | 8 | 9 => clock(id).unwrap(),
+        3..=6 => return -EOPNOTSUPP,
         _ => return -EINVAL,
     };
     let mut raw = [0u8; 16];
