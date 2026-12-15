@@ -210,3 +210,117 @@ fn lse2_alignment_and_access_direction() {
 #[cfg(target_arch = "aarch64")]
 #[path = "exclusives/mixed.rs"]
 mod mixed;
+
+// A native write can invalidate an exclusive reservation without changing
+// the value returned by the final comparison. Use a joined writer so the
+// entire write sequence is strictly between the two interpreter steps.
+#[test]
+fn native_store_controls() {
+    check_interference(&[&[], &[8]]);
+}
+
+#[test]
+#[ignore = "known monitor limitation (#239): run separately with --ignored"]
+fn native_store_invalidates_interpreted_reservation() {
+    check_interference(&[&[7], &[8, 7]]);
+}
+
+fn check_interference(sequences: &[&[u64]]) {
+    let mut mismatches = Vec::new();
+    for pair in [false, true] {
+        for &stores in sequences {
+            let mut cell = 7u128;
+            let ptr = std::ptr::addr_of_mut!(cell) as u64;
+            let mut cpu = Interpreter::new(0, 0);
+            cpu.x_mut()[10] = ptr;
+            // SAFETY: 16-byte aligned live storage. The worker is joined
+            // before the interpreter accesses the object again.
+            let mut mem = unsafe { HostMemory::new() };
+            let (load, store, status) = if pair {
+                (0xc87f_8d42, 0xc826_9544, 6) // ldaxp x2,x3 / stlxp w6,x4,x5
+            } else {
+                (LDXR, STXR, 3)
+            };
+            assert_eq!(step(&mut cpu, &mut mem, load), None);
+            if !stores.is_empty() {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        for &value in stores {
+                            // SAFETY: aligned low half, no concurrent access.
+                            unsafe { AtomicU64::from_ptr(ptr as *mut u64) }
+                                .store(value, Ordering::SeqCst);
+                        }
+                    });
+                });
+            }
+            cpu.x_mut()[if pair { 4 } else { 2 }] = 9;
+            cpu.x_mut()[5] = 42;
+            assert_eq!(step(&mut cpu, &mut mem, store), None);
+            let wanted = if stores.is_empty() {
+                if pair { (42u128 << 64) | 9 } else { 9 }
+            } else {
+                u128::from(*stores.last().unwrap())
+            };
+            if (cpu.x()[status], cell) != (u64::from(!stores.is_empty()), wanted) {
+                mismatches.push((pair, stores, cpu.x()[status], cell));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "(pair, stores, status, result) {mismatches:?}"
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn native_reservation_reference() {
+    use std::arch::asm;
+    // Use disjoint cache lines for the handshake. No function call between
+    // the exclusive instructions. A native peer writes only the low half.
+    #[repr(C, align(256))]
+    struct Line(AtomicU64, AtomicU64);
+    for pair in [false, true] {
+        for aba in [false, true] {
+            let words = Line(AtomicU64::new(7), AtomicU64::new(0));
+            let phase = Line(AtomicU64::new(0), AtomicU64::new(0));
+            let status: u32 = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while phase.0.load(Ordering::Acquire) == 0 {
+                        std::hint::spin_loop();
+                    }
+                    if aba {
+                        words.0.store(8, Ordering::Relaxed);
+                    }
+                    words.0.store(7, Ordering::Relaxed);
+                    phase.0.store(2, Ordering::Release);
+                });
+                macro_rules! trial {
+                    ($load:literal,$store:literal) => {{
+                        let result: u32;
+                        // SAFETY: the aligned pair and phase live through join.
+                        // x2,x3 hold the observed value. A failed store leaves
+                        // the worker's final value in memory.
+                        unsafe {
+                            asm!($load, "mov x4, #1", "stlr x4, [x1]",
+                                "2:", "ldar x4, [x1]", "cmp x4, #2", "b.ne 2b",
+                                "mov x2, #9", $store,
+                                in("x0") std::ptr::addr_of!(words), in("x1") phase.0.as_ptr(),
+                                out("x2") _, out("x3") _, out("x4") _, out("x5") result,
+                                options(nostack));
+                        }
+                        result
+                    }};
+                }
+                if pair {
+                    trial!("ldaxp x2,x3,[x0]", "stlxp w5,x2,x3,[x0]")
+                } else {
+                    trial!("ldaxr x2,[x0]", "stlxr w5,x2,[x0]")
+                }
+            });
+            assert_eq!(status, 1, "native pair={pair}, aba={aba}");
+            assert_eq!(words.0.load(Ordering::Relaxed), 7);
+            assert_eq!(words.1.load(Ordering::Relaxed), 0);
+        }
+    }
+}

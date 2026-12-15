@@ -44,7 +44,10 @@ From the top:
    state across the boundary.
    Aligned 16-byte reads rely on FEAT_LSE2 on Apple Silicon, and the
    interpreter validates both halves of a failed pair compare-and-swap
-   before returning them.
+   before returning them. The local exclusive monitor compares the loaded
+   value at store time. It misses a native store of the same value and
+   changes that restore the original bytes (ABA), so guest STXR or STXP
+   can incorrectly report success.
 
 A build pipeline unpacks a system image, translates it, signs the result and
 packages one app per ROM. An image it has not translated still runs, in the
