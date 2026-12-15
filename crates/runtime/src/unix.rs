@@ -310,6 +310,16 @@ impl<F: UnixFile> Ancillary<F> {
     pub fn is_empty(&self) -> bool {
         self.rights.is_empty() && self.creds.is_none()
     }
+
+    /// Appends control data carried by a later attempt of the same receive.
+    /// Rights from every attempt are kept; credentials stay those of the
+    /// first message because the read stops before a credential change.
+    fn absorb(&mut self, later: Ancillary<F>) {
+        self.rights.extend(later.rights);
+        if self.creds.is_none() {
+            self.creds = later.creds;
+        }
+    }
 }
 
 /// Wrapper around an in-flight `F` that maintains the target socket's
@@ -2160,7 +2170,12 @@ impl<F: UnixFile> UnixSocket<F> {
         let mut carried_ancillary = Ancillary::default();
 
         loop {
-            let attempt = self.try_recv_once(&mut buf[total_read..], peek, want_trunc_len);
+            let attempt = self.try_recv_once(
+                &mut buf[total_read..],
+                peek,
+                want_trunc_len,
+                carried_ancillary.creds,
+            );
             match attempt {
                 Ok(RecvStep::Got {
                     copied,
@@ -2181,6 +2196,13 @@ impl<F: UnixFile> UnixSocket<F> {
                     if self.inner.kind == SocketKind::Stream {
                         if total_read == 0 {
                             carried_ancillary = ancillary;
+                        } else {
+                            // A retry consumes the rest of the receive; keep the
+                            // ancillary data it carried instead of dropping it.
+                            // Linux `unix_stream_read_generic()` (`net/unix/af_unix.c`)
+                            // detaches rights from every skb it consumes into the
+                            // same `scm_cookie`, delivered with the completed read.
+                            carried_ancillary.absorb(ancillary);
                         }
                         total_read += copied;
                         if !waitall
@@ -2263,7 +2285,12 @@ impl<F: UnixFile> UnixSocket<F> {
                 return Err(EBADF);
             };
 
-            match self.try_recv_once(&mut buf[total_read..], peek, want_trunc_len) {
+            match self.try_recv_once(
+                &mut buf[total_read..],
+                peek,
+                want_trunc_len,
+                carried_ancillary.creds,
+            ) {
                 Ok(RecvStep::Got {
                     copied,
                     reported_len,
@@ -2284,6 +2311,13 @@ impl<F: UnixFile> UnixSocket<F> {
                     if self.inner.kind == SocketKind::Stream {
                         if total_read == 0 {
                             carried_ancillary = ancillary;
+                        } else {
+                            // A retry consumes the rest of the receive; keep the
+                            // ancillary data it carried instead of dropping it.
+                            // Linux `unix_stream_read_generic()` (`net/unix/af_unix.c`)
+                            // detaches rights from every skb it consumes into the
+                            // same `scm_cookie`, delivered with the completed read.
+                            carried_ancillary.absorb(ancillary);
                         }
                         total_read += copied;
                         if !waitall
@@ -2350,11 +2384,18 @@ impl<F: UnixFile> UnixSocket<F> {
         }
     }
 
+    /// Performs one non-blocking receive attempt into `buf`.
+    ///
+    /// For a stream `MSG_WAITALL` receive that already delivered messages,
+    /// `carried_creds` holds the credentials reported so far; an attempt that
+    /// first sees a message with different credentials must stop before
+    /// consuming it.
     fn try_recv_once(
         &self,
         buf: &mut [u8],
         peek: bool,
         want_trunc_len: bool,
+        carried_creds: Option<ucred>,
     ) -> Result<RecvStep<F>, i64> {
         let mut st = self.inner.state.lock().unwrap();
         if st.closed {
@@ -2515,6 +2556,15 @@ impl<F: UnixFile> UnixSocket<F> {
                     stopped_at_ancillary = true;
                     break;
                 }
+            } else if passcred && carried_creds.is_some() && !ucred_eq(carried_creds, front.creds) {
+                // A retry of the same receive starts with a fresh `taken_creds`
+                // but already reported the earlier messages' credentials. Stop
+                // before consuming a message with different credentials, as
+                // Linux `unix_stream_read_generic()` (`net/unix/af_unix.c`) does
+                // via its `check_creds` / `unix_skb_scm_eq()` test; the message
+                // keeps its credentials and SCM_RIGHTS for the next receive.
+                stopped_at_ancillary = true;
+                break;
             } else {
                 taken_creds = front.creds;
                 if front.has_rights() {
@@ -2701,6 +2751,7 @@ impl<F: UnixFile> Pollable for UnixSocket<F> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
@@ -3501,6 +3552,349 @@ mod tests {
             .creds
             .unwrap();
         assert_eq!((cred.pid, cred.uid, cred.gid), (999, 1001, 1002));
+    }
+
+    /// Outcome of a `recvmsg(MSG_WAITALL)` run on a helper thread.
+    type WaitallOutcome<F> = (Result<RecvMsgResult, i64>, Vec<u8>, Vec<u8>, FdTable<F>);
+
+    /// Runs a blocking 2-byte `MSG_WAITALL` receive on a helper thread.
+    fn spawn_waitall_recv<F: UnixFile + Clone>(
+        recv: Arc<UnixSocket<F>>,
+        buf_len: usize,
+        control_len: usize,
+    ) -> (
+        thread::JoinHandle<()>,
+        mpsc::Receiver<WaitallOutcome<F>>,
+        Arc<Waiter>,
+    ) {
+        let waiter = Arc::new(Waiter::new());
+        let thread_waiter = Arc::clone(&waiter);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut buf = vec![0u8; buf_len];
+            let mut cbuf = vec![0u8; control_len];
+            let mut recv_fds = FdTable::<F>::default();
+            let result = recv.recvmsg(
+                &mut buf,
+                &mut cbuf,
+                MSG_WAITALL,
+                |file, cloexec| recv_fds.insert(file, cloexec),
+                Some(thread_waiter.as_ref()),
+            );
+            let _ = tx.send((result, buf, cbuf, recv_fds));
+        });
+        (handle, rx, waiter)
+    }
+
+    /// Waits for the helper's receive to finish, or interrupts it and fails
+    /// the test if it does not return within five seconds.
+    fn collect_waitall<F: UnixFile + Clone>(
+        rx: &mpsc::Receiver<WaitallOutcome<F>>,
+        handle: thread::JoinHandle<()>,
+        waiter: &Waiter,
+    ) -> WaitallOutcome<F> {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(outcome) => {
+                handle.join().unwrap();
+                outcome
+            }
+            Err(_) => {
+                waiter.interrupt();
+                let _ = handle.join();
+                panic!("recvmsg(MSG_WAITALL) did not return within five seconds");
+            }
+        }
+    }
+
+    /// Waits until the receiver has taken the first message out of its queue,
+    /// so the next send arrives while the `MSG_WAITALL` read is blocked.
+    fn wait_until_queue_drained<F: UnixFile>(sock: &UnixSocket<F>, limit: Duration) {
+        let start = std::time::Instant::now();
+        loop {
+            if sock.inner.state.lock().unwrap().recv_bytes == 0 {
+                return;
+            }
+            assert!(
+                start.elapsed() < limit,
+                "receiver did not consume the first message within {limit:?}"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn stream_waitall_keeps_rights_arriving_after_partial_read() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        let caller = CallerCreds::new(310, 1000, 1000);
+
+        // A carries no rights and is consumed by the first half of the read.
+        a.sendmsg(b"A", &[], 0, None, &caller, |_| Err(EBADF), None)
+            .unwrap();
+
+        let (handle, rx, waiter) = spawn_waitall_recv(Arc::clone(&b), 2, 64);
+        wait_until_queue_drained(&b, Duration::from_secs(2));
+
+        // B arrives only after A left the queue, with one tracked file.
+        let mut owned = [Some(TestFile::Regular(Arc::new(DropTag {
+            id: 1,
+            drops: Arc::clone(&drops),
+        })))];
+        a.sendmsg(
+            b"B",
+            &encode_rights(&[0]),
+            0,
+            None,
+            &caller,
+            |fd| owned[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        let (result, buf, cbuf, recv_fds) = collect_waitall(&rx, handle, &waiter);
+        let r = result.unwrap();
+        assert_eq!(r.len, 2);
+        assert_eq!(&buf[..r.len], b"AB");
+        assert_eq!(r.flags & MSG_CTRUNC, 0);
+        let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+        assert_eq!(parsed.fds.len(), 1);
+        assert!(parsed.creds.is_none());
+        assert_eq!(recv_fds.cloexec(parsed.fds[0]), Some(false));
+        match recv_fds.get(parsed.fds[0]).unwrap() {
+            TestFile::Regular(t) => assert_eq!(t.id, 1),
+            _ => panic!("expected tagged file"),
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Nothing else is queued, and the received descriptor owns the only
+        // remaining reference to the tracked file.
+        let mut extra = [0u8; 4];
+        let mut extra_cbuf = [0u8; 64];
+        assert_eq!(
+            b.recvmsg(
+                &mut extra,
+                &mut extra_cbuf,
+                MSG_DONTWAIT,
+                |_, _| Err(EBADF),
+                None
+            )
+            .err(),
+            Some(EAGAIN)
+        );
+        drop(recv_fds);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stream_waitall_keeps_rights_when_messages_are_already_queued() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        let caller = CallerCreds::new(311, 1000, 1000);
+
+        // A carries no rights; B, already queued, carries one.
+        let mut owned = [Some(TestFile::Regular(Arc::new(DropTag {
+            id: 2,
+            drops: Arc::clone(&drops),
+        })))];
+        a.sendmsg(b"A", &[], 0, None, &caller, |_| Err(EBADF), None)
+            .unwrap();
+        a.sendmsg(
+            b"B",
+            &encode_rights(&[0]),
+            0,
+            None,
+            &caller,
+            |fd| owned[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        // Anzu stops before a rights-bearing send that follows a consumed
+        // message, so the 2-byte read may need a second call for B. All data
+        // is queued, so both calls use MSG_DONTWAIT and cannot block.
+        let mut got = Vec::new();
+        let mut parked = Vec::new();
+        let mut recv_fds = FdTable::<TestFile>::default();
+        let mut calls = 0;
+        while got.len() < 2 {
+            let mut buf = [0u8; 2];
+            let mut cbuf = [0u8; 64];
+            let r = b
+                .recvmsg(
+                    &mut buf,
+                    &mut cbuf,
+                    MSG_WAITALL | MSG_DONTWAIT,
+                    |file, cloexec| recv_fds.insert(file, cloexec),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(r.flags & MSG_CTRUNC, 0);
+            let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+            parked.extend(parsed.fds);
+            got.extend_from_slice(&buf[..r.len]);
+            calls += 1;
+            assert!(calls <= 2, "A and B must arrive within two receives");
+        }
+        assert_eq!(got.as_slice(), b"AB");
+        assert_eq!(calls, 2);
+        assert_eq!(parked.len(), 1);
+        match recv_fds.get(parked[0]).unwrap() {
+            TestFile::Regular(t) => assert_eq!(t.id, 2),
+            _ => panic!("expected tagged file"),
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(recv_fds);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stream_waitall_passcred_stops_at_credential_boundary_across_retry() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (a, b, _) = UnixSocket::<TestFile>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        b.setsockopt(SOL_SOCKET, SO_PASSCRED, 1).unwrap();
+
+        let first = CallerCreds::new(501, 1000, 2000);
+        let second = CallerCreds::new(502, 1000, 2000);
+
+        a.sendmsg(b"A", &[], 0, None, &first, |_| Err(EBADF), None)
+            .unwrap();
+
+        let (handle, rx, waiter) = spawn_waitall_recv(Arc::clone(&b), 2, 64);
+        wait_until_queue_drained(&b, Duration::from_secs(2));
+
+        // B has different credentials and one tracked file. A receive that
+        // already reported A's credentials must stop before B leaves B's
+        // credentials and descriptor for the next receive.
+        let mut owned = [Some(TestFile::Regular(Arc::new(DropTag {
+            id: 3,
+            drops: Arc::clone(&drops),
+        })))];
+        a.sendmsg(
+            b"B",
+            &encode_rights(&[0]),
+            0,
+            None,
+            &second,
+            |fd| owned[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        let (result, buf, cbuf, mut recv_fds) = collect_waitall(&rx, handle, &waiter);
+        let r = result.unwrap();
+        assert_eq!(r.len, 1);
+        assert_eq!(&buf[..r.len], b"A");
+        assert_eq!(r.flags & MSG_CTRUNC, 0);
+        let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+        assert!(parsed.fds.is_empty());
+        let cred = parsed.creds.unwrap();
+        assert_eq!((cred.pid, cred.uid, cred.gid), (501, 1000, 2000));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // The second receive gets B with its own credentials and descriptor.
+        let mut buf2 = [0u8; 2];
+        let mut cbuf2 = [0u8; 64];
+        let r2 = b
+            .recvmsg(
+                &mut buf2,
+                &mut cbuf2,
+                MSG_WAITALL | MSG_DONTWAIT,
+                |file, cloexec| recv_fds.insert(file, cloexec),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r2.len, 1);
+        assert_eq!(&buf2[..r2.len], b"B");
+        assert_eq!(r2.flags & MSG_CTRUNC, 0);
+        let parsed2 = parse_control(&cbuf2[..r2.control_len]).unwrap();
+        assert_eq!(parsed2.fds.len(), 1);
+        let cred2 = parsed2.creds.unwrap();
+        assert_eq!((cred2.pid, cred2.uid, cred2.gid), (502, 1000, 2000));
+        match recv_fds.get(parsed2.fds[0]).unwrap() {
+            TestFile::Regular(t) => assert_eq!(t.id, 3),
+            _ => panic!("expected tagged file"),
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(recv_fds);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stream_waitall_passcred_stops_at_credential_boundary_when_queued() {
+        let (a, b, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        b.setsockopt(SOL_SOCKET, SO_PASSCRED, 1).unwrap();
+
+        let first = CallerCreds::new(601, 1000, 2000);
+        let second = CallerCreds::new(602, 1000, 2000);
+        a.sendmsg(b"A", &[], 0, None, &first, |_| Err(EBADF), None)
+            .unwrap();
+        a.sendmsg(b"B", &[], 0, None, &second, |_| Err(EBADF), None)
+            .unwrap();
+
+        let mut buf = [0u8; 2];
+        let mut cbuf = [0u8; 64];
+        let r = b
+            .recvmsg(
+                &mut buf,
+                &mut cbuf,
+                MSG_WAITALL | MSG_DONTWAIT,
+                |_, _| Err(EBADF),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r.len, 1);
+        assert_eq!(&buf[..r.len], b"A");
+        assert_eq!(r.flags & MSG_CTRUNC, 0);
+        let cred = parse_control(&cbuf[..r.control_len])
+            .unwrap()
+            .creds
+            .unwrap();
+        assert_eq!((cred.pid, cred.uid, cred.gid), (601, 1000, 2000));
+
+        let mut buf2 = [0u8; 2];
+        let mut cbuf2 = [0u8; 64];
+        let r2 = b
+            .recvmsg(
+                &mut buf2,
+                &mut cbuf2,
+                MSG_WAITALL | MSG_DONTWAIT,
+                |_, _| Err(EBADF),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r2.len, 1);
+        assert_eq!(&buf2[..r2.len], b"B");
+        assert_eq!(r2.flags & MSG_CTRUNC, 0);
+        let cred2 = parse_control(&cbuf2[..r2.control_len])
+            .unwrap()
+            .creds
+            .unwrap();
+        assert_eq!((cred2.pid, cred2.uid, cred2.gid), (602, 1000, 2000));
+    }
+
+    #[test]
+    fn stream_waitall_passcred_merges_same_credentials_across_retry() {
+        let (a, b, _) = UnixSocket::<()>::socketpair(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        b.setsockopt(SOL_SOCKET, SO_PASSCRED, 1).unwrap();
+        let caller = CallerCreds::new(701, 1000, 2000);
+
+        a.sendmsg(b"A", &[], 0, None, &caller, |_| Err(EBADF), None)
+            .unwrap();
+        let (handle, rx, waiter) = spawn_waitall_recv(Arc::clone(&b), 2, 64);
+        wait_until_queue_drained(&b, Duration::from_secs(2));
+        a.sendmsg(b"B", &[], 0, None, &caller, |_| Err(EBADF), None)
+            .unwrap();
+
+        let (result, buf, cbuf, _recv_fds) = collect_waitall(&rx, handle, &waiter);
+        let r = result.unwrap();
+        assert_eq!(r.len, 2);
+        assert_eq!(&buf[..r.len], b"AB");
+        assert_eq!(r.flags & MSG_CTRUNC, 0);
+        let cred = parse_control(&cbuf[..r.control_len])
+            .unwrap()
+            .creds
+            .unwrap();
+        assert_eq!((cred.pid, cred.uid, cred.gid), (701, 1000, 2000));
     }
 
     #[test]
