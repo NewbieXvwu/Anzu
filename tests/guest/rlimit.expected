@@ -1,0 +1,48 @@
+getrlimit: ok
+lower the soft limit: ok
+raise the soft limit to 128: ok
+prlimit64 returns the old pair: ok
+prlimit64 with neither pair: ok
+soft above hard is EINVAL: ok
+an unknown resource is EINVAL: ok
+bits above 32 in the resource are ignored: ok
+getrlimit to a null pointer is EFAULT: ok
+setrlimit from a null pointer is EFAULT: ok
+an infinite hard RLIMIT_NOFILE is EPERM: ok
+prlimit64 on a missing process is ESRCH: ok
+failed calls leave the limit: ok
+fork child: ok
+the child sees the parent's limits: ok
+the child's change stays in the child: ok
+prlimit64 sets another process's limits: ok
+and the parent sees it: ok
+unprivileged, a hard limit falls but does not rise: ok
+the parent keeps its hard limit: ok
+set the soft limit just above a descriptor: ok
+open takes the last free descriptor: ok
+open is EMFILE: ok
+dup is EMFILE: ok
+pipe is EMFILE: ok
+socket is EMFILE: ok
+F_DUPFD from 0 is EMFILE: ok
+F_DUPFD at the limit is EINVAL: ok
+dup3 to the limit is EBADF: ok
+dup2 to the limit is EBADF: ok
+a fork child has the same bound: ok
+lower the soft limit below an open descriptor: ok
+the descriptor stays open: ok
+and is not handed out again: ok
+raise the soft limit again: ok
+open works again: ok
+dup2 below the limit: ok
+set a zero soft limit: ok
+the open descriptor stays open at zero: ok
+open at zero is EMFILE: ok
+dup at zero is EMFILE: ok
+pipe at zero is EMFILE: ok
+socket at zero is EMFILE: ok
+F_DUPFD at zero is EINVAL: ok
+dup3 at zero is EBADF: ok
+dup2 at zero is EBADF: ok
+raise the soft limit from zero: ok
+open works after zero: ok

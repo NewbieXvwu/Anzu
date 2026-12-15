@@ -408,70 +408,120 @@ fn prctl(a: [u64; 6]) -> i64 {
 
 /// All three arm64 resource-limit calls use the same pair of u64s.
 /// The guest process owns the limits, independently of the host process.
-fn prlimit(pid: i32, resource: u64, new: u64, old: u64) -> i64 {
-    use anzu_abi::uapi::rlimit64;
+fn read_rlimit(addr: u64) -> Result<anzu_abi::uapi::rlimit64, i64> {
     use mach2::traps::mach_task_self;
-    use mach2::vm::{mach_vm_read_overwrite, mach_vm_write};
+    use mach2::vm::mach_vm_read_overwrite;
 
-    let process = super::task::process();
-    if pid != 0 && pid != process.pid() {
-        return -ESRCH;
+    let size = size_of::<anzu_abi::uapi::rlimit64>() as u64;
+    let mut pair = anzu_abi::uapi::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let mut copied = 0;
+    // SAFETY: Mach checks the guest source. The local UAPI pair has no
+    // padding or invalid bit patterns, and is live for the whole call.
+    let kr = unsafe {
+        mach_vm_read_overwrite(
+            mach_task_self(),
+            addr,
+            size,
+            std::ptr::addr_of_mut!(pair) as u64,
+            &mut copied,
+        )
+    };
+    if kr != 0 || copied != size {
+        return Err(EFAULT);
     }
-    let size = size_of::<rlimit64>();
-    let requested = if new == 0 {
+    Ok(pair)
+}
+
+fn write_rlimit(addr: u64, pair: &anzu_abi::uapi::rlimit64) -> Result<(), i64> {
+    use mach2::traps::mach_task_self;
+    use mach2::vm::mach_vm_write;
+
+    // SAFETY: Mach checks the guest destination; the pair is live until
+    // the copy finishes.
+    let kr = unsafe {
+        mach_vm_write(
+            mach_task_self(),
+            addr,
+            std::ptr::from_ref(pair) as usize,
+            size_of::<anzu_abi::uapi::rlimit64>() as u32,
+        )
+    };
+    if kr != 0 { Err(EFAULT) } else { Ok(()) }
+}
+
+/// The limits of process `pid` (0 for the caller's), read and changed as
+/// Linux's `prlimit64` does (kernel/sys.c): another thread's process
+/// needs the caller's real ids to match the target's real, effective and
+/// saved ids, or `CAP_SYS_RESOURCE`; raising a hard limit needs
+/// `CAP_SYS_RESOURCE` (man 2 getrlimit).
+fn rlimit(
+    pid: i32,
+    resource: u64,
+    new: Option<anzu_abi::uapi::rlimit64>,
+) -> Result<anzu_abi::uapi::rlimit64, i64> {
+    use crate::attrs::CAP_SYS_RESOURCE;
+
+    let caller = super::task::process().creds.lock().unwrap().clone();
+    let privileged = caller.capable(CAP_SYS_RESOURCE);
+    // pid names a thread, as find_get_task_by_vpid does.
+    let own = pid == 0 || super::task::current().is_some_and(|t| t.tid() == pid);
+    let target = if own {
         None
     } else {
-        let mut pair = rlimit64 {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let mut copied = 0;
-        // SAFETY: Mach checks the guest source. The local UAPI pair has no
-        // padding or invalid bit patterns, and is live for the whole call.
-        let kr = unsafe {
-            mach_vm_read_overwrite(
-                mach_task_self(),
-                new,
-                size as u64,
-                std::ptr::addr_of_mut!(pair) as u64,
-                &mut copied,
-            )
-        };
-        if kr != 0 || copied != size as u64 {
-            return -EFAULT;
+        let p = super::task::with_task(None, pid, |t| t.process.clone()).ok_or(ESRCH)?;
+        let t = p.creds.lock().unwrap().clone();
+        let ids_match = [t.uid, t.euid, t.suid].iter().all(|&id| id == caller.uid)
+            && [t.gid, t.egid, t.sgid].iter().all(|&id| id == caller.gid);
+        if !ids_match && !privileged {
+            return Err(EPERM);
         }
-        Some(pair)
+        Some(p)
     };
-    let privileged = requested.is_some()
-        && process
-            .creds
-            .lock()
-            .unwrap()
-            .capable(crate::attrs::CAP_SYS_RESOURCE);
-    let previous = match process.attrs.lock().unwrap().rlimits.prlimit64(
-        resource as u32,
-        requested,
-        privileged,
-    ) {
-        Ok(pair) => pair,
-        Err(e) => return -e,
-    };
-    if old != 0 {
-        // SAFETY: Mach checks the guest destination. The previous pair
-        // remains live until the copy finishes, outside the process lock.
-        let kr = unsafe {
-            mach_vm_write(
-                mach_task_self(),
-                old,
-                std::ptr::addr_of!(previous) as usize,
-                size as u32,
-            )
-        };
-        if kr != 0 {
-            return -EFAULT;
-        }
+    let process = target.as_deref().unwrap_or_else(|| super::task::process());
+    // The kernel takes the resource as `unsigned int`: bits above 32 are
+    // ignored, and only then checked against RLIM_NLIMITS.
+    let resource = resource as u32;
+    process.prlimit(resource, new, privileged)
+}
+
+/// `getrlimit(resource, rlim)`.
+fn getrlimit(resource: u64, old: u64) -> i64 {
+    match rlimit(0, resource, None).and_then(|pair| write_rlimit(old, &pair)) {
+        Ok(()) => 0,
+        Err(e) => -e,
     }
-    0
+}
+
+/// `setrlimit(resource, rlim)`.
+fn setrlimit(resource: u64, new: u64) -> i64 {
+    match read_rlimit(new).and_then(|pair| rlimit(0, resource, Some(pair))) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+/// `prlimit64(pid, resource, new, old)`: either pointer may be null. As on
+/// Linux, the new limit stands even if writing the old one faults.
+fn prlimit(pid: i32, resource: u64, new: u64, old: u64) -> i64 {
+    let r = (|| -> Result<(), i64> {
+        let requested = if new == 0 {
+            None
+        } else {
+            Some(read_rlimit(new)?)
+        };
+        let previous = rlimit(pid, resource, requested)?;
+        if old != 0 {
+            write_rlimit(old, &previous)?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => 0,
+        Err(e) => -e,
+    }
 }
 
 fn sched_getaffinity(len: u64, mask: u64) -> i64 {
@@ -885,8 +935,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::SCHED_GETPARAM => super::sched::sched_getparam(a[0], a[1]),
             nr::GETPRIORITY => super::sched::getpriority(a[0], a[1]),
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
-            nr::GETRLIMIT => prlimit(0, a[0], 0, a[1]),
-            nr::SETRLIMIT => prlimit(0, a[0], a[1], 0),
+            nr::GETRLIMIT => getrlimit(a[0], a[1]),
+            nr::SETRLIMIT => setrlimit(a[0], a[1]),
             nr::PRLIMIT64 => prlimit(a[0] as i32, a[1], a[2], a[3]),
             nr::PRCTL => prctl(a),
             nr::IOCTL => match files::get(a[0] as i32) {
@@ -916,7 +966,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::RENAMEAT => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], 0),
             nr::RENAMEAT2 => fs::renameat2(a[0] as i32, a[1], a[2] as i32, a[3], a[4]),
             nr::SYMLINKAT => fs::symlinkat(a[0], a[1] as i32, a[2]),
-            nr::DUP => files::dup(a[0] as i32, 0, false),
+            nr::DUP => files::dup_lowest(a[0] as i32, false),
             nr::DUP3 => fs::dup3(a[0] as i32, a[1] as i32, a[2]),
             nr::PIPE2 => fs::pipe2(a[0], a[1]),
             nr::SOCKET => super::propsock::socket(a),

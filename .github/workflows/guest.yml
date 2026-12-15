@@ -67,6 +67,7 @@ jobs:
             target/guest/efault
             target/guest/uffd
             target/guest/sysregs
+            target/guest/rlimit
             target/guest/dynamic
             target/guest/exec
             target/guest/binderndk

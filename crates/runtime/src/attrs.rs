@@ -34,6 +34,10 @@ use crate::fdtable::DEFAULT_LIMIT as DEFAULT_NOFILE_LIMIT;
 /// Linux `RLIM_INFINITY` (`u64::MAX` on 64-bit platforms).
 pub const RLIM_INFINITY: u64 = u64::MAX;
 
+/// Linux's default `fs.nr_open` (`1024 * 1024`): the highest hard
+/// `RLIMIT_NOFILE` a process may set, even with `CAP_SYS_RESOURCE`.
+pub const NR_OPEN: u64 = 1024 * 1024;
+
 /// Number of Linux `RLIMIT_*` resources (`0..16`).
 pub const RLIM_NLIMITS: usize = 16;
 
@@ -177,6 +181,7 @@ impl Rlimits {
     ///
     /// Returns the previous limit on success. When `new_limit` is `Some`:
     /// - Rejects `rlim_cur > rlim_max` with `EINVAL`.
+    /// - Rejects a hard `RLIMIT_NOFILE` above [`NR_OPEN`] with `EPERM`.
     /// - Rejects raising `rlim_max` above the current hard limit with `EPERM`
     ///   unless `cap_sys_resource` is true.
     pub fn prlimit64(
@@ -194,6 +199,9 @@ impl Rlimits {
             let new = RLimit::from_uapi(raw_new);
             if new.cur > new.max {
                 return Err(EINVAL);
+            }
+            if resource == RLIMIT_NOFILE && new.max > NR_OPEN {
+                return Err(EPERM);
             }
             if new.max > old.max && !cap_sys_resource {
                 return Err(EPERM);
@@ -1360,19 +1368,48 @@ mod tests {
             EPERM
         );
 
-        // Raising hard WITH CAP_SYS_RESOURCE succeeds (including RLIM_INFINITY).
+        // A hard RLIMIT_NOFILE above fs.nr_open is EPERM even with
+        // CAP_SYS_RESOURCE (kernel/sys.c do_prlimit).
+        for max in [NR_OPEN + 1, RLIM_INFINITY] {
+            assert_eq!(
+                r.prlimit64(
+                    RLIMIT_NOFILE,
+                    Some(rlimit64 {
+                        rlim_cur: 8192,
+                        rlim_max: max,
+                    }),
+                    true,
+                )
+                .unwrap_err(),
+                EPERM
+            );
+        }
+
+        // Raising hard WITH CAP_SYS_RESOURCE succeeds, up to fs.nr_open.
         r.prlimit64(
             RLIMIT_NOFILE,
             Some(rlimit64 {
                 rlim_cur: 8192,
-                rlim_max: RLIM_INFINITY,
+                rlim_max: NR_OPEN,
             }),
             true,
         )
         .unwrap();
         let cur = r.get(RLIMIT_NOFILE).unwrap();
         assert_eq!(cur.rlim_cur, 8192);
-        assert_eq!(cur.rlim_max, RLIM_INFINITY);
+        assert_eq!(cur.rlim_max, NR_OPEN);
+
+        // Other resources may be raised to RLIM_INFINITY.
+        r.prlimit64(
+            RLIMIT_MEMLOCK,
+            Some(rlimit64 {
+                rlim_cur: RLIM_INFINITY,
+                rlim_max: RLIM_INFINITY,
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(r.get(RLIMIT_MEMLOCK).unwrap().rlim_max, RLIM_INFINITY);
 
         // Fork clones independently.
         let mut child = r.fork_clone();

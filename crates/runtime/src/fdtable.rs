@@ -41,6 +41,13 @@ impl<F: Clone> FdTable<F> {
         }
     }
 
+    /// Moves the bound to `limit`, as a new `RLIMIT_NOFILE` soft limit
+    /// does: descriptors already open at or above it stay open, but no new
+    /// one is handed out there.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(i32::MAX as usize);
+    }
+
     /// The file `fd` names.
     pub fn get(&self, fd: i32) -> Option<&F> {
         let i = usize::try_from(fd).ok()?;
@@ -50,7 +57,17 @@ impl<F: Clone> FdTable<F> {
     /// Installs `file` at the lowest free descriptor; `EMFILE` when none is
     /// below the limit.
     pub fn insert(&mut self, file: F, cloexec: bool) -> Result<i32, i64> {
-        self.insert_from(0, file, cloexec)
+        let i = (0..self.slots.len())
+            .find(|&i| self.slots[i].is_none())
+            .unwrap_or(self.slots.len());
+        if i >= self.limit {
+            return Err(EMFILE);
+        }
+        if i >= self.slots.len() {
+            self.slots.resize_with(i + 1, || None);
+        }
+        self.slots[i] = Some(Slot { file, cloexec });
+        Ok(i as i32)
     }
 
     /// Installs `file` at the lowest free descriptor not below `min`, as
@@ -74,7 +91,7 @@ impl<F: Clone> FdTable<F> {
     }
 
     /// Installs `file` at `fd`, as `dup2` and `dup3` do; returns the file
-    /// that was there. `EBADF` when `fd` is out of range.
+    /// that was there. `EBADF` when `fd` is at or above the limit.
     pub fn replace(&mut self, fd: i32, file: F, cloexec: bool) -> Result<Option<F>, i64> {
         let i = usize::try_from(fd).map_err(|_| EBADF)?;
         if i >= self.limit {
@@ -188,6 +205,44 @@ mod tests {
         assert_eq!(t.replace(-1, 'd', false), Err(EBADF));
         // The gap below 5 is still free, lowest first.
         assert_eq!(t.insert('e', false), Ok(1));
+    }
+
+    #[test]
+    fn a_lower_limit_keeps_open_descriptors() {
+        let mut t = FdTable::new(8);
+        for c in ['a', 'b', 'c', 'd'] {
+            t.insert(c, false).unwrap();
+        }
+        t.set_limit(2);
+        assert_eq!(t.get(3), Some(&'d'));
+        assert_eq!(t.remove(1), Some('b'));
+        assert_eq!(t.insert('e', false), Ok(1));
+        assert_eq!(t.insert('f', false), Err(EMFILE));
+        assert_eq!(t.insert_from(2, 'f', false), Err(EINVAL));
+        assert_eq!(t.replace(2, 'f', false), Err(EBADF));
+        assert_eq!(t.remove(3), Some('d'));
+        t.set_limit(usize::MAX);
+        assert_eq!(t.insert('g', false), Ok(3));
+    }
+
+    #[test]
+    fn a_zero_limit_refuses_insert_with_emfile() {
+        let mut t = FdTable::new(4);
+        t.insert('a', false).unwrap();
+        t.set_limit(0);
+        // `open` and `dup` ask for the lowest free descriptor: Linux's
+        // alloc_fd fails with EMFILE before it looks at the slots.
+        assert_eq!(t.insert('b', false), Err(EMFILE));
+        // `F_DUPFD` from at or above the limit is EINVAL.
+        assert_eq!(t.insert_from(0, 'b', false), Err(EINVAL));
+        assert_eq!(t.insert_from(1, 'b', false), Err(EINVAL));
+        assert_eq!(t.replace(1, 'b', false), Err(EBADF));
+        assert_eq!(t.get(0), Some(&'a'));
+        t.set_limit(2);
+        assert_eq!(t.insert('b', false), Ok(1));
+        assert_eq!(t.insert('c', false), Err(EMFILE));
+        assert_eq!(t.insert_from(1, 'c', false), Err(EMFILE));
+        assert_eq!(t.insert_from(2, 'c', false), Err(EINVAL));
     }
 
     #[test]
