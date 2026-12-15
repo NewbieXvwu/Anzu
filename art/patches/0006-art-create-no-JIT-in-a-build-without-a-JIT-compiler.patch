@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: anzu <anzu@localhost>
+Subject: [PATCH] art: create no JIT in a build without a JIT compiler
+
+app_process always passes -Xjitsaveprofilinginfo, and the runtime creates
+a JIT to save profiles even with -Xusejit:false. Jit::Create then calls
+into the compiler that jit_create() returns, which is null when the build
+links none. With ART_WITHOUT_JIT_COMPILER defined, the runtime skips the
+JIT as it does in SafeMode.
+---
+ art/runtime/runtime.cc | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/art/runtime/runtime.cc b/art/runtime/runtime.cc
+index cb3c0e4f2ef94d61d8d04f15060635c1860e1957..ca8984c8d1d2b2f1970c4d04eb69aabbc404237e 100644
+--- a/art/runtime/runtime.cc
++++ b/art/runtime/runtime.cc
+@@ -3172,6 +3172,14 @@ void Runtime::CreateJit() {
+     return;
+   }
+ 
++#if defined(ART_WITHOUT_JIT_COMPILER)
++  // The build links no JIT compiler (jit_create() returns null), and Jit
++  // needs one even to only save profiles, as app_process asks with
++  // -Xjitsaveprofilinginfo. Run without a JIT, as in SafeMode.
++  LOG(INFO) << "Not creating JIT: this build has no JIT compiler.";
++  return;
++#endif
++
+   std::string error_msg;
+   bool profiling_only = !jit_options_->UseJitCompilation();
+   jit_code_cache_.reset(jit::JitCodeCache::Create(profiling_only,
