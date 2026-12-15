@@ -1012,6 +1012,21 @@ fn lock_pair<'a, F: UnixFile>(
     }
 }
 
+/// Linux `unix_may_send(sk, osk)` (`net/unix/af_unix.c`): a datagram peer
+/// connected to another socket only accepts connects and packets from that peer.
+enum PacketSendOutcome<F: UnixFile> {
+    Sent(usize),
+    ReTarget(Arc<SocketInner<F>>),
+    Err(SendError),
+}
+
+fn dgram_may_send<F: UnixFile>(sender_id: PollableId, target_st: &SocketState<F>) -> bool {
+    match &target_st.conn {
+        ConnState::Connected { peer } => peer.id == sender_id,
+        _ => true,
+    }
+}
+
 /// An open in-process `AF_UNIX` socket generic over the transferred file type `F`.
 ///
 /// Closing the socket (explicitly via [`close`](Self::close) or when the last
@@ -1263,24 +1278,69 @@ impl<F: UnixFile> UnixSocket<F> {
             if target.kind != SocketKind::Dgram {
                 return Err(EPROTOTYPE);
             }
-            let (target_cred, target_sec) = {
-                let tst = target.state.lock().unwrap();
-                (tst.local_cred, tst.local_sec.clone())
+            let old_peer = if self.inner.id == target.id {
+                let mut st = self.inner.state.lock().unwrap();
+                if st.closed {
+                    return Err(EBADF);
+                }
+                if !dgram_may_send(self.inner.id, &st) {
+                    return Err(EPERM);
+                }
+                let local_cred = creds.as_ucred();
+                let local_sec = creds.sec_label.clone();
+                st.local_cred = local_cred;
+                st.local_sec = local_sec.clone();
+                st.peer_cred = Some(local_cred);
+                st.peer_sec = Some(local_sec);
+                let prev = std::mem::replace(&mut st.conn, ConnState::Connected { peer: target });
+                st.peer_closed = false;
+                st.peer_shut_rd = false;
+                st.peer_shut_wr = false;
+                match prev {
+                    ConnState::Connected { peer } => Some(peer),
+                    _ => None,
+                }
+            } else {
+                let (mut st, tst) = lock_pair(&self.inner, &target);
+                if st.closed {
+                    return Err(EBADF);
+                }
+                if tst.closed {
+                    return Err(ECONNREFUSED);
+                }
+                // Linux `unix_dgram_connect` checks `unix_may_send(sk, other)`
+                // under the double state lock (net/unix/af_unix.c).
+                if !dgram_may_send(self.inner.id, &tst) {
+                    return Err(EPERM);
+                }
+                let target_cred = tst.local_cred;
+                let target_sec = tst.local_sec.clone();
+                st.local_cred = creds.as_ucred();
+                st.local_sec = creds.sec_label.clone();
+                st.peer_cred = Some(target_cred);
+                st.peer_sec = Some(target_sec);
+                let prev = std::mem::replace(
+                    &mut st.conn,
+                    ConnState::Connected {
+                        peer: Arc::clone(&target),
+                    },
+                );
+                st.peer_closed = false;
+                st.peer_shut_rd = false;
+                st.peer_shut_wr = false;
+                match prev {
+                    ConnState::Connected { peer } => Some(peer),
+                    _ => None,
+                }
             };
-            let mut st = self.inner.state.lock().unwrap();
-            if st.closed {
-                return Err(EBADF);
-            }
-            st.local_cred = creds.as_ucred();
-            st.local_sec = creds.sec_label.clone();
-            st.peer_cred = Some(target_cred);
-            st.peer_sec = Some(target_sec);
-            st.conn = ConnState::Connected { peer: target };
-            st.peer_closed = false;
-            st.peer_shut_rd = false;
-            st.peer_shut_wr = false;
-            drop(st);
             self.inner.waitq.notify(EPOLLOUT | EPOLLWRNORM);
+            // Wake senders waiting to enqueue into `self` so they re-evaluate
+            // `dgram_may_send` against `self`'s new peer restriction, and wake
+            // any sender blocked on our previous peer so it re-reads `st.conn`.
+            self.inner.peer_space_waitq.notify(EPOLLOUT | EPOLLWRNORM);
+            if let Some(old) = old_peer {
+                old.peer_space_waitq.notify(EPOLLOUT | EPOLLWRNORM);
+            }
             return Ok(());
         }
 
@@ -1423,12 +1483,20 @@ impl<F: UnixFile> UnixSocket<F> {
         if st.closed {
             return Err(EBADF);
         }
-        st.conn = ConnState::Unconnected;
+        let old_peer = match std::mem::replace(&mut st.conn, ConnState::Unconnected) {
+            ConnState::Connected { peer } => Some(peer),
+            _ => None,
+        };
         st.peer_cred = None;
         st.peer_sec = None;
         st.peer_closed = false;
         st.peer_shut_rd = false;
         st.peer_shut_wr = false;
+        drop(st);
+        self.inner.peer_space_waitq.notify(EPOLLOUT | EPOLLWRNORM);
+        if let Some(old) = old_peer {
+            old.peer_space_waitq.notify(EPOLLOUT | EPOLLWRNORM);
+        }
         Ok(())
     }
 
@@ -1749,7 +1817,8 @@ impl<F: UnixFile> UnixSocket<F> {
             return Err(SendError::plain(EINVAL));
         }
 
-        let (peer, nonblock_sock, sender_addr) = {
+        let explicit_dest = dest.is_some();
+        let (peer_from_conn, nonblock_sock, sender_addr) = {
             let st = self.inner.state.lock().unwrap();
             if st.closed {
                 return Err(SendError::plain(EBADF));
@@ -1758,24 +1827,22 @@ impl<F: UnixFile> UnixSocket<F> {
                 return Err(SendError::pipe(flags));
             }
             let target = match dest {
-                Some((reg, addr)) => {
+                Some(_) => {
                     if self.inner.kind.is_connection_oriented() {
                         return match st.conn {
                             ConnState::Connected { .. } => Err(SendError::plain(EISCONN)),
                             _ => Err(SendError::plain(EOPNOTSUPP)),
                         };
                     }
-                    if matches!(st.conn, ConnState::Connected { .. }) {
-                        return Err(SendError::plain(EISCONN));
-                    }
-                    let t = reg.lookup(addr).ok_or(SendError::plain(ECONNREFUSED))?;
-                    if t.kind != SocketKind::Dgram {
-                        return Err(SendError::plain(EPROTOTYPE));
-                    }
-                    t
+                    // Linux `unix_dgram_sendmsg` (net/unix/af_unix.c) permits
+                    // an explicit per-message destination even on a connected
+                    // `SOCK_DGRAM` socket without altering `st.conn`. Lookup
+                    // runs after dropping `st` so self-send cannot deadlock in
+                    // `reg.lookup` -> `is_closed`.
+                    None
                 }
                 None => match &st.conn {
-                    ConnState::Connected { peer } => Arc::clone(peer),
+                    ConnState::Connected { peer } => Some(Arc::clone(peer)),
                     ConnState::Disconnected => {
                         return Err(SendError::pipe(flags));
                     }
@@ -1796,6 +1863,17 @@ impl<F: UnixFile> UnixSocket<F> {
             };
             (target, st.nonblock, sender)
         };
+        let mut peer = match (peer_from_conn, dest) {
+            (Some(p), _) => p,
+            (None, Some((reg, addr))) => {
+                let t = reg.lookup(addr).ok_or(SendError::plain(ECONNREFUSED))?;
+                if t.kind != SocketKind::Dgram {
+                    return Err(SendError::plain(EPROTOTYPE));
+                }
+                t
+            }
+            (None, None) => unreachable!(),
+        };
 
         let nonblock = nonblock_sock || (flags & MSG_DONTWAIT) != 0;
         let mut owned_waiter: Option<Waiter> = None;
@@ -1810,17 +1888,22 @@ impl<F: UnixFile> UnixSocket<F> {
                     &sender_addr,
                     &mut pending_rights,
                     creds,
+                    explicit_dest,
                 ) {
-                    Ok(n) => {
+                    PacketSendOutcome::Sent(n) => {
                         peer.waitq.notify(EPOLLIN | EPOLLRDNORM);
                         return Ok(n);
                     }
-                    Err(e) if e.errno == EAGAIN => {
+                    PacketSendOutcome::ReTarget(new_peer) => {
+                        peer = new_peer;
+                        continue;
+                    }
+                    PacketSendOutcome::Err(e) if e.errno == EAGAIN => {
                         if nonblock {
                             return Err(e);
                         }
                     }
-                    Err(e) => return Err(e),
+                    PacketSendOutcome::Err(e) => return Err(e),
                 }
 
                 let w = match waiter {
@@ -1845,14 +1928,20 @@ impl<F: UnixFile> UnixSocket<F> {
                     &sender_addr,
                     &mut pending_rights,
                     creds,
+                    explicit_dest,
                 ) {
-                    Ok(n) => {
+                    PacketSendOutcome::Sent(n) => {
                         peer.peer_space_waitq.unregister(key);
                         peer.waitq.notify(EPOLLIN | EPOLLRDNORM);
                         return Ok(n);
                     }
-                    Err(e) if e.errno == EAGAIN => {}
-                    Err(e) => {
+                    PacketSendOutcome::ReTarget(new_peer) => {
+                        peer.peer_space_waitq.unregister(key);
+                        peer = new_peer;
+                        continue;
+                    }
+                    PacketSendOutcome::Err(e) if e.errno == EAGAIN => {}
+                    PacketSendOutcome::Err(e) => {
                         peer.peer_space_waitq.unregister(key);
                         return Err(e);
                     }
@@ -1951,6 +2040,28 @@ impl<F: UnixFile> UnixSocket<F> {
         }
     }
 
+    fn check_default_dgram_peer(
+        &self,
+        st: &SocketState<F>,
+        peer: &Arc<SocketInner<F>>,
+        flags: u32,
+    ) -> Option<PacketSendOutcome<F>> {
+        if st.closed {
+            return Some(PacketSendOutcome::Err(SendError::plain(EBADF)));
+        }
+        match &st.conn {
+            ConnState::Connected { peer: current } if current.id == peer.id => None,
+            ConnState::Connected { peer: current } => {
+                Some(PacketSendOutcome::ReTarget(Arc::clone(current)))
+            }
+            ConnState::Disconnected => Some(PacketSendOutcome::Err(SendError::pipe(flags))),
+            ConnState::Unconnected | ConnState::Listening { .. } => {
+                Some(PacketSendOutcome::Err(SendError::plain(EDESTADDRREQ)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_send_packet(
         &self,
         peer: &Arc<SocketInner<F>>,
@@ -1959,11 +2070,19 @@ impl<F: UnixFile> UnixSocket<F> {
         sender: &Option<UnixAddr>,
         pending_rights: &mut Option<Vec<F>>,
         creds: Option<ucred>,
-    ) -> Result<usize, SendError> {
+        explicit_dest: bool,
+    ) -> PacketSendOutcome<F> {
         if self.inner.id == peer.id {
             let mut st = self.inner.state.lock().unwrap();
+            if self.inner.kind == SocketKind::Dgram
+                && !explicit_dest
+                && let Some(outcome) = self.check_default_dgram_peer(&st, peer, flags)
+            {
+                return outcome;
+            }
             let meta = SenderMeta::from_state(&st);
-            return Self::push_packet(
+            return match Self::push_packet(
+                self.inner.id,
                 meta,
                 &mut st,
                 data,
@@ -1972,11 +2091,22 @@ impl<F: UnixFile> UnixSocket<F> {
                 pending_rights,
                 creds,
                 self.inner.kind,
-            );
+                explicit_dest,
+            ) {
+                Ok(n) => PacketSendOutcome::Sent(n),
+                Err(e) => PacketSendOutcome::Err(e),
+            };
         }
         let (my_st, mut peer_st) = lock_pair(&self.inner, peer);
+        if self.inner.kind == SocketKind::Dgram
+            && !explicit_dest
+            && let Some(outcome) = self.check_default_dgram_peer(&my_st, peer, flags)
+        {
+            return outcome;
+        }
         let meta = SenderMeta::from_state(&my_st);
-        Self::push_packet(
+        match Self::push_packet(
+            self.inner.id,
             meta,
             &mut peer_st,
             data,
@@ -1985,11 +2115,16 @@ impl<F: UnixFile> UnixSocket<F> {
             pending_rights,
             creds,
             self.inner.kind,
-        )
+            explicit_dest,
+        ) {
+            Ok(n) => PacketSendOutcome::Sent(n),
+            Err(e) => PacketSendOutcome::Err(e),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn push_packet(
+        sender_id: PollableId,
         meta: SenderMeta,
         peer_st: &mut SocketState<F>,
         data: &[u8],
@@ -1998,11 +2133,21 @@ impl<F: UnixFile> UnixSocket<F> {
         pending_rights: &mut Option<Vec<F>>,
         creds: Option<ucred>,
         kind: SocketKind,
+        explicit_dest: bool,
     ) -> Result<usize, SendError> {
         if meta.closed {
             return Err(SendError::plain(EBADF));
         }
-        if meta.shut_wr || meta.peer_shut_rd || meta.peer_closed || peer_st.closed {
+        if meta.shut_wr {
+            return Err(SendError::pipe(flags));
+        }
+        if kind == SocketKind::Dgram && !dgram_may_send(sender_id, peer_st) {
+            return Err(SendError::plain(EPERM));
+        }
+        if peer_st.closed {
+            return Err(SendError::pipe(flags));
+        }
+        if !explicit_dest && (meta.peer_shut_rd || meta.peer_closed) {
             return Err(SendError::pipe(flags));
         }
         if (kind == SocketKind::Seqpacket || kind == SocketKind::Dgram) && peer_st.shut_rd {
@@ -3617,5 +3762,199 @@ mod tests {
         assert!(collect_garbage::<TestFile>() >= 2);
         assert!(weak_p1.upgrade().is_none());
         assert!(weak_p2.upgrade().is_none());
+    }
+
+    #[test]
+    fn dgram_connected_peer_restriction_overrides_self_send_and_blocked_peer_change() {
+        let reg = UnixRegistry::<TestFile>::new();
+        let caller = CallerCreds::new(100, 1000, 1000);
+        let mk = |id: u8| {
+            let (sock, _) = UnixSocket::<TestFile>::socket(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+            let addr = UnixAddr::Abstract(vec![id]);
+            sock.bind(&reg, addr.clone()).unwrap();
+            (sock, addr)
+        };
+
+        // 1. Bind A, B, C; connect B to A.
+        let (a, addr_a) = mk(1);
+        let (b, addr_b) = mk(2);
+        let (c, addr_c) = mk(3);
+        b.connect(&reg, &addr_a, None).unwrap();
+
+        // C connecting to B must fail with EPERM (B is connected to A).
+        assert_eq!(c.connect(&reg, &addr_b, None), Err(EPERM));
+
+        // C sending to B (plain and with SCM_RIGHTS) must fail with EPERM,
+        // leaving B's receive queue empty and dropping rejected rights cleanly.
+        assert_eq!(
+            c.sendto(b"from-c", 0, Some((&reg, &addr_b)), None)
+                .unwrap_err()
+                .errno,
+            EPERM
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut right = Some(TestFile::Regular(Arc::new(DropTag {
+            id: 42,
+            drops: Arc::clone(&drops),
+        })));
+        let err = c
+            .sendmsg(
+                b"rights-from-c",
+                &encode_rights(&[0]),
+                0,
+                Some((&reg, &addr_b)),
+                &caller,
+                |_| right.take().ok_or(EBADF),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.errno, EPERM);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let mut buf = [0u8; 32];
+        assert_eq!(b.recv(&mut buf, MSG_DONTWAIT, None).err(), Some(EAGAIN));
+
+        // A can still send to B (A is B's peer).
+        assert_eq!(
+            a.sendto(b"from-a", 0, Some((&reg, &addr_b)), None).unwrap(),
+            6
+        );
+        let res = b.recv(&mut buf, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(&buf[..res.len], b"from-a");
+        assert_eq!(res.sender, Some(addr_a.clone()));
+
+        // 2. Connect A to B, sendto C (override), then send without an address:
+        //    C receives the override and B receives the default-peer send.
+        a.connect(&reg, &addr_b, None).unwrap();
+        assert_eq!(
+            a.sendto(b"to-c", 0, Some((&reg, &addr_c)), None).unwrap(),
+            4
+        );
+        assert_eq!(a.send(b"to-b", 0, None).unwrap(), 4);
+
+        let rc = c.recv(&mut buf, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(&buf[..rc.len], b"to-c");
+        assert_eq!(rc.sender, Some(addr_a.clone()));
+
+        let rb = b.recv(&mut buf, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(&buf[..rb.len], b"to-b");
+        assert_eq!(rb.sender, Some(addr_a.clone()));
+
+        // 3. Self-send:
+        //    - Unconnected C can send to itself.
+        assert_eq!(
+            c.sendto(b"self-unconn", 0, Some((&reg, &addr_c)), None)
+                .unwrap(),
+            11
+        );
+        let rs = c.recv(&mut buf, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(&buf[..rs.len], b"self-unconn");
+
+        //    - B connected to A cannot sendto B (B's peer is A != B -> EPERM).
+        assert_eq!(
+            b.sendto(b"self-blocked", 0, Some((&reg, &addr_b)), None)
+                .unwrap_err()
+                .errno,
+            EPERM
+        );
+        assert_eq!(b.recv(&mut buf, MSG_DONTWAIT, None).err(), Some(EAGAIN));
+
+        //    - B connected to A cannot self-connect either (unix_may_send(B, B) is false -> EPERM).
+        assert_eq!(b.connect(&reg, &addr_b, None), Err(EPERM));
+
+        //    - After disconnecting B (AF_UNSPEC), B can self-connect and send to itself;
+        //      meanwhile A can no longer send to B (EPERM).
+        b.disconnect().unwrap();
+        b.connect(&reg, &addr_b, None).unwrap();
+        assert_eq!(b.send(b"self-conn", 0, None).unwrap(), 9);
+        let rs2 = b.recv(&mut buf, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(&buf[..rs2.len], b"self-conn");
+        assert_eq!(a.send(b"nope", 0, None).unwrap_err().errno, EPERM);
+
+        // 4. Peer change during a blocked send:
+        //    Fill receiver R's buffer while R is unconnected, start a blocking
+        //    send from S to R, then connect R to D (!= S). S must unblock with
+        //    EPERM and R must not queue S's packet.
+        let (r, addr_r) = mk(4);
+        let (s, addr_s) = mk(5);
+        let (_d, addr_d) = mk(6);
+        r.setsockopt(SOL_SOCKET, SO_RCVBUF, 2048).unwrap();
+        s.setsockopt(SOL_SOCKET, SO_SNDBUF, 2048).unwrap();
+        let payload = vec![0x5Au8; 1024];
+        let mut filled = 0usize;
+        while s
+            .sendto(&payload, MSG_DONTWAIT, Some((&reg, &addr_r)), None)
+            .is_ok()
+        {
+            filled += 1;
+        }
+        assert!(filled > 0);
+        assert_eq!(
+            s.sendto(&payload, MSG_DONTWAIT, Some((&reg, &addr_r)), None)
+                .unwrap_err()
+                .errno,
+            EAGAIN
+        );
+
+        let reg_t = reg.clone();
+        let addr_r_t = addr_r.clone();
+        let s_t = Arc::clone(&s);
+        let payload_t = payload.clone();
+        let handle =
+            std::thread::spawn(move || s_t.sendto(&payload_t, 0, Some((&reg_t, &addr_r_t)), None));
+        std::thread::sleep(Duration::from_millis(30));
+        r.connect(&reg, &addr_d, None).unwrap();
+        let res = handle.join().unwrap();
+        assert_eq!(res.unwrap_err().errno, EPERM);
+
+        // Drain R and verify exactly `filled` packets were queued (none from the blocked send).
+        let mut big = vec![0u8; 2048];
+        for _ in 0..filled {
+            let rr = r.recv(&mut big, MSG_DONTWAIT, None).unwrap();
+            assert_eq!(rr.len, payload.len());
+            assert_eq!(rr.sender, Some(addr_s.clone()));
+        }
+        assert_eq!(r.recv(&mut big, MSG_DONTWAIT, None).err(), Some(EAGAIN));
+
+        // 5. Sender-side peer change during a blocked default send:
+        //    Connect S2 to full R2, start a blocking send() (no explicit dest),
+        //    then reconnect S2 to D2. S2 must wake and deliver to D2 instead.
+        let (r2, addr_r2) = mk(7);
+        let (s2, addr_s2) = mk(8);
+        let (d2, addr_d2) = mk(9);
+        r2.setsockopt(SOL_SOCKET, SO_RCVBUF, 2048).unwrap();
+        s2.setsockopt(SOL_SOCKET, SO_SNDBUF, 2048).unwrap();
+        s2.connect(&reg, &addr_r2, None).unwrap();
+        let mut filled2 = 0usize;
+        while s2.send(&payload, MSG_DONTWAIT, None).is_ok() {
+            filled2 += 1;
+        }
+        assert!(filled2 > 0);
+        let s2_t = Arc::clone(&s2);
+        let payload_t2 = payload.clone();
+        let handle2 = std::thread::spawn(move || s2_t.send(&payload_t2, 0, None));
+        std::thread::sleep(Duration::from_millis(30));
+        s2.connect(&reg, &addr_d2, None).unwrap();
+        assert_eq!(handle2.join().unwrap().unwrap(), payload.len());
+        let rd2 = d2.recv(&mut big, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(rd2.len, payload.len());
+        assert_eq!(rd2.sender, Some(addr_s2));
+        for _ in 0..filled2 {
+            assert_eq!(
+                r2.recv(&mut big, MSG_DONTWAIT, None).unwrap().len,
+                payload.len()
+            );
+        }
+        assert_eq!(r2.recv(&mut big, MSG_DONTWAIT, None).err(), Some(EAGAIN));
+
+        // 6. Explicit sendto override still succeeds even if the default peer shut down reads.
+        d2.shutdown(SHUT_RD).unwrap();
+        assert_eq!(
+            s2.sendto(b"override-after-shut", 0, Some((&reg, &addr_r2)), None)
+                .unwrap(),
+            19
+        );
+        let rr2 = r2.recv(&mut big, MSG_DONTWAIT, None).unwrap();
+        assert_eq!(&big[..rr2.len], b"override-after-shut");
     }
 }
