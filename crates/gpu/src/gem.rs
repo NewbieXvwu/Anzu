@@ -20,6 +20,8 @@ use anzu_abi::drm::{
 };
 use anzu_abi::errno::EINVAL;
 
+use crate::backend::BlobMapping;
+
 /// Ownership hook invoked when the final reference to a [`GemObject`] (all
 /// GEM handles across all files and all exported [`DmaBuf`]s) is dropped.
 pub(crate) trait ResourceOwner: Send + Sync {
@@ -196,6 +198,61 @@ impl DmaBuf {
     /// PRIME export flags (`DRM_CLOEXEC`, `DRM_RDWR`).
     pub fn flags(&self) -> u32 {
         self.flags
+    }
+
+    /// Shared reference to the underlying [`GemObject`].
+    pub fn gem_object(&self) -> &Arc<GemObject> {
+        &self.obj
+    }
+}
+
+/// Active guest `mmap(2)` mapping holding a reference to its [`GemObject`].
+///
+/// Mirrors Linux's `drm_gem_vm_open` / `drm_gem_vm_close`
+/// (`drivers/gpu/drm/drm_gem.c`): an active mapping retains a reference on the
+/// underlying GEM object so that `DRM_IOCTL_GEM_CLOSE` (or closing the DRM
+/// file) does not destroy the backend resource while the mapping is still live.
+/// Dropping the final `GemMapping` (once all GEM handles and [`DmaBuf`]s are
+/// also gone) destroys the resource in the backend.
+#[derive(Clone, Debug)]
+pub struct GemMapping {
+    obj: Arc<GemObject>,
+    mapping: BlobMapping,
+}
+
+impl GemMapping {
+    pub(crate) fn new(obj: Arc<GemObject>, mapping: BlobMapping) -> Self {
+        Self { obj, mapping }
+    }
+
+    /// Host pointer address backing this mapping.
+    pub fn addr(&self) -> usize {
+        self.mapping.addr
+    }
+
+    /// Mapping size in bytes.
+    pub fn size(&self) -> usize {
+        self.mapping.size
+    }
+
+    /// Raw host pointer for the runtime's `mmap` path.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.mapping.as_ptr()
+    }
+
+    /// Underlying [`BlobMapping`] (`addr` + `size`).
+    pub fn blob_mapping(&self) -> BlobMapping {
+        self.mapping
+    }
+
+    /// Backend resource identifier of the mapped object.
+    pub fn resource_id(&self) -> u32 {
+        self.obj.resource_id
+    }
+
+    /// Fake `mmap(2)` offset returned by `VIRTGPU_MAP` / `MODE_MAP_DUMB`.
+    pub fn mmap_offset(&self) -> u64 {
+        self.obj.mmap_offset
     }
 
     /// Shared reference to the underlying [`GemObject`].
