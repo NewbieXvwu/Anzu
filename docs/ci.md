@@ -16,6 +16,7 @@ which needs FEAT_SME, which GitHub's runners lack.
 | Push to `main` | GitHub's `macos-26` | self-hosted |
 | Pull request from a branch of this repository | GitHub's `macos-26` | self-hosted if it changes thread-pointer code, otherwise skipped |
 | Pull request from a fork | GitHub's `macos-26` | skipped |
+| Merge queue | GitHub's `macos-26` | skipped |
 | Daily schedule | GitHub's `macos-15` | skipped |
 | Manual run | the runner chosen in the form | skipped |
 
@@ -25,6 +26,10 @@ the Darwin entry, signal, fork, task and translated-code modules,
 workflows; the pattern is in `ci.yml`. The self-hosted runners never run
 code from a fork's pull request. The
 `Interpreter Diff` workflow runs on GitHub's `macos-15` and `macos-26`.
+
+The merge queue on `main` requires the Linux jobs and `guest / macos`;
+`guest / sme` is never required, so the self-hosted Macs never hold up a
+merge.
 
 Setting the repository variable `ANZU_MAC_RUNNER` to `github` (Settings →
 Secrets and variables → Actions → Variables) skips `guest / sme`, so no job
