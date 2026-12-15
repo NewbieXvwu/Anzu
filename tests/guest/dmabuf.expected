@@ -11,4 +11,10 @@ SCM_RIGHTS keeps same buffer: ok
 DMA_BUF_IOCTL_SYNC valid: ok
 DMA_BUF_IOCTL_SYNC invalid EINVAL: ok
 DMA_BUF_SET_NAME and fdinfo: ok
+open dma_heap O_DIRECTORY ENOTDIR: ok
+O_RDONLY mmap permissions: ok
+O_WRONLY mmap EACCES: ok
+sendmsg iovec overflow EINVAL: ok
+sendmsg oversized control error: ok
+recvmsg EFAULT control leaks no fds: ok
 mapping valid after close: ok

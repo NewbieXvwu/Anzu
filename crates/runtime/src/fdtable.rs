@@ -1,29 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A process's file descriptor table: guest descriptor numbers to open
-//! files, each with its close-on-exec flag.
+//! A process's open file descriptor table, indexed by guest descriptor
+//! number. The table's numbers are independent of the host's; `dup`
+//! shares one `F` across several descriptors, and close-on-exec is
+//! stored per descriptor.
 //!
-//! Numbers are handed out lowest first, as Linux does. A table is cloned
-//! for `fork`; the files themselves (typically `Arc`s) are shared, so the
-//! child's descriptors name the same open files. Calls that drop files
-//! return them, so the caller can release them outside its own lock.
+//! `FdTable` carries its own limit (`RLIMIT_NOFILE`) and no locking:
+//! the runtime owns the lock.
 
-use anzu_abi::errno::{EBADF, EINVAL, EMFILE};
+use anzu_abi::errno::{EBADF, EBUSY, EINVAL, EMFILE};
 
 /// The default `RLIMIT_NOFILE` soft limit, as Android sets it.
 pub const DEFAULT_LIMIT: usize = 32768;
 
 #[derive(Clone)]
-struct Slot<F> {
-    file: F,
-    cloexec: bool,
+enum Slot<F> {
+    Open { file: F, cloexec: bool },
+    Reserved,
 }
 
 /// A descriptor table holding files of type `F`.
-#[derive(Clone)]
 pub struct FdTable<F> {
     slots: Vec<Option<Slot<F>>>,
     limit: usize,
+}
+
+impl<F: Clone> Clone for FdTable<F> {
+    fn clone(&self) -> Self {
+        let mut slots: Vec<Option<Slot<F>>> = self
+            .slots
+            .iter()
+            .map(|entry| match entry {
+                Some(Slot::Open { file, cloexec }) => Some(Slot::Open {
+                    file: file.clone(),
+                    cloexec: *cloexec,
+                }),
+                // A forked child never inherits another thread's in-flight reservation.
+                Some(Slot::Reserved) | None => None,
+            })
+            .collect();
+        while let Some(None) = slots.last() {
+            slots.pop();
+        }
+        Self {
+            slots,
+            limit: self.limit,
+        }
+    }
 }
 
 impl<F: Clone> Default for FdTable<F> {
@@ -44,13 +67,61 @@ impl<F: Clone> FdTable<F> {
     /// The file `fd` names.
     pub fn get(&self, fd: i32) -> Option<&F> {
         let i = usize::try_from(fd).ok()?;
-        self.slots.get(i)?.as_ref().map(|s| &s.file)
+        match self.slots.get(i)?.as_ref()? {
+            Slot::Open { file, .. } => Some(file),
+            Slot::Reserved => None,
+        }
     }
 
     /// Installs `file` at the lowest free descriptor; `EMFILE` when none is
     /// below the limit.
     pub fn insert(&mut self, file: F, cloexec: bool) -> Result<i32, i64> {
         self.insert_from(0, file, cloexec)
+    }
+
+    /// Reserves the lowest free descriptor without publishing a file yet;
+    /// `EMFILE` when none is below the limit.
+    pub fn reserve(&mut self) -> Result<i32, i64> {
+        let free = (0..self.slots.len()).find(|&i| self.slots[i].is_none());
+        let i = free.unwrap_or(self.slots.len());
+        if i >= self.limit {
+            return Err(EMFILE);
+        }
+        if i >= self.slots.len() {
+            self.slots.resize_with(i + 1, || None);
+        }
+        self.slots[i] = Some(Slot::Reserved);
+        Ok(i as i32)
+    }
+
+    /// Publishes `file` into a slot previously returned by [`Self::reserve`].
+    pub fn commit_reserved(&mut self, fd: i32, file: F, cloexec: bool) -> Result<(), F> {
+        let Ok(i) = usize::try_from(fd) else {
+            return Err(file);
+        };
+        if matches!(self.slots.get(i), Some(Some(Slot::Reserved))) {
+            self.slots[i] = Some(Slot::Open { file, cloexec });
+            Ok(())
+        } else {
+            Err(file)
+        }
+    }
+
+    /// Releases a slot previously returned by [`Self::reserve`] without ever
+    /// publishing a file.
+    pub fn cancel_reserved(&mut self, fd: i32) -> bool {
+        let Ok(i) = usize::try_from(fd) else {
+            return false;
+        };
+        if matches!(self.slots.get(i), Some(Some(Slot::Reserved))) {
+            self.slots[i] = None;
+            while let Some(None) = self.slots.last() {
+                self.slots.pop();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Installs `file` at the lowest free descriptor not below `min`, as
@@ -69,28 +140,42 @@ impl<F: Clone> FdTable<F> {
         if i >= self.slots.len() {
             self.slots.resize_with(i + 1, || None);
         }
-        self.slots[i] = Some(Slot { file, cloexec });
+        self.slots[i] = Some(Slot::Open { file, cloexec });
         Ok(i as i32)
     }
 
     /// Installs `file` at `fd`, as `dup2` and `dup3` do; returns the file
-    /// that was there. `EBADF` when `fd` is out of range.
+    /// that was there. `EBADF` when `fd` is out of range, `EBUSY` if `fd`
+    /// is reserved for an in-flight receive.
     pub fn replace(&mut self, fd: i32, file: F, cloexec: bool) -> Result<Option<F>, i64> {
         let i = usize::try_from(fd).map_err(|_| EBADF)?;
         if i >= self.limit {
             return Err(EBADF);
         }
+        if i < self.slots.len() && matches!(self.slots[i], Some(Slot::Reserved)) {
+            return Err(EBUSY);
+        }
         if i >= self.slots.len() {
             self.slots.resize_with(i + 1, || None);
         }
-        let old = self.slots[i].replace(Slot { file, cloexec });
-        Ok(old.map(|s| s.file))
+        let old = self.slots[i].replace(Slot::Open { file, cloexec });
+        Ok(match old {
+            Some(Slot::Open { file, .. }) => Some(file),
+            Some(Slot::Reserved) | None => None,
+        })
     }
 
     /// Takes `fd` out of the table.
     pub fn remove(&mut self, fd: i32) -> Option<F> {
         let i = usize::try_from(fd).ok()?;
-        let old = self.slots.get_mut(i)?.take().map(|s| s.file);
+        let slot = self.slots.get_mut(i)?;
+        if matches!(slot, Some(Slot::Reserved) | None) {
+            return None;
+        }
+        let old = slot.take().and_then(|s| match s {
+            Slot::Open { file, .. } => Some(file),
+            Slot::Reserved => None,
+        });
         while let Some(None) = self.slots.last() {
             self.slots.pop();
         }
@@ -100,7 +185,10 @@ impl<F: Clone> FdTable<F> {
     /// Whether `fd` is close-on-exec; `None` when it is not open.
     pub fn cloexec(&self, fd: i32) -> Option<bool> {
         let i = usize::try_from(fd).ok()?;
-        self.slots.get(i)?.as_ref().map(|s| s.cloexec)
+        match self.slots.get(i)?.as_ref()? {
+            Slot::Open { cloexec, .. } => Some(*cloexec),
+            Slot::Reserved => None,
+        }
     }
 
     /// Sets `fd`'s close-on-exec flag; false when `fd` is not open.
@@ -109,8 +197,8 @@ impl<F: Clone> FdTable<F> {
             return false;
         };
         match self.slots.get_mut(i) {
-            Some(Some(s)) => {
-                s.cloexec = on;
+            Some(Some(Slot::Open { cloexec, .. })) => {
+                *cloexec = on;
                 true
             }
             _ => false,
@@ -122,8 +210,10 @@ impl<F: Clone> FdTable<F> {
     pub fn exec(&mut self) -> Vec<F> {
         let mut gone = Vec::new();
         for slot in &mut self.slots {
-            if slot.as_ref().is_some_and(|s| s.cloexec) {
-                gone.extend(slot.take().map(|s| s.file));
+            if matches!(slot, Some(Slot::Open { cloexec: true, .. }))
+                && let Some(Slot::Open { file, .. }) = slot.take()
+            {
+                gone.push(file);
             }
         }
         while let Some(None) = self.slots.last() {
@@ -134,15 +224,21 @@ impl<F: Clone> FdTable<F> {
 
     /// The open descriptors and their files, lowest first.
     pub fn iter(&self) -> impl Iterator<Item = (i32, &F)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.as_ref().map(|s| (i as i32, &s.file)))
+        self.slots.iter().enumerate().filter_map(|(i, s)| match s {
+            Some(Slot::Open { file, .. }) => Some((i as i32, file)),
+            Some(Slot::Reserved) | None => None,
+        })
     }
 
     /// Closes every descriptor and returns their files.
     pub fn clear(&mut self) -> Vec<F> {
-        self.slots.drain(..).flatten().map(|s| s.file).collect()
+        self.slots
+            .drain(..)
+            .filter_map(|s| match s {
+                Some(Slot::Open { file, .. }) => Some(file),
+                Some(Slot::Reserved) | None => None,
+            })
+            .collect()
     }
 }
 
@@ -217,5 +313,38 @@ mod tests {
         let shared = parent.clone();
         assert_eq!(std::sync::Arc::strong_count(shared.get(0).unwrap()), 2);
         assert_eq!(parent.clone().clear().len(), 1);
+    }
+
+    #[test]
+    fn reserve_commit_cancel_and_fork_isolation() {
+        let mut t = FdTable::new(4);
+        assert_eq!(t.insert('a', false), Ok(0));
+        let r1 = t.reserve().unwrap();
+        assert_eq!(r1, 1);
+        // Reserved slot is invisible until committed, and skipped by inserts/remove.
+        assert_eq!(t.get(r1), None);
+        assert_eq!(t.cloexec(r1), None);
+        assert_eq!(t.remove(r1), None);
+        assert_eq!(t.replace(r1, 'x', false), Err(EBUSY));
+        assert_eq!(t.iter().collect::<Vec<_>>(), [(0, &'a')]);
+
+        let r2 = t.reserve().unwrap();
+        assert_eq!(r2, 2);
+        assert_eq!(t.insert('b', false), Ok(3));
+        assert_eq!(t.reserve(), Err(EMFILE));
+
+        // Forked child does not inherit un-committed reservations.
+        let mut child = t.clone();
+        assert_eq!(child.insert('c', false), Ok(1));
+
+        // Cancelling r1 releases slot 1 without touching r2.
+        assert!(t.cancel_reserved(r1));
+        assert!(!t.cancel_reserved(r1));
+        assert_eq!(t.insert('c', false), Ok(1));
+
+        // Committing r2 publishes it.
+        assert_eq!(t.commit_reserved(r2, 'd', true), Ok(()));
+        assert_eq!(t.get(r2), Some(&'d'));
+        assert_eq!(t.cloexec(r2), Some(true));
     }
 }

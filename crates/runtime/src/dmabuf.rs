@@ -193,6 +193,13 @@ impl<B> DmaBuf<B> {
         if end > self.size {
             return Err(EINVAL);
         }
+        // Linux `mm/mmap.c` (`do_mmap`): file mappings require `FMODE_READ`, so
+        // `O_WRONLY` descriptors fail with `EACCES` regardless of `prot` or
+        // `MAP_SHARED`/`MAP_PRIVATE`; shared writable mappings additionally
+        // require `FMODE_WRITE`.
+        if accmode == LINUX_O_WRONLY {
+            return Err(EACCES);
+        }
         if shared && prot_write && accmode == LINUX_O_RDONLY {
             return Err(EACCES);
         }
@@ -330,6 +337,52 @@ mod tests {
         );
         assert_eq!(
             buf.validate_mmap(0, PAGE, PAGE, false, true, LINUX_O_RDONLY),
+            Ok(PAGE)
+        );
+    }
+
+    #[test]
+    fn mmap_access_modes_match_linux() {
+        let buf = DmaBuf::new(PAGE, "system", ());
+        // O_RDONLY: shared read ok, shared write EACCES, private write ok.
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, false, true, LINUX_O_RDONLY),
+            Ok(PAGE)
+        );
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, true, true, LINUX_O_RDONLY),
+            Err(EACCES)
+        );
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, true, false, LINUX_O_RDONLY),
+            Ok(PAGE)
+        );
+
+        // O_WRONLY: no FMODE_READ -> all file mappings fail with EACCES.
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, false, true, LINUX_O_WRONLY),
+            Err(EACCES)
+        );
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, true, true, LINUX_O_WRONLY),
+            Err(EACCES)
+        );
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, false, false, LINUX_O_WRONLY),
+            Err(EACCES)
+        );
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, true, false, LINUX_O_WRONLY),
+            Err(EACCES)
+        );
+
+        // O_RDWR: both shared read and shared write succeed.
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, false, true, LINUX_O_RDWR),
+            Ok(PAGE)
+        );
+        assert_eq!(
+            buf.validate_mmap(0, PAGE, PAGE, true, true, LINUX_O_RDWR),
             Ok(PAGE)
         );
     }

@@ -15,7 +15,7 @@ use anzu_abi::drm::{
     DMA_BUF_IOCTL_SYNC, DMA_BUF_NAME_LEN, DMA_BUF_SET_NAME_A, DMA_BUF_SET_NAME_B,
     DMA_HEAP_IOCTL_ALLOC,
 };
-use anzu_abi::errno::{EFAULT, EINVAL, ENOTTY};
+use anzu_abi::errno::{EFAULT, EINVAL, ENOTDIR, ENOTTY};
 
 use super::files::{self, File, Object, guest};
 use super::syscall::errno;
@@ -35,9 +35,17 @@ pub(super) fn is_heap_device(path: &str) -> bool {
 
 /// Opens `/dev/dma_heap/system` and installs a guest fd.
 pub(super) fn open_heap(flags: i32) -> i64 {
+    // `/dev/dma_heap/system` is a character device, never a directory (`open(2)`).
+    if flags & libc::O_DIRECTORY != 0 {
+        return -ENOTDIR;
+    }
+    let acc = flags & libc::O_ACCMODE;
+    if !matches!(acc, libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR) {
+        return -EINVAL;
+    }
     let keep = flags & libc::O_NONBLOCK;
     // SAFETY: a plain open of `/dev/null` as the placeholder host handle.
-    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC | keep) };
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), acc | libc::O_CLOEXEC | keep) };
     if fd < 0 {
         return errno();
     }

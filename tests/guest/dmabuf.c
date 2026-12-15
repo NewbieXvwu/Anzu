@@ -50,6 +50,14 @@ static int send_fd(int sock, int fd) {
     return sendmsg(sock, &msg, 0) == 1 ? 0 : -1;
 }
 
+static int count_open_fds(void) {
+    int count = 0;
+    for (int i = 0; i < 256; i++) {
+        if (fcntl(i, F_GETFD) != -1) count++;
+    }
+    return count;
+}
+
 static int recv_fd(int sock) {
     char byte = 0;
     struct iovec iov = {.iov_base = &byte, .iov_len = 1};
@@ -219,6 +227,102 @@ int main(void) {
         name_ok = n > 0 && strstr(info, "name:\tanzu-dmabuf-test\n") != NULL;
     }
     check("DMA_BUF_SET_NAME and fdinfo", name_ok);
+
+    // Opening /dev/dma_heap/system with O_DIRECTORY fails with ENOTDIR.
+    errno = 0;
+    int dir_heap = open("/dev/dma_heap/system", O_RDONLY | O_DIRECTORY);
+    check("open dma_heap O_DIRECTORY ENOTDIR", dir_heap < 0 && errno == ENOTDIR);
+    if (dir_heap >= 0) close(dir_heap);
+
+    // mmap access mode checks across O_RDONLY, O_WRONLY, and O_RDWR.
+    struct dma_heap_allocation_data ro_alloc = {
+        .len = page, .fd = 0, .fd_flags = O_RDONLY | O_CLOEXEC, .heap_flags = 0};
+    struct dma_heap_allocation_data wo_alloc = {
+        .len = page, .fd = 0, .fd_flags = O_WRONLY | O_CLOEXEC, .heap_flags = 0};
+    int ro_ok = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &ro_alloc) == 0;
+    int wo_ok = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &wo_alloc) == 0;
+    int ro_fd = ro_ok ? (int)ro_alloc.fd : -1;
+    int wo_fd = wo_ok ? (int)wo_alloc.fd : -1;
+
+    void *ro_r = ro_fd >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, ro_fd, 0) : MAP_FAILED;
+    errno = 0;
+    void *ro_w = ro_fd >= 0 ? mmap(NULL, page, PROT_WRITE, MAP_SHARED, ro_fd, 0) : MAP_FAILED;
+    int ro_w_eacces = ro_w == MAP_FAILED && errno == EACCES;
+    void *ro_priv = ro_fd >= 0 ? mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro_fd, 0)
+                               : MAP_FAILED;
+    check("O_RDONLY mmap permissions",
+          ro_ok && ro_r != MAP_FAILED && ro_w_eacces && ro_priv != MAP_FAILED);
+    if (ro_r != MAP_FAILED) munmap(ro_r, page);
+    if (ro_w != MAP_FAILED) munmap(ro_w, page);
+    if (ro_priv != MAP_FAILED) munmap(ro_priv, page);
+    if (ro_fd >= 0) close(ro_fd);
+
+    errno = 0;
+    void *wo_r = wo_fd >= 0 ? mmap(NULL, page, PROT_READ, MAP_SHARED, wo_fd, 0) : MAP_FAILED;
+    int wo_r_eacces = wo_r == MAP_FAILED && errno == EACCES;
+    errno = 0;
+    void *wo_w = wo_fd >= 0 ? mmap(NULL, page, PROT_WRITE, MAP_SHARED, wo_fd, 0) : MAP_FAILED;
+    int wo_w_eacces = wo_w == MAP_FAILED && errno == EACCES;
+    errno = 0;
+    void *wo_priv = wo_fd >= 0 ? mmap(NULL, page, PROT_READ, MAP_PRIVATE, wo_fd, 0) : MAP_FAILED;
+    int wo_priv_eacces = wo_priv == MAP_FAILED && errno == EACCES;
+    check("O_WRONLY mmap EACCES", wo_ok && wo_r_eacces && wo_w_eacces && wo_priv_eacces);
+    if (wo_r != MAP_FAILED) munmap(wo_r, page);
+    if (wo_w != MAP_FAILED) munmap(wo_w, page);
+    if (wo_priv != MAP_FAILED) munmap(wo_priv, page);
+    if (wo_fd >= 0) close(wo_fd);
+
+    // AF_UNIX length overflow / oversized control and staged SCM_RIGHTS checks.
+    int u_sv[2] = {-1, -1};
+    int ovf_ok = 0;
+    int big_ctrl_ok = 0;
+    int ro_ctrl_ok = 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, u_sv) == 0) {
+        char dummy = 'X';
+        struct iovec ovf_iov[2] = {
+            {.iov_base = &dummy, .iov_len = (SIZE_MAX / 2) + 16},
+            {.iov_base = &dummy, .iov_len = (SIZE_MAX / 2) + 16},
+        };
+        struct msghdr ovf_msg = {.msg_iov = ovf_iov, .msg_iovlen = 2};
+        errno = 0;
+        ovf_ok = sendmsg(u_sv[0], &ovf_msg, 0) < 0 && errno == EINVAL;
+
+        struct iovec ok_iov = {.iov_base = &dummy, .iov_len = 1};
+        struct msghdr big_ctrl = {
+            .msg_iov = &ok_iov,
+            .msg_iovlen = 1,
+            .msg_control = &dummy,
+            .msg_controllen = 1UL << 20,
+        };
+        errno = 0;
+        ssize_t bc = sendmsg(u_sv[0], &big_ctrl, 0);
+        big_ctrl_ok = bc < 0 && (errno == ENOBUFS || errno == EINVAL || errno == ENOMEM);
+
+        void *ro_page = mmap(NULL, page, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (ro_page != MAP_FAILED) {
+            int before_fds = count_open_fds();
+            if (send_fd(u_sv[0], fd) == 0) {
+                char byte = 0;
+                struct iovec r_iov = {.iov_base = &byte, .iov_len = 1};
+                struct msghdr r_msg = {
+                    .msg_iov = &r_iov,
+                    .msg_iovlen = 1,
+                    .msg_control = ro_page,
+                    .msg_controllen = CMSG_SPACE(sizeof(int)),
+                };
+                errno = 0;
+                ssize_t rr = recvmsg(u_sv[1], &r_msg, 0);
+                int after_fds = count_open_fds();
+                ro_ctrl_ok = rr < 0 && errno == EFAULT && before_fds == after_fds;
+            }
+            munmap(ro_page, page);
+        }
+        close(u_sv[0]);
+        close(u_sv[1]);
+    }
+    check("sendmsg iovec overflow EINVAL", ovf_ok);
+    check("sendmsg oversized control error", big_ctrl_ok);
+    check("recvmsg EFAULT control leaks no fds", ro_ctrl_ok);
 
     // Closing the fd keeps active mappings valid.
     munmap(m2, 3 * page);

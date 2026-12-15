@@ -135,15 +135,35 @@ pub fn get(fd: i32) -> Result<Arc<File>, i64> {
 /// Installs `file` at the lowest free descriptor; the descriptor, or a
 /// negative errno.
 pub fn install(file: File, cloexec: bool) -> i64 {
-    install_arc(Arc::new(file), cloexec)
-}
-
-/// Installs an already-shared `Arc<File>` at the lowest free descriptor.
-pub fn install_arc(file: Arc<File>, cloexec: bool) -> i64 {
-    match with(|t| t.insert(file, cloexec)) {
+    match with(|t| t.insert(Arc::new(file), cloexec)) {
         Ok(fd) => fd.into(),
         Err(e) => -e,
     }
+}
+
+/// Reserves the lowest free descriptor without publishing a file yet.
+pub fn reserve() -> Result<i32, i64> {
+    with(|t| t.reserve())
+}
+
+/// Publishes staged `(fd, file, cloexec)` entries into their reserved slots.
+pub fn commit_reserved(entries: Vec<(i32, Arc<File>, bool)>) {
+    with(|t| {
+        for (fd, file, cloexec) in entries {
+            let _ = t.commit_reserved(fd, file, cloexec);
+        }
+    });
+}
+
+/// Cancels staged `(fd, file, cloexec)` reservations and drops the files
+/// outside the table lock.
+pub fn cancel_reserved(entries: Vec<(i32, Arc<File>, bool)>) {
+    with(|t| {
+        for (fd, _, _) in &entries {
+            t.cancel_reserved(*fd);
+        }
+    });
+    drop(entries);
 }
 
 /// Wraps a fresh host descriptor and installs it.
