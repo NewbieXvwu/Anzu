@@ -13,3 +13,7 @@ closed fd ioctl EBADF: ok
 sysfs subsystem virtio: ok
 sysfs parent pci: ok
 readdir /dev/dri: ok
+open renderD128 O_DIRECTORY ENOTDIR: ok
+open card0 O_DIRECTORY ENOTDIR: ok
+drm F_GETFL access modes: ok
+sysfs resolved dirfd openat vendor: ok
