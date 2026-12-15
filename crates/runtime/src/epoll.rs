@@ -125,6 +125,9 @@ struct EpollKey {
 }
 
 struct Interest {
+    // Unique across both MOD and DEL + ADD. A snapshot keeps its token
+    // alive until the out-of-lock poll or registration completes.
+    arm: Arc<()>,
     target: Weak<dyn Pollable>,
     wait_key: Option<WaitKey>,
     event_mask: u32,
@@ -267,6 +270,7 @@ impl Epoll {
             }
         }
 
+        let arm = Arc::new(());
         {
             let mut st = self.state.lock().unwrap();
             if st.closed {
@@ -278,6 +282,7 @@ impl Epoll {
             st.interests.insert(
                 key,
                 Interest {
+                    arm: arm.clone(),
                     target: Arc::downgrade(target),
                     wait_key: None,
                     event_mask,
@@ -298,12 +303,19 @@ impl Epoll {
         // Release graph lock before registering callbacks or polling target.
         drop(_graph_guard);
 
-        let cb = self.make_callback(key);
+        let cb = self.make_callback(key, arm.clone());
         let Some(wait_key) = target.register_waiter(event_mask, exclusive, cb) else {
             // Target was closed concurrently; roll back our interest entry.
             let _graph_guard = target_epoll.map(|_| EPOLL_GRAPH_LOCK.lock().unwrap());
             {
                 let mut st = self.state.lock().unwrap();
+                if !st
+                    .interests
+                    .get(&key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.arm, &arm))
+                {
+                    return Ok(());
+                }
                 st.interests.remove(&key);
                 st.ready_queue.retain(|k| *k != key);
             }
@@ -319,7 +331,11 @@ impl Epoll {
         let mut stale_wait_key = None;
         {
             let mut st = self.state.lock().unwrap();
-            if let Some(entry) = st.interests.get_mut(&key) {
+            if let Some(entry) = st
+                .interests
+                .get_mut(&key)
+                .filter(|e| Arc::ptr_eq(&e.arm, &arm))
+            {
                 entry.wait_key = Some(wait_key);
                 if !entry.disabled && (revents & entry.event_mask) != 0 {
                     if !entry.in_ready {
@@ -365,6 +381,7 @@ impl Epoll {
         let new_et = event.events & EPOLLET != 0;
         let new_oneshot = event.events & EPOLLONESHOT != 0;
 
+        let arm = Arc::new(());
         let old_wait_key = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
@@ -376,24 +393,29 @@ impl Epoll {
             if entry.exclusive {
                 return Err(EINVAL);
             }
-            let mask_changed = entry.event_mask != new_mask;
+            entry.arm = arm.clone();
             entry.event_mask = new_mask;
             entry.edge_triggered = new_et;
             entry.oneshot = new_oneshot;
             entry.disabled = false;
             entry.data = event.data;
-            if mask_changed {
-                entry.wait_key.take()
-            } else {
-                None
-            }
+            entry.wait_key.take()
         };
 
         if let Some(old_wk) = old_wait_key {
             target.unregister_waiter(old_wk);
-            let cb = self.make_callback(key);
+        }
+        {
+            let cb = self.make_callback(key, arm.clone());
             let Some(new_wk) = target.register_waiter(new_mask, false, cb) else {
                 let mut st = self.state.lock().unwrap();
+                if !st
+                    .interests
+                    .get(&key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.arm, &arm))
+                {
+                    return Ok(());
+                }
                 st.interests.remove(&key);
                 st.ready_queue.retain(|k| *k != key);
                 return Err(ENOENT);
@@ -401,7 +423,11 @@ impl Epoll {
             let mut stale = None;
             {
                 let mut st = self.state.lock().unwrap();
-                if let Some(entry) = st.interests.get_mut(&key) {
+                if let Some(entry) = st
+                    .interests
+                    .get_mut(&key)
+                    .filter(|e| Arc::ptr_eq(&e.arm, &arm))
+                {
                     entry.wait_key = Some(new_wk);
                 } else {
                     stale = Some(new_wk);
@@ -416,7 +442,10 @@ impl Epoll {
         let mut should_notify = false;
         {
             let mut st = self.state.lock().unwrap();
-            if let Some(entry) = st.interests.get_mut(&key)
+            if let Some(entry) = st
+                .interests
+                .get_mut(&key)
+                .filter(|e| Arc::ptr_eq(&e.arm, &arm))
                 && !entry.disabled
                 && (revents & entry.event_mask) != 0
             {
@@ -597,6 +626,7 @@ impl Epoll {
                 (
                     key,
                     target,
+                    entry.arm.clone(),
                     entry.event_mask,
                     entry.data,
                     entry.edge_triggered,
@@ -604,17 +634,19 @@ impl Epoll {
                 )
             };
 
-            let (key, target, mask, data, edge_triggered, oneshot) = candidate;
+            let (key, target, arm, mask, data, edge_triggered, oneshot) = candidate;
             let revents = target.poll_events() & mask;
             if revents == 0 {
                 continue;
             }
 
-            out[delivered] = EpollEvent::new(revents, data);
-            delivered += 1;
-
             let mut st = self.state.lock().unwrap();
-            if let Some(entry) = st.interests.get_mut(&key) {
+            if let Some(entry) = st.interests.get_mut(&key)
+                && Arc::ptr_eq(&entry.arm, &arm)
+                && !entry.disabled
+            {
+                out[delivered] = EpollEvent::new(revents, data);
+                delivered += 1;
                 if oneshot {
                     entry.disabled = true;
                 } else if !edge_triggered && !entry.in_ready {
@@ -633,7 +665,7 @@ impl Epoll {
         Ok(delivered)
     }
 
-    fn make_callback(&self, key: EpollKey) -> WaitCallback {
+    fn make_callback(&self, key: EpollKey, arm: Arc<()>) -> WaitCallback {
         let ep_weak = self.self_weak.clone();
         Arc::new(move |event| {
             let Some(ep) = ep_weak.upgrade() else {
@@ -646,7 +678,10 @@ impl Epoll {
                         if st.closed {
                             false
                         } else if let Some(entry) = st.interests.get_mut(&key) {
-                            if !entry.disabled && (mask & entry.event_mask) != 0 {
+                            if Arc::ptr_eq(&entry.arm, &arm)
+                                && !entry.disabled
+                                && (mask & entry.event_mask) != 0
+                            {
                                 if !entry.in_ready {
                                     entry.in_ready = true;
                                     st.ready_queue.push_back(key);
@@ -665,8 +700,14 @@ impl Epoll {
                 }
                 WaitEvent::Closed => {
                     let mut st = ep.state.lock().unwrap();
-                    st.interests.remove(&key);
-                    st.ready_queue.retain(|k| *k != key);
+                    if st
+                        .interests
+                        .get(&key)
+                        .is_some_and(|e| Arc::ptr_eq(&e.arm, &arm))
+                    {
+                        st.interests.remove(&key);
+                        st.ready_queue.retain(|k| *k != key);
+                    }
                 }
             }
         })
@@ -806,7 +847,7 @@ impl Pollable for Epoll {
     }
 
     fn poll_events(&self) -> u32 {
-        let candidates: Vec<(Arc<dyn Pollable>, u32)> = {
+        let candidates: Vec<_> = {
             let st = self.state.lock().unwrap();
             if st.closed {
                 return 0;
@@ -819,13 +860,21 @@ impl Pollable for Epoll {
                         return None;
                     }
                     let target = entry.target.upgrade()?;
-                    Some((target, entry.event_mask))
+                    Some((*key, target, entry.event_mask, entry.arm.clone()))
                 })
                 .collect()
         };
 
-        for (target, mask) in candidates {
-            if (target.poll_events() & mask) != 0 {
+        for (key, target, mask, arm) in candidates {
+            if (target.poll_events() & mask) != 0
+                && self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .interests
+                    .get(&key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.arm, &arm) && !e.disabled && e.in_ready)
+            {
                 return EPOLLIN;
             }
         }
