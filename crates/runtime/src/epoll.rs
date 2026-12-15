@@ -489,6 +489,32 @@ impl Epoll {
         self.wait(events, timeout, waiter)
     }
 
+    /// Waits for up to `maxevents` ready events, calling `emit(index, event)`
+    /// for each event before committing `EPOLLONESHOT` disarming or `EPOLLET`
+    /// consumption.
+    ///
+    /// If `emit` returns `Err(e)`, the failed event is placed back on the ready
+    /// queue without disabling `EPOLLONESHOT` or consuming `EPOLLET`. Matches
+    /// Linux `ep_send_events`: if at least one event was already emitted,
+    /// returns `Ok(delivered)`; otherwise returns `Err(e)`.
+    pub fn pwait_with<F>(
+        &self,
+        maxevents: usize,
+        timeout_ms: i32,
+        waiter: Option<&Waiter>,
+        emit: F,
+    ) -> Result<usize, i64>
+    where
+        F: FnMut(usize, EpollEvent) -> Result<(), i64>,
+    {
+        let timeout = if timeout_ms < 0 {
+            None
+        } else {
+            Some(Duration::from_millis(timeout_ms as u64))
+        };
+        self.wait_with(maxevents, timeout, waiter, emit)
+    }
+
     /// Waits for ready events, filling up to `events.len()` (`maxevents`)
     /// entries.
     ///
@@ -501,8 +527,26 @@ impl Epoll {
         timeout: Option<Duration>,
         waiter: Option<&Waiter>,
     ) -> Result<usize, i64> {
+        self.wait_with(events.len(), timeout, waiter, |i, ev| {
+            events[i] = ev;
+            Ok(())
+        })
+    }
+
+    /// Waits for up to `maxevents` ready events, emitting each event via `emit`
+    /// before committing its delivery state.
+    pub fn wait_with<F>(
+        &self,
+        maxevents: usize,
+        timeout: Option<Duration>,
+        waiter: Option<&Waiter>,
+        mut emit: F,
+    ) -> Result<usize, i64>
+    where
+        F: FnMut(usize, EpollEvent) -> Result<(), i64>,
+    {
         let max_allowed = (i32::MAX as usize) / size_of::<EpollEvent>();
-        if events.is_empty() || events.len() > max_allowed {
+        if maxevents == 0 || maxevents > max_allowed {
             return Err(EINVAL);
         }
 
@@ -510,7 +554,7 @@ impl Epoll {
         let mut owned_waiter: Option<Waiter> = None;
 
         loop {
-            let n = self.collect_ready(events)?;
+            let n = self.collect_ready_with(maxevents, &mut emit)?;
             if n > 0 {
                 return Ok(n);
             }
@@ -537,7 +581,7 @@ impl Epoll {
 
             // Re-check readiness after registering to avoid losing an event
             // that arrived concurrently.
-            match self.collect_ready(events) {
+            match self.collect_ready_with(maxevents, &mut emit) {
                 Err(e) => {
                     self.waitq.unregister(wait_key);
                     return Err(e);
@@ -554,13 +598,16 @@ impl Epoll {
 
             match res {
                 WaitResult::Interrupted => return Err(EINTR),
-                WaitResult::TimedOut => return self.collect_ready(events),
+                WaitResult::TimedOut => return self.collect_ready_with(maxevents, &mut emit),
                 WaitResult::Notified => {}
             }
         }
     }
 
-    fn collect_ready(&self, out: &mut [EpollEvent]) -> Result<usize, i64> {
+    fn collect_ready_with<F>(&self, maxevents: usize, emit: &mut F) -> Result<usize, i64>
+    where
+        F: FnMut(usize, EpollEvent) -> Result<(), i64>,
+    {
         let to_scan = {
             let st = self.state.lock().unwrap();
             if st.closed {
@@ -573,7 +620,7 @@ impl Epoll {
         let mut remaining_ready = false;
 
         for _ in 0..to_scan {
-            if delivered >= out.len() {
+            if delivered >= maxevents {
                 remaining_ready = !self.state.lock().unwrap().ready_queue.is_empty();
                 break;
             }
@@ -610,7 +657,21 @@ impl Epoll {
                 continue;
             }
 
-            out[delivered] = EpollEvent::new(revents, data);
+            let ev = EpollEvent::new(revents, data);
+            if let Err(e) = emit(delivered, ev) {
+                let mut st = self.state.lock().unwrap();
+                if let Some(entry) = st.interests.get_mut(&key)
+                    && !entry.disabled
+                    && !entry.in_ready
+                {
+                    entry.in_ready = true;
+                    st.ready_queue.push_front(key);
+                }
+                drop(st);
+                self.waitq.notify(EPOLLIN);
+                return if delivered > 0 { Ok(delivered) } else { Err(e) };
+            }
+
             delivered += 1;
 
             let mut st = self.state.lock().unwrap();
@@ -1402,5 +1463,70 @@ mod tests {
                 "expected one Ok and one ELOOP, got ({r1:?}, {r2:?})"
             );
         }
+    }
+    #[test]
+    fn pwait_with_fault_preserves_oneshot_and_et_and_returns_partial_count() {
+        const EFAULT: i64 = 14;
+
+        // 1. EPOLLONESHOT fault on first event leaves it armed without EPOLL_CTL_MOD.
+        let ep_one = Epoll::create1(0).unwrap();
+        let efd1 = Arc::new(EventFd::new(1, 0).unwrap());
+        let p1: Arc<dyn Pollable> = efd1.clone();
+        ep_one
+            .ctl_add(1, &p1, EpollEvent::new(EPOLLIN | EPOLLONESHOT, 0x11))
+            .unwrap();
+        assert_eq!(
+            ep_one.pwait_with(1, 0, None, |_, _| Err(EFAULT)),
+            Err(EFAULT)
+        );
+        let mut out = [EpollEvent::default(); 2];
+        assert_eq!(ep_one.pwait(&mut out[..1], 0, None), Ok(1));
+        assert_eq!(out[0].data, 0x11);
+        assert_eq!(ep_one.pwait(&mut out[..1], 0, None), Ok(0));
+
+        // 2. EPOLLET fault on first event keeps readiness for retry without a new edge.
+        let ep_et = Epoll::create1(0).unwrap();
+        let efd2 = Arc::new(EventFd::new(1, 0).unwrap());
+        let p2: Arc<dyn Pollable> = efd2.clone();
+        ep_et
+            .ctl_add(2, &p2, EpollEvent::new(EPOLLIN | EPOLLET, 0x22))
+            .unwrap();
+        assert_eq!(
+            ep_et.pwait_with(1, 0, None, |_, _| Err(EFAULT)),
+            Err(EFAULT)
+        );
+        assert_eq!(ep_et.pwait(&mut out[..1], 0, None), Ok(1));
+        assert_eq!(out[0].data, 0x22);
+        assert_eq!(ep_et.pwait(&mut out[..1], 0, None), Ok(0));
+
+        // 3. Two ready events where the second copyout faults returns Ok(1)
+        //    and leaves the second event ready for the next wait.
+        let ep_split = Epoll::create1(0).unwrap();
+        let a = Arc::new(EventFd::new(1, 0).unwrap());
+        let b = Arc::new(EventFd::new(1, 0).unwrap());
+        let pa: Arc<dyn Pollable> = a.clone();
+        let pb: Arc<dyn Pollable> = b.clone();
+        ep_split
+            .ctl_add(10, &pa, EpollEvent::new(EPOLLIN | EPOLLONESHOT, 0xaa))
+            .unwrap();
+        ep_split
+            .ctl_add(11, &pb, EpollEvent::new(EPOLLIN | EPOLLET, 0xbb))
+            .unwrap();
+        let mut first = None;
+        let got = ep_split.pwait_with(2, 0, None, |idx, ev| {
+            if idx == 0 {
+                first = Some(ev.data);
+                Ok(())
+            } else {
+                Err(EFAULT)
+            }
+        });
+        assert_eq!(got, Ok(1));
+        let first_data = first.unwrap();
+        assert!(first_data == 0xaa || first_data == 0xbb);
+        let expected_second = if first_data == 0xaa { 0xbb } else { 0xaa };
+        assert_eq!(ep_split.pwait(&mut out, 0, None), Ok(1));
+        assert_eq!(out[0].data, expected_second);
+        assert_eq!(ep_split.pwait(&mut out, 0, None), Ok(0));
     }
 }

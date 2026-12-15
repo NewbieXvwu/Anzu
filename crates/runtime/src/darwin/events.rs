@@ -126,20 +126,20 @@ fn read_epoll_event(addr: u64) -> Result<EpollEvent, i64> {
     Ok(EpollEvent::new(events, data))
 }
 
-fn write_epoll_events(addr: u64, events: &[EpollEvent]) -> Result<(), i64> {
-    if events.is_empty() {
-        return Ok(());
-    }
+fn write_epoll_event(addr: u64, index: usize, ev: EpollEvent) -> Result<(), i64> {
     if addr == 0 {
         return Err(EFAULT);
     }
-    let mut bytes = vec![0u8; events.len() * 16];
-    for (i, ev) in events.iter().enumerate() {
-        let base = i * 16;
-        bytes[base..base + 4].copy_from_slice(&ev.events.to_ne_bytes());
-        bytes[base + 8..base + 16].copy_from_slice(&ev.data.to_ne_bytes());
-    }
-    if guest::write(addr, &bytes) != bytes.len() {
+    let Some(off) = (index as u64).checked_mul(16) else {
+        return Err(EFAULT);
+    };
+    let Some(dst) = addr.checked_add(off) else {
+        return Err(EFAULT);
+    };
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&ev.events.to_ne_bytes());
+    bytes[8..16].copy_from_slice(&ev.data.to_ne_bytes());
+    if guest::write(dst, &bytes) != bytes.len() {
         return Err(EFAULT);
     }
     Ok(())
@@ -267,17 +267,20 @@ pub(super) fn epoll_pwait(a: [u64; 6]) -> i64 {
     } else {
         None
     };
-    let mut events = vec![EpollEvent::default(); max as usize];
-    let mut wait = || interruptible(|w| ep.pwait(&mut events, a[3] as i32, Some(w)));
+    let out_addr = a[1];
+    let wait = || {
+        interruptible(|w| {
+            ep.pwait_with(max as usize, a[3] as i32, Some(w), |idx, ev| {
+                write_epoll_event(out_addr, idx, ev)
+            })
+        })
+    };
     let r = match sigmask {
         Some(set) => signal::with_wait_mask(set, wait),
         None => wait(),
     };
     match r {
-        Ok(n) => match write_epoll_events(a[1], &events[..n]) {
-            Ok(()) => n as i64,
-            Err(e) => -e,
-        },
+        Ok(n) => n as i64,
         Err(e) => -e,
     }
 }
@@ -427,22 +430,24 @@ fn read_pollfds(addr: u64, nfds: usize) -> Result<Vec<PollFd>, i64> {
     Ok(fds)
 }
 
-fn write_pollfds(addr: u64, fds: &[PollFd]) -> Result<(), i64> {
+fn write_poll_revents(addr: u64, fds: &[PollFd]) -> Result<(), i64> {
     if fds.is_empty() {
         return Ok(());
     }
     if addr == 0 {
         return Err(EFAULT);
     }
-    let mut raw = vec![0u8; fds.len() * 8];
     for (i, p) in fds.iter().enumerate() {
-        let base = i * 8;
-        raw[base..base + 4].copy_from_slice(&p.fd.to_ne_bytes());
-        raw[base + 4..base + 6].copy_from_slice(&p.events.to_ne_bytes());
-        raw[base + 6..base + 8].copy_from_slice(&p.revents.to_ne_bytes());
-    }
-    if guest::write(addr, &raw) != raw.len() {
-        return Err(EFAULT);
+        let Some(off) = (i as u64).checked_mul(8).and_then(|o| o.checked_add(6)) else {
+            return Err(EFAULT);
+        };
+        let Some(dst) = addr.checked_add(off) else {
+            return Err(EFAULT);
+        };
+        let revents = p.revents.to_ne_bytes();
+        if guest::write(dst, &revents) != revents.len() {
+            return Err(EFAULT);
+        }
     }
     Ok(())
 }
@@ -486,7 +491,7 @@ pub(super) fn ppoll(a: [u64; 6]) -> i64 {
         None => wait(),
     };
     match r {
-        Ok(n) => match write_pollfds(a[0], &fds) {
+        Ok(n) => match write_poll_revents(a[0], &fds) {
             Ok(()) => n as i64,
             Err(e) => -e,
         },
