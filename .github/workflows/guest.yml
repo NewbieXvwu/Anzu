@@ -60,6 +60,7 @@ jobs:
             target/guest/threads
             target/guest/pthreads
             target/guest/forks
+            target/guest/pidfd
             target/guest/creds
             target/guest/events
             target/guest/memory

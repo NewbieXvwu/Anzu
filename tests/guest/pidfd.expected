@@ -1,0 +1,7 @@
+invalid flags: ok
+missing: ok
+nonleader: ok
+live: ok
+zombie: ok
+two watches: ok
+reaped: ok
