@@ -655,6 +655,44 @@ impl Memory for GuardedHostMemory {
     }
 }
 
+/// Host-neutral pin of the interpreter's `strip_pac` for `XPACI` and `XPACD`
+/// with bit 55 = 0 and 1. The native comparison treats `XPACD` with bit 55 = 1
+/// as host-defined on hosts that do not sign-extend it (Apple M5), so this
+/// keeps the interpreter's chosen result, the M1 one, from changing silently.
+#[test]
+fn xpac_strip_pins_bit55_cases() {
+    #[repr(C, align(64))]
+    struct Scratch([u8; 4096]);
+    let mut scratch = Box::new(Scratch([0u8; 4096]));
+    // SAFETY: `scratch` lives for the entire test; XPAC* never accesses memory.
+    let mut mem = unsafe {
+        GuardedHostMemory::new(scratch.0.as_mut_ptr(), scratch.0.len(), std::ptr::null(), 0)
+    };
+    let mut sysregs = DefaultSysRegs::default();
+    // (word, input, expected): XPACI x0 = 0xdac143e0, XPACD x0 = 0xdac147e0.
+    let cases: [(u32, u64, u64); 4] = [
+        // XPACI: TBID0 = 1 and EffectiveMTX is 0 for instructions, so bit 55
+        // is sign-extended across 63:47 in both halves.
+        (0xDAC1_43E0, 0x4626_af9d_f29c_7da5, 0x0000_2f9d_f29c_7da5),
+        (0xDAC1_43E0, 0xc6c6_af9d_f29c_7da5, 0xffff_af9d_f29c_7da5),
+        // XPACD, bit 55 = 0: TBI0 = 1 keeps 63:56 and clears 55:47.
+        (0xDAC1_47E0, 0x4626_af9d_f29c_7da5, 0x4600_2f9d_f29c_7da5),
+        // XPACD, bit 55 = 1: sign-extended as on M1 (TBI1 = 0, no MTX1). An
+        // M5 gives 0xf6ff_af9d_f29c_7da5 here.
+        (0xDAC1_47E0, 0xc6c6_af9d_f29c_7da5, 0xffff_af9d_f29c_7da5),
+    ];
+    for (word, input, expected) in cases {
+        let mut st = CpuState {
+            pc: 0x1000,
+            ..CpuState::default()
+        };
+        st.x[0] = input;
+        let mut interp = Interpreter::from_state(st);
+        assert_eq!(interp.step_insn(word, &mut mem, &mut sysregs), None);
+        assert_eq!(interp.state().x[0], expected, "{word:08x} on {input:#018x}");
+    }
+}
+
 /// Host-neutral check: every extension exported by `INTERP_FEATURES` (plus
 /// Armv8.0 base) appears in `EXTENSIONS` and has executable words in the
 /// bundled word list that do not decode as `Exit::Undefined`.
@@ -823,6 +861,33 @@ mod darwin_diff {
         };
         rc == 0 && v != 0
     }
+
+    /// `XPACD x0`.
+    const XPACD_X0: u32 = 0xDAC1_47E0;
+    /// Data pointer with bit 55 set, as measured on an Apple M5 Pro.
+    const XPACD_UPPER_PROBE: u64 = 0xc6c6_af9d_f29c_7da5;
+
+    /// Runs one `XPACD` natively on a pointer with bit 55 set and returns the
+    /// result. M1 hosts sign-extend bit 55 across `63:47`
+    /// (`0xffff_af9d_f29c_7da5`); an M5 host with `TCR_EL1.MTX1 = 1` keeps
+    /// bits `59:56` and sets `63:60` (`0xf6ff_af9d_f29c_7da5`), as in the
+    /// `EffectiveMTX` branch of the Arm ARM `Strip()` pseudocode.
+    fn host_xpacd_upper_probe() -> u64 {
+        let mut v = XPACD_UPPER_PROBE;
+        // SAFETY: XPACD only rewrites x0; it never faults or touches memory.
+        unsafe {
+            std::arch::asm!(
+                ".inst {insn}",
+                insn = const XPACD_X0,
+                inout("x0") v,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        v
+    }
+
+    /// The sign-extending result `strip_pac` gives for the probe.
+    const XPACD_UPPER_SIGN_EXTENDED: u64 = 0xffff_af9d_f29c_7da5;
 
     fn host_supports_group(group: &str) -> bool {
         let Some(spec) = EXTENSIONS.iter().find(|e| e.name == group) else {
@@ -1348,6 +1413,11 @@ mod darwin_diff {
         words: u64,
         skipped: u64,
         pacga_samples: Vec<String>,
+        /// Native `XPACD` result for [`XPACD_UPPER_PROBE`].
+        xpacd_upper_probe: u64,
+        /// `XPACD` cases with input bit 55 = 1 compared on bits `55:0` only,
+        /// because the host does not sign-extend them (see `strip_pac`).
+        xpacd_upper_low56_only: u64,
     }
 
     impl Report {
@@ -1363,7 +1433,15 @@ mod darwin_diff {
                 words: 0,
                 skipped: 0,
                 pacga_samples: Vec::new(),
+                xpacd_upper_probe: host_xpacd_upper_probe(),
+                xpacd_upper_low56_only: 0,
             }
+        }
+
+        /// The host strips `XPACD` with bit 55 = 1 other than by sign
+        /// extension (the M5's `MTX1 = 1`), so bits `63:56` are host-defined.
+        fn xpacd_upper_host_defined(&self) -> bool {
+            self.xpacd_upper_probe != XPACD_UPPER_SIGN_EXTENDED
         }
 
         fn add_mismatch(&mut self, group: &str, mnemonic: &str, msg: String) {
@@ -1742,6 +1820,20 @@ mod darwin_diff {
                         "{word:08x} {asm}: xn={xn:#x} xm={xm:#x} -> native={out_v:#018x}"
                     ));
                 }
+                // XPACD of an upper-half pointer depends on the host kernel's
+                // TCR_EL1.{TBI1,MTX1}; on a host that does not sign-extend it,
+                // compare bits 55:0 only (no Linux user pointer has bit 55 set).
+                let xpacd_rd = (word & 0x1f) as usize;
+                if word & 0xFFFF_FFE0 == XPACD_X0
+                    && xpacd_rd != 31
+                    && (st.x[xpacd_rd] >> 55) & 1 == 1
+                    && report.xpacd_upper_host_defined()
+                {
+                    report.xpacd_upper_low56_only += 1;
+                    if (nat.x[xpacd_rd] ^ emu.x[xpacd_rd]) & 0x00ff_ffff_ffff_ffff == 0 {
+                        nat.x[xpacd_rd] = emu.x[xpacd_rd];
+                    }
+                }
                 if let Some(msg) = diff_states(
                     word,
                     asm,
@@ -1821,6 +1913,21 @@ mod darwin_diff {
             "({} total test cases across {} words, {} skipped)",
             report.cases, report.words, report.skipped
         );
+        if report.xpacd_upper_host_defined() {
+            println!(
+                "pauth host-dependent: XPACD with bit 55 = 1 gives {:#018x} for {:#018x}, \
+                 not sign-extended {:#018x} (TCR_EL1.MTX1 = 1 on this host); \
+                 {} such cases compared on bits 55:0 only",
+                report.xpacd_upper_probe,
+                XPACD_UPPER_PROBE,
+                XPACD_UPPER_SIGN_EXTENDED,
+                report.xpacd_upper_low56_only
+            );
+        } else {
+            println!(
+                "pauth: XPACD with bit 55 = 1 sign-extends on this host; compared on all 64 bits"
+            );
+        }
         if !report.pacga_samples.is_empty() {
             println!("PACGA host observations:");
             for sample in &report.pacga_samples {
