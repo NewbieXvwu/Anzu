@@ -18,12 +18,14 @@ use std::time::{Duration, Instant};
 
 use anzu_abi::errno::*;
 
+use super::files::guest;
 use super::task::{self, Task};
 use crate::futex::{
     Deadline, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG,
-    FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE_OP, FutexArg4, FutexTable,
-    FutexWaiter, Timespec,
+    FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP,
+    FutexArg4, FutexTable, FutexWaiter, Timespec,
 };
+use crate::mm::{Backing, PROT_READ, PROT_WRITE};
 use crate::waitq::{Interrupter, Waiter};
 
 static TABLE: LazyLock<FutexTable> = LazyLock::new(FutexTable::new);
@@ -164,15 +166,20 @@ pub(super) fn wake_all(word: &AtomicU32) {
     TABLE.wake(word, usize::MAX);
 }
 
+/// Copies the guest's `struct timespec`; `EFAULT` for a null or inaccessible
+/// pointer, as `get_timespec64()` does.
 pub(super) fn timespec(p: u64) -> Result<Timespec, i64> {
-    if p == 0 {
+    let mut bytes = [0u8; 16];
+    if guest::read(p, &mut bytes) != bytes.len() {
         return Err(EFAULT);
     }
-    // SAFETY: the guest passed a struct timespec, two 64-bit words.
-    let w = unsafe { std::ptr::read_unaligned(p as *const [i64; 2]) };
+    let mut words = [0i64; 2];
+    for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *word = i64::from_ne_bytes(*chunk);
+    }
     Ok(Timespec {
-        tv_sec: w[0],
-        tv_nsec: w[1],
+        tv_sec: words[0],
+        tv_nsec: words[1],
     })
 }
 
@@ -190,6 +197,109 @@ fn monotonic(ts: Timespec) -> Result<Instant, i64> {
     Ok(Instant::now()
         .checked_add(left)
         .unwrap_or_else(Instant::now))
+}
+
+/// Whether the guest can read the futex word at `addr`. A shared key
+/// (`get_futex_key()`, `kernel/futex/core.c`) must be writable unless it is
+/// file-backed: a read-only anonymous page can never change, while a
+/// read-only file mapping (bionic's property area) still has a valid key.
+fn readable(addr: u64, shared_key: bool) -> bool {
+    let maps = super::vm::maps();
+    let Some((_, region)) = maps.find(addr) else {
+        return false;
+    };
+    if addr.checked_add(4).is_none_or(|end| region.end < end) {
+        return false;
+    }
+    let read = region.prot & PROT_READ != 0;
+    let write = region.prot & PROT_WRITE != 0;
+    read && (!shared_key || write || matches!(region.backing, Backing::File { .. }))
+}
+
+/// Whether the guest can write the futex word at `addr` (`WAKE_OP`'s second
+/// word and a shared write key).
+fn writable(addr: u64) -> bool {
+    let maps = super::vm::maps();
+    let Some((_, region)) = maps.find(addr) else {
+        return false;
+    };
+    if addr.checked_add(4).is_none_or(|end| region.end < end) {
+        return false;
+    }
+    region.prot & PROT_WRITE != 0
+}
+
+/// The guest-pointer checks Linux makes for a futex call, in its order
+/// (`kernel/futex/syscalls.c`, `core.c`, `waitwake.c` and `requeue.c`):
+/// negative requeue counts and a zero bitset are `EINVAL` before any memory
+/// is looked at; every futex word must be aligned; a shared key takes a read
+/// or write key as `get_futex_key()` does (`FUTEX_READ` needs read access,
+/// and write access or a file backing; `FUTEX_WRITE` needs write access),
+/// while a private key only has to be a user address; WAIT and
+/// CMP_REQUEUE also read the first word. A faulting word returns `EFAULT`
+/// here so the table never touches it.
+fn check_access(a: [u64; 6]) -> Result<(), i64> {
+    let op = a[1] as u32;
+    let cmd = op & FUTEX_CMD_MASK;
+    let shared = op & FUTEX_PRIVATE_FLAG == 0;
+    let aligned = |addr: u64| {
+        if addr.is_multiple_of(4) {
+            Ok(())
+        } else {
+            Err(EINVAL)
+        }
+    };
+    // A private key only goes through `access_ok()`, which every aligned
+    // non-null guest address passes; null then fails later as EFAULT.
+    let key_read = |addr: u64| -> Result<(), i64> {
+        aligned(addr)?;
+        if !shared || readable(addr, true) {
+            Ok(())
+        } else {
+            Err(EFAULT)
+        }
+    };
+    let wait_read = |addr: u64| -> Result<(), i64> {
+        aligned(addr)?;
+        if readable(addr, shared) {
+            Ok(())
+        } else {
+            Err(EFAULT)
+        }
+    };
+    match cmd {
+        FUTEX_WAIT => wait_read(a[0]),
+        FUTEX_WAIT_BITSET => {
+            if a[5] as u32 == 0 {
+                return Err(EINVAL);
+            }
+            wait_read(a[0])
+        }
+        FUTEX_WAKE => key_read(a[0]),
+        FUTEX_WAKE_BITSET => {
+            if a[5] as u32 == 0 {
+                return Err(EINVAL);
+            }
+            key_read(a[0])
+        }
+        FUTEX_WAKE_OP => {
+            key_read(a[0])?;
+            aligned(a[4])?;
+            if writable(a[4]) { Ok(()) } else { Err(EFAULT) }
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            if (a[2] as i32) < 0 || (a[3] as i32) < 0 {
+                return Err(EINVAL);
+            }
+            key_read(a[0])?;
+            key_read(a[4])?;
+            if cmd == FUTEX_CMP_REQUEUE && !readable(a[0], shared) {
+                return Err(EFAULT);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `futex(uaddr, op, val, timeout or val2, uaddr2, val3)`.
@@ -246,6 +356,11 @@ pub(super) fn syscall(a: [u64; 6]) -> i64 {
 }
 
 fn attempt(a: [u64; 6], arg4: FutexArg4) -> i64 {
+    // Linux copies the timeout in `syscall`, then checks counts, bitsets and
+    // every guest word before the futex table sees them.
+    if let Err(e) = check_access(a) {
+        return -e;
+    }
     let op = a[1] as u32;
     let cmd = op & FUTEX_CMD_MASK;
     // A shared futex in a property area meets the runtime's wake there.
