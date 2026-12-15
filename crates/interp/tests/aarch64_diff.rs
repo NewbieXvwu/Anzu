@@ -1699,7 +1699,12 @@ mod darwin_diff {
                 report.cases += 1;
 
                 if sig != 0 {
+                    // Darwin traps WFET/WFIT at EL0 (SIGILL); Linux sets
+                    // SCTLR_EL1.nTWE/nTWI, so they run there, as in the
+                    // interpreter.
+                    let wfxt = word & 0xFFFF_FFC0 == 0xD503_1000;
                     let ok = match sig {
+                        SIGILL if wfxt => exit.is_none(),
                         SIGILL => matches!(exit, Some(Exit::Undefined { .. })),
                         SIGSEGV | SIGBUS => matches!(exit, Some(Exit::Fault { .. })),
                         SIGTRAP => matches!(exit, Some(Exit::Brk { .. })),
