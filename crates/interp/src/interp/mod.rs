@@ -120,6 +120,8 @@ pub(crate) struct Aarch64Interp {
     pub(crate) excl: Option<ExclusiveMonitor>,
     /// `PSTATE.DIT` (data-independent timing; `FEAT_DIT`).
     pub(crate) dit: bool,
+    /// `PSTATE.SSBS` (speculative store bypass safe; `FEAT_SSBS`).
+    pub(crate) ssbs: bool,
 }
 
 impl Aarch64Interp {
@@ -136,6 +138,7 @@ impl Aarch64Interp {
             v: [0; 32],
             excl: None,
             dit: false,
+            ssbs: false,
         }
     }
 
@@ -155,6 +158,7 @@ impl Aarch64Interp {
             fpcr: self.fpcr as u32,
             fpsr: self.fpsr as u32,
             tpidr_el0: self.tpidr,
+            pstate: u32::from(self.ssbs) << branch::SSBS_BIT,
         }
     }
 
@@ -167,6 +171,7 @@ impl Aarch64Interp {
         self.fpcr = u64::from(state.fpcr) & branch::FPCR_WRITABLE;
         self.fpsr = u64::from(state.fpsr) & branch::FPSR_WRITABLE;
         self.tpidr = state.tpidr_el0;
+        self.ssbs = (state.pstate >> branch::SSBS_BIT) & 1 == 1;
         self.excl = None;
     }
 

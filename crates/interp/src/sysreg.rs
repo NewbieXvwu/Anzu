@@ -3,11 +3,15 @@
 //! Callback interface for system registers not owned by the interpreter.
 //!
 //! The interpreter owns thread-local architectural state that instructions
-//! directly mutate (`NZCV`, `DIT`, `FPCR`, `FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`,
+//! directly mutate (`NZCV`, `DIT`, `SSBS`, `FPCR`, `FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`,
 //! `DCZID_EL0`, `CNTFRQ_EL0`, `CNTVCT_EL0`). Every other `MRS`/`MSR` (such as
 //! `CTR_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1`, `ID_AA64*`, `TPIDR2_EL0`,
 //! `SVCR`, and `TCO`) is delegated to [`SysRegHandler`] so the runtime controls
 //! the guest's CPU model and hidden-extension behaviour.
+//!
+//! `MSR SSBS, #imm` and `MRS`/`MSR` of `SSBS` follow the handler's
+//! `ID_AA64PFR1_EL1.SSBS`: 1 enables the immediate form, 2 also the register
+//! forms, and 0 leaves all three UNDEFINED.
 
 use crate::features::{DEFAULT_CTR_EL0, INTERP_ID_REGS, IdRegs};
 
@@ -105,6 +109,7 @@ impl DefaultSysRegs {
             MPIDR_EL1 => Some(1 << 31),
             REVIDR_EL1 => Some(0),
             ID_AA64PFR0_EL1 => Some(self.id_regs.id_aa64pfr0_el1),
+            ID_AA64PFR1_EL1 => Some(self.id_regs.id_aa64pfr1_el1),
             ID_AA64ISAR0_EL1 => Some(self.id_regs.id_aa64isar0_el1),
             ID_AA64ISAR1_EL1 => Some(self.id_regs.id_aa64isar1_el1),
             ID_AA64ISAR2_EL1 => Some(self.id_regs.id_aa64isar2_el1),

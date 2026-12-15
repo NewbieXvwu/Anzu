@@ -49,6 +49,9 @@ impl Features {
     pub const CSSC: Self = Self(1 << 29);
     pub const HBC: Self = Self(1 << 30);
     pub const WFXT: Self = Self(1 << 31);
+    /// `FEAT_SSBS2`: `PSTATE.SSBS` with `MSR SSBS, #imm` and the `SSBS`
+    /// register (Linux `HWCAP_SSBS`).
+    pub const SSBS: Self = Self(1 << 33);
 
     /// Raw bitmask representation.
     #[must_use]
@@ -118,6 +121,8 @@ pub struct IdRegs {
     pub midr_el1: u64,
     /// `ID_AA64PFR0_EL1` (`EL0=1`, `EL1=1`, `FP=1`, `AdvSIMD=1`, `DIT=1`).
     pub id_aa64pfr0_el1: u64,
+    /// `ID_AA64PFR1_EL1` (`SSBS=2`).
+    pub id_aa64pfr1_el1: u64,
     /// `ID_AA64ISAR0_EL1` (`AES=2`, `SHA1=1`, `SHA2=2`, `CRC32=1`, `Atomic=2`,
     /// `RDM=1`, `SHA3=1`, `DP=1`, `FHM=1`, `TS=2`).
     pub id_aa64isar0_el1: u64,
@@ -134,6 +139,7 @@ pub struct IdRegs {
 pub const INTERP_ID_REGS: IdRegs = IdRegs {
     midr_el1: 0x410F_D0C0,
     id_aa64pfr0_el1: 0x0001_0000_0011_0011,
+    id_aa64pfr1_el1: 0x20,
     id_aa64isar0_el1: 0x0021_1001_1021_2120,
     id_aa64isar1_el1: 0x0010_1011_0021_1002,
     id_aa64isar2_el1: 0x0010_0000_0010_0002,
