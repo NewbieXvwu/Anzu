@@ -34,13 +34,17 @@
 //!   `RTM_DELLINK`, `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE` and
 //!   `RTM_DELROUTE` to the `RTNLGRP_LINK`, `RTNLGRP_IPV4_IFADDR`,
 //!   `RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV4_ROUTE` and `RTNLGRP_IPV6_ROUTE`
-//!   multicast groups, with sequence number and port ID 0. A change and its
-//!   broadcasts are serialized, so writers publish in commit order; a rename
-//!   re-announces IPv4 addresses whose implicit label followed the link name.
+//!   multicast groups, with sequence number and port ID 0. A change and the
+//!   queueing of its notifications are serialized, so writers publish in
+//!   commit order; the batches are dispatched outside the model lock, so a
+//!   subscriber reading the model from a readiness callback sees the
+//!   published state. A rename re-announces IPv4 addresses whose implicit
+//!   label followed the link name.
 //!
 //! Messages and attributes are padded to `NLMSG_ALIGNTO`/`RTA_ALIGNTO` with
 //! zero bytes and lengths include the padding, as Linux's `nlmsg_end` does.
 
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, Weak};
@@ -848,14 +852,43 @@ enum Reply {
     Dump(Vec<Vec<u8>>),
 }
 
+/// Notification batches waiting to be dispatched, in the order their updates
+/// committed. At most one thread drains them at a time.
+#[derive(Default)]
+struct PendingNotes {
+    batches: VecDeque<Vec<(u32, Vec<u8>)>>,
+    draining: bool,
+}
+
+/// Clears the draining flag when a dispatch panics, so a later update is not
+/// left with batches nobody dispatches.
+struct ResetOnPanic<'a> {
+    pending: &'a Mutex<PendingNotes>,
+}
+
+impl Drop for ResetOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.draining = false;
+        }
+    }
+}
+
 /// `NETLINK_ROUTE` handler that answers from a [`RouteModel`] and multicasts
 /// its changes. See the module documentation for the behaviour.
 pub struct RouteNetlink {
     model: Mutex<RouteModel>,
+    /// Notification batches queued under the model lock and dispatched by one
+    /// drainer outside it.
+    pending: Mutex<PendingNotes>,
     hub: Weak<NetlinkHub>,
     dump_size: usize,
     /// Test-only one-shot hook that [`update`](Self::update) runs after it
-    /// commits a change and before it publishes the notifications, with the
+    /// commits a change and before it queues the notifications, with the
     /// model lock held. It lets the two-writer test pause the first writer in
     /// the commit-to-publish window the review flagged.
     #[cfg(test)]
@@ -878,6 +911,7 @@ impl RouteNetlink {
     ) -> Arc<Self> {
         let handler = Arc::new(Self {
             model: Mutex::new(model),
+            pending: Mutex::new(PendingNotes::default()),
             hub: Arc::downgrade(hub),
             dump_size,
             #[cfg(test)]
@@ -906,16 +940,21 @@ impl RouteNetlink {
     /// its link's name, so a rename relabels it) is announced again as
     /// `RTM_NEWADDR`, as `inetdev_changename` does in Linux.
     ///
-    /// The model lock is held from the change through all broadcasts, so
-    /// updates are atomic with their announcements: two writers publish in
-    /// the order they committed, and the last notification a socket receives
-    /// matches the model and a fresh dump. Lock order is the model lock →
-    /// `NetlinkHub`'s protocol-table lock → each socket's state lock. The hub
-    /// releases its table lock before taking a socket lock, and each socket
-    /// lock is released before the next socket; no path takes the model lock
-    /// while holding a hub or socket lock (requests are dispatched after the
-    /// hub lock is released and sockets never hold their state lock while
-    /// queuing).
+    /// The model lock is held from the change through queueing the
+    /// notification batch, so updates are atomic with their announcements:
+    /// batches enter the queue in the order their updates committed and one
+    /// drainer dispatches them in that order. Observers run after the model
+    /// lock is released, so a subscriber that calls [`model`](Self::model)
+    /// from a readiness callback sees the published state rather than
+    /// deadlocking, and the last notification a socket receives matches the
+    /// model and a fresh dump. Lock order is the model lock → the
+    /// publication queue lock; the drainer then takes `NetlinkHub`'s
+    /// protocol-table lock → each socket's state lock. The hub releases its
+    /// table lock before taking a socket lock, each socket lock is released
+    /// before the next socket, and the queue lock is released before any
+    /// broadcast; no path takes the model lock while holding a hub, socket or
+    /// queue lock (requests are dispatched after the hub lock is released and
+    /// sockets never hold their state lock while queuing).
     pub fn update(&self, f: impl FnOnce(&mut RouteModel)) {
         let hub = self.hub.upgrade();
         let mut model = self.model.lock().unwrap();
@@ -929,11 +968,51 @@ impl RouteNetlink {
                 hook();
             }
         }
-        let Some(hub) = hub else {
-            return;
+        // Queue the batch while still holding the model lock: a second writer
+        // cannot queue its batch until this one has, and a batch queued by a
+        // writer that is not the drainer is picked up by the current drainer
+        // after the batch ahead of it.
+        let drain = {
+            let mut pending = self.pending.lock().unwrap();
+            let mut drain = false;
+            if !notes.is_empty() {
+                pending.batches.push_back(notes);
+                drain = !pending.draining;
+                pending.draining = drain;
+            }
+            drain
         };
-        for (group, msg) in notes {
-            hub.broadcast(NETLINK_ROUTE, group, &msg, 0, KERNEL_UCRED);
+        drop(model);
+        if drain {
+            self.drain_notifications(hub.as_deref());
+        }
+    }
+
+    /// Dispatches queued notification batches in commit order until the queue
+    /// is empty, then clears the draining flag in the same lock acquisition
+    /// that observes the queue empty. A writer that queues a batch while this
+    /// runs sees `draining` set and returns; this loop pops and dispatches its
+    /// batch next, so no wakeup is lost and order is preserved.
+    fn drain_notifications(&self, hub: Option<&NetlinkHub>) {
+        let _reset = ResetOnPanic {
+            pending: &self.pending,
+        };
+        loop {
+            let batch = {
+                let mut pending = self.pending.lock().unwrap();
+                match pending.batches.pop_front() {
+                    Some(batch) => batch,
+                    None => {
+                        pending.draining = false;
+                        return;
+                    }
+                }
+            };
+            if let Some(hub) = hub {
+                for (group, msg) in batch {
+                    hub.broadcast(NETLINK_ROUTE, group, &msg, 0, KERNEL_UCRED);
+                }
+            }
         }
     }
 
@@ -1233,12 +1312,13 @@ fn diff(old: &RouteModel, new: &RouteModel) -> Vec<(u32, Vec<u8>)> {
 mod tests {
     use super::*;
     use anzu_abi::uapi::{
-        AF_NETLINK, IFF_RUNNING, MSG_DONTWAIT, MSG_TRUNC, NETLINK_ADD_MEMBERSHIP, NLM_F_MATCH,
-        NLM_F_ROOT, RTM_DELADDR, RTM_GETNEIGH, RTM_SETLINK, RTMGRP_IPV4_IFADDR, RTMGRP_LINK,
-        SOCK_DGRAM, SOCK_RAW, sockaddr_nl,
+        AF_NETLINK, EPOLLIN, IFF_RUNNING, MSG_DONTWAIT, MSG_TRUNC, NETLINK_ADD_MEMBERSHIP,
+        NLM_F_MATCH, NLM_F_ROOT, RTM_DELADDR, RTM_GETNEIGH, RTM_SETLINK, RTMGRP_IPV4_IFADDR,
+        RTMGRP_LINK, SOCK_DGRAM, SOCK_RAW, sockaddr_nl,
     };
 
     use crate::netlink::{NetlinkSocket, SOL_NETLINK};
+    use crate::waitq::Pollable;
 
     const PID: u32 = 4321;
 
@@ -1404,6 +1484,32 @@ mod tests {
             out.push((r.sender.nl_groups, u32::from(m.ty), m.body.clone()));
         }
         out
+    }
+
+    /// Registers a nonblocking observer on `sock` for readiness notifications:
+    /// each callback sends whether `rt.model()` can be locked immediately. If
+    /// the publisher held the model lock while notifying observers, `try_lock`
+    /// from the callback would fail; a blocking `model()` call would deadlock.
+    fn observe_model_lock(
+        rt: &Arc<RouteNetlink>,
+        sock: &NetlinkSocket,
+    ) -> (crate::waitq::WaitKey, std::sync::mpsc::Receiver<bool>) {
+        use std::sync::mpsc::channel;
+
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let rt = Arc::clone(rt);
+        let key = sock
+            .register_waiter(
+                EPOLLIN,
+                false,
+                Arc::new(move |_event| {
+                    let ok = rt.model.try_lock().is_ok();
+                    let _ = tx.lock().unwrap().send(ok);
+                }),
+            )
+            .expect("socket wait queue is open");
+        (key, rx)
     }
 
     fn ifinfo(index: i32) -> Vec<u8> {
@@ -2182,9 +2288,20 @@ mod tests {
 
         let recv = recv_notes;
 
+        // A subscriber that reads the newly published model from its readiness
+        // callback must not deadlock: publication releases the model lock
+        // before calling observers.
+        let (observer, model_lockable) = observe_model_lock(&rt, &links);
+
         // Carrier loss: RTM_NEWLINK with the changed flags.
         assert!(rt.set_carrier(2, false));
         assert!(!rt.set_carrier(9, false));
+        assert_eq!(
+            model_lockable.try_recv().ok(),
+            Some(true),
+            "the readiness callback must run with the model lock released"
+        );
+        links.unregister_waiter(observer);
         let got = recv(&links);
         assert_eq!(got.len(), 1);
         let (groups, ty, body) = &got[0];
@@ -2251,15 +2368,19 @@ mod tests {
     }
 
     /// Two writers change the same link's carrier at the same time. The first
-    /// writer is paused after committing its change and before publishing it:
-    /// the window in which the review found a second writer could commit,
-    /// publish and finish while the first still had a stale notification to
-    /// send. Holding the model lock across the broadcasts makes the second
-    /// writer wait for the first, so both subscribers see the updates in
-    /// commit order and the last notification agrees with the model and a
-    /// fresh dump.
+    /// writer is paused after committing its change and before it queues the
+    /// publication: the window in which the review found a second writer could
+    /// commit, publish and finish while the first still had a stale
+    /// notification to send. Enqueueing the notification batch under the model
+    /// lock makes the second writer wait for the first, so both subscribers
+    /// see the updates in commit order and the last notification agrees with
+    /// the model and a fresh dump. A readiness observer on one subscriber also
+    /// checks the lock lifetime: the first callback waits for the second writer
+    /// to commit, which can succeed only if dispatch runs outside the model
+    /// lock, and reports whether `model()` is immediately lockable.
     #[test]
     fn concurrent_carrier_updates_publish_in_commit_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc::channel;
         use std::time::Duration;
 
@@ -2275,6 +2396,40 @@ mod tests {
         let (paused_tx, paused_rx) = channel();
         let (attempting_tx, attempting_rx) = channel::<()>();
         let (done_tx, done_rx) = channel::<()>();
+        let (commit_tx, commit_rx) = channel::<()>();
+        let (observed_tx, observed_rx) = channel::<bool>();
+
+        // Observer on the first subscriber. Its first callback runs while the
+        // second writer is trying to commit; waiting for that commit would
+        // time out if the drainer held the model lock or the publication queue
+        // lock across the broadcast. Afterwards (and on the second callback)
+        // the model lock must be immediately available.
+        let commit_rx = Mutex::new(commit_rx);
+        let observed_tx = Mutex::new(observed_tx);
+        let observer_calls = Arc::new(AtomicUsize::new(0));
+        let observer_rt = Arc::clone(&rt);
+        let observer_calls_cb = Arc::clone(&observer_calls);
+        let observer_key = bound
+            .register_waiter(
+                EPOLLIN,
+                false,
+                Arc::new(move |_event| {
+                    let call = observer_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        commit_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect(
+                                "second writer could not commit while the observer ran: \
+                                 the publisher still held a lock",
+                            );
+                    }
+                    let ok = observer_rt.model.try_lock().is_ok();
+                    let _ = observed_tx.lock().unwrap().send(ok);
+                }),
+            )
+            .expect("bound socket's wait queue is open");
 
         // One-shot hook, run by the first writer while it holds the model
         // lock. Tell the test to start the second writer, wait for it to
@@ -2308,11 +2463,36 @@ mod tests {
                 // If the first writer still holds the model lock, the hook
                 // has already given up waiting and this send fails.
                 let _ = done_tx.send(());
+                // Unblocks the observer's first callback: the second writer
+                // has committed, so dispatch is not holding the model lock.
+                commit_tx.send(()).unwrap();
                 assert!(found);
             })
         };
         first.join().unwrap();
         second.join().unwrap();
+        bound.unregister_waiter(observer_key);
+
+        // One callback per update. Each could take the model lock immediately,
+        // and the first waited for the second writer's commit, so the observer
+        // runs outside the model lock while commit order is preserved.
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen.push(
+                observed_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the observer's readiness callback did not run"),
+            );
+        }
+        assert_eq!(
+            seen,
+            [true, true],
+            "the observer must run outside the model lock"
+        );
+        assert!(
+            observed_rx.try_recv().is_err(),
+            "one observer callback per committed update"
+        );
 
         // Both subscribers see the commits in order: down, then up.
         let connected = IFF_RUNNING | IFF_LOWER_UP;
