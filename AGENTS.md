@@ -210,6 +210,24 @@ join and the Linux behaviour they follow.
   with `astra-review: changes requested` waits until its author has pushed
   fixes and the reviewer has posted a new `astra-review:` comment.
 
+### Sensitive findings
+
+A finding that could crash the emulator, corrupt memory or break the
+isolation between guest processes, or between a guest and the host, is
+recorded privately before it is public.
+
+- **Where.** The reviewer files it as an issue in the private repository
+  `NewbieXvwu/Anzu-security`, with the details, reproduction and test. A
+  public issue or review comment about it says only which component is
+  affected and links nothing private.
+- **Who fixes it.** `mac-local` or `gpt-astra`, which work from the
+  owner's account and can read the private repository.
+- **The fix.** The pull request goes to this repository as usual. Its
+  description says what changed and how it is tested, without exploit
+  details or a link to the private issue.
+- **After the merge.** The private issue is closed with the number of the
+  pull request that fixed it.
+
 ## Unattended loop
 
 An agent that works through issues on its own, one after another, runs this
