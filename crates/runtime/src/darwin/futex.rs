@@ -372,3 +372,266 @@ fn attempt(a: [u64; 6], arg4: FutexArg4) -> i64 {
         Err(e) => -e,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use anzu_abi::uapi::{FUTEX_OWNER_DIED, FUTEX_WAITERS};
+
+    use crate::mm::{PROT_READ, PROT_WRITE};
+
+    const PAGE: usize = super::super::vm::PAGE as usize;
+
+    fn region() -> crate::mm::Region {
+        super::super::vm::anon((PROT_READ | PROT_WRITE) as u64, false, None)
+    }
+
+    /// A private anonymous host mapping the guest address space knows about,
+    /// unmapped and forgotten when dropped.
+    struct Mapped {
+        base: u64,
+        len: usize,
+    }
+
+    impl Mapped {
+        fn new(pages: usize) -> Self {
+            let len = pages * PAGE;
+            // SAFETY: an anonymous private mapping of our own.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert!(
+                p != libc::MAP_FAILED,
+                "mmap: {}",
+                std::io::Error::last_os_error()
+            );
+            let base = p as u64;
+            super::super::vm::maps().map(base, len as u64, region());
+            Self { base, len }
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            let mut maps = super::super::vm::maps();
+            maps.unmap(self.base, self.len as u64);
+            // SAFETY: our own mapping, with the address space lock held.
+            unsafe { libc::munmap(self.base as *mut _, self.len) };
+        }
+    }
+
+    fn set_word(addr: u64, v: u32) -> bool {
+        guest::write(addr, &v.to_le_bytes()) == 4
+    }
+
+    fn get_word(addr: u64) -> u32 {
+        let mut b = [0; 4];
+        assert_eq!(guest::read(addr, &mut b), 4);
+        u32::from_le_bytes(b)
+    }
+
+    /// A sibling that holds the address-space lock while the word's page is
+    /// unmapped models `munmap` on another thread. `compare_exchange` must
+    /// wait for that sibling instead of testing and then dereferencing the
+    /// word, so it sees the word only once the page is back.
+    #[test]
+    fn compare_exchange_waits_for_an_unmapping_sibling() {
+        let m = Mapped::new(1);
+        let page = m.base;
+        let addr = page + 0x40;
+        assert!(set_word(addr, 5));
+
+        let (unmapped_tx, unmapped_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let holder = thread::spawn(move || {
+            // The sibling is in `munmap`: it takes the address space, removes
+            // the page and keeps the lock until the page is back.
+            let mut maps = super::super::vm::maps();
+            // SAFETY: our own mapping, with the address space lock held.
+            assert_eq!(unsafe { libc::munmap(page as *mut _, PAGE) }, 0);
+            maps.unmap(page, PAGE as u64);
+            unmapped_tx.send(()).unwrap();
+            // While the page is gone and the lock is held, a compare_exchange
+            // that does not take the lock fails at once; one that takes the
+            // lock cannot run yet.
+            let early = returned_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+            // SAFETY: remapping our own page at the same address.
+            let p = unsafe {
+                libc::mmap(
+                    page as *mut _,
+                    PAGE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            assert_eq!(p as u64, page, "remap");
+            maps.map(page, PAGE as u64, region());
+            // Still under the lock: the word is reachable again. Write 5
+            // directly, since a guest write may race the sibling in general.
+            // SAFETY: the page is mapped and the address space lock is held.
+            unsafe { (addr as *mut u32).write(5) };
+            drop(maps);
+            assert!(
+                !early,
+                "compare_exchange touched the word while it was unmapped"
+            );
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("compare_exchange did not return");
+        });
+
+        unmapped_rx.recv().unwrap();
+        let mut mem = Memory;
+        let r = robust::Memory::compare_exchange(&mut mem, addr, 5, 9);
+        returned_tx.send(()).unwrap();
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(r, Some(5), "the word is there when the lock is released");
+        assert_eq!(get_word(addr), 9);
+    }
+
+    /// A word on a page the guest protected or unmapped cannot be woken or
+    /// marked; the futex and robust-list calls must leave it alone without
+    /// faulting.
+    #[test]
+    fn wake_and_compare_exchange_ignore_an_unreachable_word() {
+        let m = Mapped::new(1);
+        let page = m.base;
+        let addr = page + 0x40;
+        assert!(set_word(addr, 7));
+
+        // A sibling protected the page: the word is still in the address
+        // space record, but the guest cannot read or write it.
+        // SAFETY: our own mapping.
+        assert_eq!(
+            unsafe { libc::mprotect(page as *mut _, PAGE, libc::PROT_NONE) },
+            0
+        );
+        assert!(super::super::vm::maps().protect(page, PAGE as u64, 0));
+        wake_one(addr);
+        let mut mem = Memory;
+        robust::Memory::wake(&mut mem, addr);
+        assert_eq!(
+            robust::Memory::compare_exchange(&mut mem, addr, 7, 8),
+            None
+        );
+
+        // And a page the guest unmapped: waking or touching its old word is
+        // a no-op.
+        let mut maps = super::super::vm::maps();
+        // SAFETY: our own mapping, with the address space lock held.
+        assert_eq!(unsafe { libc::munmap(page as *mut _, PAGE) }, 0);
+        maps.unmap(page, PAGE as u64);
+        drop(maps);
+        wake_one(addr);
+        robust::Memory::wake(&mut mem, addr);
+        assert_eq!(
+            robust::Memory::compare_exchange(&mut mem, addr, 7, 8),
+            None
+        );
+    }
+
+    /// A sibling unmaps and remaps the page holding the lock word while the
+    /// exiting thread walks a robust list over it. The walk must end or skip
+    /// safely: no host fault, and the word is left holding only the state it
+    /// started in, the state the walk writes, or zero after a remap.
+    #[test]
+    fn robust_exit_races_with_unmap_and_remap() {
+        let m = Mapped::new(2);
+        let page = m.base + PAGE as u64;
+        let head = m.base;
+        let entry = m.base + 0x100;
+        let lock = page + 0x40;
+        let tid = 4321u32;
+        let offset = lock.wrapping_sub(entry);
+        let next = head;
+        // The list lives on the stable page: one entry, then back to `head`.
+        assert_eq!(guest::write(head, &next.to_le_bytes()), 8);
+        assert_eq!(guest::write(head + 8, &offset.to_le_bytes()), 8);
+        assert_eq!(guest::write(head + 16, &0u64.to_le_bytes()), 8);
+        assert_eq!(guest::write(entry, &next.to_le_bytes()), 8);
+        assert_eq!(guest::write(entry + 16, &0u64.to_le_bytes()), 8);
+
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let racing = stop.clone();
+        let racer = thread::spawn(move || {
+            while !racing.load(Ordering::Relaxed) {
+                let mut maps = super::super::vm::maps();
+                // SAFETY: our own mapping, with the address space lock held.
+                assert_eq!(unsafe { libc::munmap(page as *mut _, PAGE) }, 0);
+                maps.unmap(page, PAGE as u64);
+                // SAFETY: remapping our own page at the same address.
+                let p = unsafe {
+                    libc::mmap(
+                        page as *mut _,
+                        PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                assert_eq!(p as u64, page, "remap");
+                maps.map(page, PAGE as u64, region());
+                drop(maps);
+            }
+        });
+
+        let armed = tid | FUTEX_WAITERS;
+        let died = FUTEX_OWNER_DIED | FUTEX_WAITERS;
+        for _ in 0..2000 {
+            // A failed arming means the page was unmapped: the walk has
+            // nothing to mark, as on Linux when the word was unmapped before
+            // the exit walk read it.
+            if set_word(lock, armed) {
+                let mut mem = Memory;
+                robust::exit(&mut mem, head, tid);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        racer.join().unwrap();
+
+        // The racer may have left the page unmapped; bring it back to read
+        // the word. A remap zeroes it, which is what a lost arming leaves.
+        let word = {
+            let mut maps = super::super::vm::maps();
+            if maps.covers(lock, 4) {
+                get_word(lock)
+            } else {
+                // SAFETY: remapping our own page at the same address.
+                let p = unsafe {
+                    libc::mmap(
+                        page as *mut _,
+                        PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                assert_eq!(p as u64, page, "remap");
+                maps.map(page, PAGE as u64, region());
+                0
+            }
+        };
+        assert!(
+            word == 0 || word == armed || word == died,
+            "bogus robust word {word:#x}"
+        );
+    }
+}
