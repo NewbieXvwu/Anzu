@@ -11,6 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=$1
 shift
 status=0
+# queued exercises rt_tgsigqueueinfo on native Linux arm64 and translated macOS.
 for t in ${GUEST_TESTS:-hello:7 hello-pie:7 bionic:3 files:0 signals:0 sigwait:0 threads:0 pthreads:0 forks:0 creds:0 events:0 sysregs:0}; do
     name=${t%%:*}
     want=${t#*:}

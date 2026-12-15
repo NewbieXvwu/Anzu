@@ -616,23 +616,35 @@ fn send(nr: u32, a: [u64; 6]) -> i64 {
     } else {
         crate::signal::SI_TKILL
     };
-    let info = crate::signal::siginfo_sent(sig, code, me.pid() as u32, uid);
+    let mut info = crate::signal::siginfo_sent(sig, code, me.pid() as u32, uid);
+    if nr == nr::RT_TGSIGQUEUEINFO {
+        if guest::read(a[3], &mut info) != info.len() {
+            return -EFAULT;
+        }
+        // rt_sigqueueinfo(2): only the calling thread can supply a
+        // kernel-origin code or SI_TKILL to itself.
+        let supplied = i32::from_le_bytes(info[8..12].try_into().unwrap());
+        if tid != Some(gettid()) && (supplied >= 0 || supplied == crate::signal::SI_TKILL) {
+            return -EPERM;
+        }
+        info[..4].copy_from_slice(&sig.to_le_bytes());
+    }
     const STOPS: [u32; 4] = [19, 20, 21, 22];
     let queue = |t: &super::task::Task| {
         if sig == 0 || STOPS.contains(&sig) {
-            return;
+            return 0;
         }
         if t.tid() == gettid() {
-            super::signal::queue(sig, info);
+            super::signal::queue(sig, info)
         } else {
-            super::signal::queue_to(t, sig, info);
+            super::signal::queue_to(t, sig, info)
         }
     };
     if let Some(tid) = tid {
         if tgid.is_some_and(|g| g <= 0) || tid <= 0 {
             return -EINVAL;
         }
-        return super::task::with_task(tgid, tid, queue).map_or(-ESRCH, |()| 0);
+        return super::task::with_task(tgid, tid, queue).unwrap_or(-ESRCH);
     }
     let pid = tgid.unwrap_or(0);
     if pid > 0
@@ -642,7 +654,7 @@ fn send(nr: u32, a: [u64; 6]) -> i64 {
         if strace() {
             eprintln!("anzu: {}signal {sig} for process {pid}", who());
         }
-        return p.with_thread(queue).map_or(-ESRCH, |()| 0);
+        return p.with_thread(queue).unwrap_or(-ESRCH);
     }
     // SAFETY: plain signal calls.
     unsafe {
@@ -650,10 +662,7 @@ fn send(nr: u32, a: [u64; 6]) -> i64 {
             Some(d) => ret(libc::kill(pid, d as i32).into()),
             None if sig == 0 => ret(libc::kill(pid, 0).into()),
             // A signal Darwin lacks can still go to this process.
-            None if pid == me.pid() => {
-                super::signal::queue(sig, info);
-                0
-            }
+            None if pid == me.pid() => super::signal::queue(sig, info),
             None => -EINVAL,
         }
     }

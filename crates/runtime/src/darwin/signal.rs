@@ -85,10 +85,9 @@ static ROUTE_ALL: AtomicBool = AtomicBool::new(false);
 /// A guest thread's signal state, kept in its task.
 pub(super) struct TaskSignals {
     thread: Shared<Thread>,
-    pending: AtomicU64,
+    pending: crate::pending::Pending,
     /// Signals accepted synchronously even while blocked by the guest.
     wanted: AtomicU64,
-    info: Shared<[SigInfo; NSIG as usize]>,
     /// The mask a delivered frame restores while `rt_sigsuspend` has
     /// another.
     saved_mask: Shared<Option<u64>>,
@@ -99,9 +98,8 @@ impl Default for TaskSignals {
     fn default() -> Self {
         TaskSignals {
             thread: Shared::new(Thread::default()),
-            pending: AtomicU64::new(0),
+            pending: Default::default(),
             wanted: AtomicU64::new(0),
-            info: Shared::new([[0; 128]; NSIG as usize]),
             saved_mask: Shared::new(None),
             switch: Shared::new(Switch {
                 ctx: Context::default(),
@@ -134,7 +132,7 @@ fn thread() -> &'static mut Thread {
     unsafe { sigs().thread.get() }
 }
 
-fn pending() -> &'static AtomicU64 {
+fn pending() -> &'static crate::pending::Pending {
     &sigs().pending
 }
 
@@ -269,19 +267,19 @@ fn ignored(s: u32) -> bool {
 fn next_deliverable() -> Option<u32> {
     let mask = thread().mask;
     let mut drop = 0;
-    let p = pending().load(Ordering::SeqCst);
+    let p = pending().mask();
     for s in 1..=NSIG {
         if p & bit(s) != 0 && mask & bit(s) == 0 && ignored(s) {
             drop |= bit(s);
         }
     }
     if drop != 0 {
-        pending().fetch_and(!drop, Ordering::SeqCst);
+        pending().discard(drop);
     }
-    thread().next(pending().load(Ordering::SeqCst))
+    thread().next(pending().mask())
 }
 
-pub(super) fn block_all() -> libc::sigset_t {
+pub(crate) fn block_all() -> libc::sigset_t {
     // SAFETY: plain mask calls.
     unsafe {
         let mut all: libc::sigset_t = std::mem::zeroed();
@@ -292,7 +290,7 @@ pub(super) fn block_all() -> libc::sigset_t {
     }
 }
 
-pub(super) fn restore_mask(old: &libc::sigset_t) {
+pub(crate) fn restore_mask(old: &libc::sigset_t) {
     // SAFETY: as above.
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
 }
@@ -371,10 +369,7 @@ fn prepare(
 
 /// Takes the next pending signal the mask lets through, with its siginfo.
 fn take_pending() -> Option<(u32, SigInfo)> {
-    let s = thread().next(pending().load(Ordering::SeqCst))?;
-    pending().fetch_and(!bit(s), Ordering::SeqCst);
-    // SAFETY: host signals are blocked by the caller.
-    Some((s, unsafe { sigs().info.get()[s as usize - 1] }))
+    pending().take(!thread().mask | UNBLOCKABLE)
 }
 
 /// Ends the process the way the default action of `s` would, from host
@@ -409,12 +404,8 @@ fn default_action_in_handler(s: u32, uc: *mut libc::ucontext_t) {
 
 /// Queues `s` for the calling thread from runtime code (a signal the host
 /// does not have, sent to itself).
-pub(super) fn queue(s: u32, info: SigInfo) {
-    let old = block_all();
-    // SAFETY: host signals are blocked.
-    unsafe { sigs().info.get()[s as usize - 1] = info };
-    pending().fetch_or(bit(s), Ordering::SeqCst);
-    restore_mask(&old);
+pub(super) fn queue(s: u32, info: SigInfo) -> i64 {
+    pending().push(s, info).map_or_else(|e| -e, |()| 0)
 }
 
 extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
@@ -540,10 +531,8 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         // Linux discards an ignored signal the thread does not block.
         return;
     }
-    // SAFETY: every host signal is blocked while this handler runs, and
-    // host code reads the slot only with them blocked.
-    unsafe { task.signals.info.get()[s as usize - 1] = linfo };
-    task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
+    // Darwin maps only standard signals, which have reserved capacity.
+    let _ = task.signals.pending.push(s, linfo);
     if in_guest {
         deliver_pending(mc, uc.cast());
     } else if thread().mask & bit(s) == 0 || sigs().wanted.load(Ordering::SeqCst) & bit(s) != 0 {
@@ -583,17 +572,16 @@ const WAKE: i32 = libc::SIGINFO;
 /// it. The caller keeps `task` alive while this runs.
 /// A task on the calling host thread, a fork parent waiting for its child,
 /// is not woken: it takes the signal when it runs again.
-pub(super) fn queue_to(task: &task::Task, s: u32, info: SigInfo) {
-    // A signal the target's own handler records at the same moment may
-    // overwrite this siginfo; Linux keeps only one of them as well.
-    // SAFETY: the slot is plain data; see above.
-    unsafe { task.signals.info.get()[s as usize - 1] = info };
-    task.signals.pending.fetch_or(bit(s), Ordering::SeqCst);
+pub(super) fn queue_to(task: &task::Task, s: u32, info: SigInfo) -> i64 {
+    if let Err(e) = task.signals.pending.push(s, info) {
+        return -e;
+    }
     // SAFETY: a plain thread query.
     if task.host != unsafe { libc::pthread_self() } as usize {
         // SAFETY: the thread is live while the caller keeps its task.
         unsafe { libc::pthread_kill(task.host as libc::pthread_t, WAKE) };
     }
+    0
 }
 
 /// Sends `parent` the `SIGCHLD` for child `pid`, which ended with Linux
@@ -690,8 +678,7 @@ fn restartable(nr: u32) -> bool {
 
 /// Whether a signal the calling thread would take now is pending.
 pub(super) fn deliverable_pending() -> bool {
-    pending().load(Ordering::SeqCst) & sigs().wanted.load(Ordering::SeqCst) != 0
-        || next_deliverable().is_some()
+    pending().mask() & sigs().wanted.load(Ordering::SeqCst) != 0 || next_deliverable().is_some()
 }
 
 /// Wait until a deliverable signal arrives, returning the time left,
@@ -765,7 +752,7 @@ pub(super) fn syscall(frame: &mut Frame) {
     frame.x[0] = r as u64;
     // SAFETY: host code alone reads the saved mask.
     let saved = unsafe { sigs().saved_mask.get() };
-    if pending().load(Ordering::SeqCst) == 0 && saved.is_none() {
+    if pending().mask() == 0 && saved.is_none() {
         return;
     }
     let old = block_all();
@@ -829,7 +816,7 @@ fn sigaction(s: u64, act: u64, oact: u64, size: u64) -> i64 {
             }
             acts.set(s, a);
             if a.handler == SIG_IGN || (a.handler == SIG_DFL && DEFAULT_IGNORED & bit(s) != 0) {
-                pending().fetch_and(!bit(s), Ordering::SeqCst);
+                pending().discard(bit(s));
             }
             install(s);
         }
@@ -865,7 +852,7 @@ fn sigpending(set: u64, size: u64) -> i64 {
         return -EINVAL;
     }
     // SAFETY: a guest pointer to a sigset_t.
-    unsafe { *(set as *mut u64) = pending().load(Ordering::SeqCst) & thread().mask };
+    unsafe { *(set as *mut u64) = pending().mask() & thread().mask };
     0
 }
 
@@ -914,15 +901,12 @@ fn sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> i64 {
     sigs().wanted.store(0, Ordering::SeqCst);
     // Check even for a zero timeout. Leave unrelated signals pending for
     // normal delivery on the way back to the guest.
-    let ready = pending().load(Ordering::SeqCst) & wanted;
-    let result = if ready != 0 {
-        let index = ready.trailing_zeros();
-        pending().fetch_and(!(1u64 << index), Ordering::SeqCst);
-        if info != 0 {
-            // SAFETY: host signals are blocked and info names a guest siginfo_t.
-            unsafe { (info as *mut SigInfo).write(sigs().info.get()[index as usize]) };
+    let result = if let Some((s, record)) = pending().take(wanted) {
+        if info != 0 && super::files::guest::write(info, &record) != record.len() {
+            -EFAULT
+        } else {
+            i64::from(s)
         }
-        i64::from(index + 1)
     } else if interrupted {
         -EINTR
     } else {
@@ -943,7 +927,7 @@ fn sigsuspend(set: u64, size: u64) -> i64 {
     // SAFETY: host code alone touches the saved mask.
     unsafe { *sigs().saved_mask.get() = Some(st.mask) };
     st.mask = new;
-    while st.next(pending().load(Ordering::SeqCst)).is_none() {
+    while st.next(pending().mask()).is_none() {
         // A fork wake carries no guest signal. Park with the temporary
         // mask intact, then check pending signals again before sleeping.
         if task::this().zap.load(Ordering::SeqCst) {
