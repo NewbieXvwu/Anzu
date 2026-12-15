@@ -11,14 +11,15 @@ use anzu_abi::drm::{
     DRM_CAP_DUMB_PREFER_SHADOW, DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PAGE_FLIP_TARGET,
     DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC,
     DRM_CAP_VBLANK_HIGH_CRTC, DRM_IOCTL_BASE, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GET_CAP,
-    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_GET_CAPS,
-    DRM_IOCTL_VIRTGPU_GETPARAM, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT,
-    VIRTGPU_CONTEXT_PARAM_CAPSET_ID, VIRTGPU_CONTEXT_PARAM_DEBUG_NAME,
-    VIRTGPU_CONTEXT_PARAM_NUM_RINGS, VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK,
-    VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, VIRTGPU_DRM_CAPSET_VIRGL,
-    VIRTGPU_PARAM_3D_FEATURES, VIRTGPU_PARAM_CAPSET_QUERY_FIX, VIRTGPU_PARAM_CONTEXT_INIT,
-    VIRTGPU_PARAM_CROSS_DEVICE, VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME, VIRTGPU_PARAM_HOST_VISIBLE,
-    VIRTGPU_PARAM_RESOURCE_BLOB, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs,
+    DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_VERSION,
+    DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM,
+    DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
+    VIRTGPU_CONTEXT_PARAM_DEBUG_NAME, VIRTGPU_CONTEXT_PARAM_NUM_RINGS,
+    VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK, VIRTGPU_DRM_CAPSET_CROSS_DOMAIN,
+    VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, VIRTGPU_DRM_CAPSET_VIRGL, VIRTGPU_PARAM_3D_FEATURES,
+    VIRTGPU_PARAM_CAPSET_QUERY_FIX, VIRTGPU_PARAM_CONTEXT_INIT, VIRTGPU_PARAM_CROSS_DEVICE,
+    VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME, VIRTGPU_PARAM_HOST_VISIBLE, VIRTGPU_PARAM_RESOURCE_BLOB,
+    VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs,
 };
 use anzu_abi::errno::{EEXIST, EFAULT, EINVAL, ENOMEM, ENOSYS, ENOTTY, EOPNOTSUPP};
 use anzu_gpu::{
@@ -196,8 +197,8 @@ fn drm_get_cap_render_kms_and_errors() {
         query(&mut file, DRM_CAP_PRIME),
         Ok(u64::from(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT))
     );
-    assert_eq!(query(&mut file, DRM_CAP_SYNCOBJ), Ok(1));
-    assert_eq!(query(&mut file, DRM_CAP_SYNCOBJ_TIMELINE), Ok(1));
+    assert_eq!(query(&mut file, DRM_CAP_SYNCOBJ), Ok(0));
+    assert_eq!(query(&mut file, DRM_CAP_SYNCOBJ_TIMELINE), Ok(0));
     assert_eq!(query(&mut file, DRM_CAP_DUMB_BUFFER), Ok(1));
     assert_eq!(query(&mut file, DRM_CAP_VBLANK_HIGH_CRTC), Ok(1));
     assert_eq!(query(&mut file, DRM_CAP_DUMB_PREFERRED_DEPTH), Ok(0));
@@ -777,4 +778,77 @@ fn unknown_ioctls_and_struct_size_compatibility() {
         .unwrap();
     assert_eq!(get_u64(&long_buf, 8), 1);
     assert_eq!(&long_buf[16..24], &[0u8; 8]);
+}
+
+#[test]
+fn drm_syncobj_caps_match_create_destroy_support() {
+    let configs = [
+        ("default", BackendFeatures::default()),
+        (
+            "explicit syncobj only",
+            BackendFeatures {
+                has_syncobj: true,
+                has_syncobj_timeline: false,
+                ..BackendFeatures::default()
+            },
+        ),
+        (
+            "explicit timeline without base syncobj",
+            BackendFeatures {
+                has_syncobj: false,
+                has_syncobj_timeline: true,
+                ..BackendFeatures::default()
+            },
+        ),
+        (
+            "explicit syncobj and timeline",
+            BackendFeatures {
+                has_syncobj: true,
+                has_syncobj_timeline: true,
+                ..BackendFeatures::default()
+            },
+        ),
+    ];
+
+    for (name, features) in configs {
+        let mut file = DrmFile::new(FakeBackend::new().with_features(features));
+
+        let mut cap_syncobj = encode_get_cap(u64::from(DRM_CAP_SYNCOBJ));
+        file.ioctl(DRM_IOCTL_GET_CAP, &mut cap_syncobj, &mut NoMemory)
+            .unwrap();
+        let syncobj_val = get_u64(&cap_syncobj, 8);
+
+        let mut cap_timeline = encode_get_cap(u64::from(DRM_CAP_SYNCOBJ_TIMELINE));
+        file.ioctl(DRM_IOCTL_GET_CAP, &mut cap_timeline, &mut NoMemory)
+            .unwrap();
+        let timeline_val = get_u64(&cap_timeline, 8);
+
+        // Timeline sync objects cannot be advertised without base sync objects.
+        if syncobj_val == 0 {
+            assert_eq!(
+                timeline_val, 0,
+                "case '{name}': timeline cap must require DRM_CAP_SYNCOBJ"
+            );
+        }
+
+        // Neither bit is advertised until SYNCOBJ_CREATE/SYNCOBJ_DESTROY are supported.
+        assert_eq!(syncobj_val, 0, "case '{name}'");
+        assert_eq!(timeline_val, 0, "case '{name}'");
+
+        let mut create_arg = [0u8; 8];
+        let create_res = file.ioctl(DRM_IOCTL_SYNCOBJ_CREATE, &mut create_arg, &mut NoMemory);
+        assert_eq!(
+            create_res,
+            Err(EOPNOTSUPP),
+            "case '{name}': SYNCOBJ_CREATE must fail with EOPNOTSUPP when unsupported"
+        );
+
+        let mut destroy_arg = [0u8; 8];
+        let destroy_res = file.ioctl(DRM_IOCTL_SYNCOBJ_DESTROY, &mut destroy_arg, &mut NoMemory);
+        assert_eq!(
+            destroy_res,
+            Err(EOPNOTSUPP),
+            "case '{name}': SYNCOBJ_DESTROY must fail with EOPNOTSUPP when unsupported"
+        );
+    }
 }
