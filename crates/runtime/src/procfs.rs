@@ -107,7 +107,17 @@ pub fn maps(entries: &[Mapping]) -> String {
             }
             match &m.name {
                 MappingName::Anonymous => {}
-                MappingName::Path(p) | MappingName::Verbatim(p) => out.push_str(p),
+                MappingName::Path(path) => {
+                    // proc_pid_maps(5): escape LF only; a literal backslash
+                    // (even one followed by 012) stays as it was.
+                    for (i, part) in path.split('\n').enumerate() {
+                        if i != 0 {
+                            out.push_str(r"\012");
+                        }
+                        out.push_str(part);
+                    }
+                }
+                MappingName::Verbatim(p) => out.push_str(p),
                 MappingName::Heap => out.push_str("[heap]"),
                 MappingName::Stack => out.push_str("[stack]"),
                 MappingName::Vdso => out.push_str("[vdso]"),
@@ -304,7 +314,16 @@ impl Default for Status {
 /// Renders `/proc/self/status` in Linux's field order and formatting.
 pub fn status(s: &Status) -> String {
     let mut out = String::with_capacity(1024);
-    let _ = writeln!(out, "Name:\t{}", s.name);
+    // Unlike stat's raw comm, status quotes both LF and backslash.
+    out.push_str("Name:\t");
+    for c in s.name.chars() {
+        match c {
+            '\n' => out.push_str(r"\n"),
+            '\\' => out.push_str(r"\\"),
+            _ => out.push(c),
+        }
+    }
+    out.push('\n');
     let _ = writeln!(out, "Umask:\t{:04o}", s.umask);
     let _ = writeln!(out, "State:\t{} ({})", s.state.code(), s.state.label());
     let _ = writeln!(out, "Tgid:\t{}", s.tgid);
