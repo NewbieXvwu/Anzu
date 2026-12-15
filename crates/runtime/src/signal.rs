@@ -4,6 +4,27 @@
 //! sets, the `rt_sigframe` the kernel builds on the guest stack, and wait
 //! statuses. Host-neutral; the Darwin backend delivers.
 
+#[cfg(any(test, target_vendor = "apple"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TrapSource {
+    Switch,
+    Breakpoint,
+    Other,
+}
+
+// XNU sendsig may leave si_code zero. Require the arm64 BRK syndrome
+// and dispatch the runtime's own context-switch trap first.
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) fn trap_source(trap: bool, pc: u64, switch: u64, esr: u32, code: i32) -> TrapSource {
+    if trap && pc == switch {
+        TrapSource::Switch
+    } else if trap && esr >> 26 == 0x3c && (0..0x10000).contains(&code) {
+        TrapSource::Breakpoint
+    } else {
+        TrapSource::Other
+    }
+}
+
 /// (Linux, Darwin) for every signal both have.
 const MAP: &[(u32, u32)] = &[
     (1, 1),   // SIGHUP
@@ -512,6 +533,17 @@ pub fn wait_status_to_linux(darwin: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_code_trap_source() {
+        use TrapSource::*;
+        let classify = |pc, esr| trap_source(true, pc, 0x1000, esr, 0);
+        assert_eq!(classify(0x2000, 0x3c << 26 | 17), Breakpoint);
+        assert_eq!(classify(0x2000, 0), Other);
+        assert_eq!(classify(0x1000, 0x3c << 26), Switch);
+        assert_eq!(trap_source(false, 0x1000, 0x1000, 0x3c << 26, 0), Other);
+        assert_eq!(trap_source(true, 0x2000, 0x1000, 0x3c << 26, -1), Other);
+    }
 
     #[test]
     fn maps_both_ways() {

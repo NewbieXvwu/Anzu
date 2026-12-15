@@ -53,7 +53,8 @@ static void on_fault(int signo, siginfo_t *info, void *uc) {
 
 // Reads (or writes) at p; returns whether it faulted.
 static int touch(volatile char *p, int write) {
-    got_signo = 0;
+    got_signo = got_code = 0;
+    got_addr = NULL;
     if (sigsetjmp(back, 1)) return 1;
     if (write)
         *p = 1;
@@ -65,7 +66,11 @@ static int touch(volatile char *p, int write) {
 static void expect(const char *what, int signo, int code, void *addr) {
     char line[128];
     snprintf(line, sizeof line, "%s is signal %d code %d at its address", what, signo, code);
-    check(line, got_signo == signo && got_code == code && got_addr == addr);
+    int ok = got_signo == signo && got_code == code && got_addr == addr;
+    if (!ok)
+        fprintf(stderr, "%s: actual signal %d code %d si_addr %s\n",
+                what, got_signo, got_code, got_addr == addr ? "matched" : "mismatched");
+    check(line, ok);
 }
 
 // Each symbol names the actual trapping instruction, independent of inlining.
@@ -73,7 +78,8 @@ extern char bad_opcode[], breakpoint[];
 __asm__(".text\n.p2align 2\nbad_opcode: udf #0\nret\nbreakpoint: brk #17\nret");
 
 static void trap(void *pc) {
-    got_signo = 0;
+    got_signo = got_code = 0;
+    got_addr = NULL;
     if (!sigsetjmp(back, 1)) ((void (*)(void))pc)();
 }
 
@@ -146,7 +152,8 @@ int main(void) {
     munmap(file, 2 * P);
 
     mprotect(p, P, PROT_READ | PROT_WRITE);
-    got_signo = 0;
+    got_signo = got_code = 0;
+    got_addr = NULL;
     if (!sigsetjmp(back, 1))
         __asm__ volatile("ldxr xzr, [%0]" :: "r"(p + 15) : "memory");
     expect("misaligned exclusive", SIGBUS, BUS_ADRALN, p + 15);

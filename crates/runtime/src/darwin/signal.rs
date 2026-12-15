@@ -436,7 +436,14 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         }
         return;
     };
-    if d == libc::SIGTRAP && mc.__ss.__pc == entry::anzu_switch_trap as *const () as u64 {
+    let source = trap_source(
+        d == libc::SIGTRAP,
+        mc.__ss.__pc,
+        entry::anzu_switch_trap as *const () as u64,
+        mc.__es.__esr,
+        info.si_code,
+    );
+    if source == TrapSource::Switch {
         // SAFETY: host code filled the switch target before trapping.
         let sw = unsafe { task.signals.switch.get() };
         if let Some((at, bytes)) = sw.frame.take() {
@@ -497,7 +504,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     // XNU bsd/dev/arm/unix_signal.c sendsig leaves si_code zero for
     // SIGTRAP. Only a BRK exception qualifies, not a queued SIGTRAP.
     // The runtime's own switch trap has already returned above.
-    let brk = s == sig::SIGTRAP && mc.__es.__esr >> 26 == 0x3c;
+    let brk = source == TrapSource::Breakpoint;
     let synchronous = (SYNCHRONOUS & bit(s) != 0 && (1..0x10000).contains(&info.si_code))
         || (brk && info.si_code == 0);
     let fault = if synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS) {
