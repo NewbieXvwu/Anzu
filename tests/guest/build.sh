@@ -33,6 +33,8 @@ mkdir -p "$out"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/pthreads.c" -o "$out/pthreads"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/forks.c" -o "$out/forks"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/interp_fallback.c" -o "$out/interp_fallback"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/creds.c" -o "$out/creds"
@@ -55,4 +57,4 @@ mkdir -p "$out"
     "$here/exec.c" -o "$out/exec"
 "$cc" --target=aarch64-linux-android35 -O2 -Wall -Werror -Wl,-z,max-page-size=16384 \
     "$here/binderndk.c" -o "$out/binderndk"
-echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/threads $out/pthreads $out/interp_fallback $out/creds $out/events $out/memory $out/faults $out/efault $out/uffd $out/sysregs $out/dynamic $out/exec $out/binderndk"
+echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/threads $out/pthreads $out/forks $out/interp_fallback $out/creds $out/events $out/memory $out/faults $out/efault $out/uffd $out/sysregs $out/dynamic $out/exec $out/binderndk"

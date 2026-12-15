@@ -4,26 +4,19 @@
 // thread ids, the thread pointer, CLONE_PARENT_SETTID and
 // CLONE_CHILD_CLEARTID, two threads blocked in the runtime at once, tkill
 // to the calling thread, tgkill to another thread (blocked in the runtime,
-// and running guest code), and exit of one thread.
+// and running guest code), exit of one thread, and the scheduling queries
+// ART makes when it dumps its threads.
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
-
-#define CLONE_VM 0x100
-#define CLONE_FS 0x200
-#define CLONE_FILES 0x400
-#define CLONE_SIGHAND 0x800
-#define CLONE_THREAD 0x10000
-#define CLONE_SYSVSEM 0x40000
-#define CLONE_SETTLS 0x80000
-#define CLONE_PARENT_SETTID 0x100000
-#define CLONE_CHILD_CLEARTID 0x200000
 
 // raw_clone(flags, stack, ptid, tls, ctid, fn, arg): fn(arg) runs on the
 // new thread, which then calls exit(0); the caller gets the thread id.
@@ -175,6 +168,33 @@ int main(void) {
     ctid = -1;
     long t2 = raw_clone(flags, stack + size, &ptid, tls, (int *)&ctid, blocked, &b);
     check("second thread", t2 > 0 && wait_for(&b.tid));
+
+    // An ordinary thread, as ART's thread dump asks about it: the raw
+    // getpriority(2) returns 20 minus nice (nice 0), sched_getparam(2)
+    // succeeds with priority 0 under SCHED_OTHER. Ids above PID_MAX_LIMIT
+    // name no thread.
+    const long missing = 0x3fffffff;
+    struct sched_param sp = {.sched_priority = -1};
+    check("getpriority of the caller", sys(SYS_getpriority, PRIO_PROCESS, 0, 0) == 20);
+    check("getpriority of its own id", sys(SYS_getpriority, PRIO_PROCESS, gettid(), 0) == 20);
+    check("getpriority of another thread", sys(SYS_getpriority, PRIO_PROCESS, t2, 0) == 20);
+    check("getpriority of a missing thread",
+          sys(SYS_getpriority, PRIO_PROCESS, missing, 0) == -ESRCH);
+    check("sched_getparam of the caller",
+          sys(SYS_sched_getparam, 0, (long)&sp, 0) == 0 && sp.sched_priority == 0);
+    sp.sched_priority = -1;
+    check("sched_getparam of its own id",
+          sys(SYS_sched_getparam, gettid(), (long)&sp, 0) == 0 && sp.sched_priority == 0);
+    sp.sched_priority = -1;
+    check("sched_getparam of another thread",
+          sys(SYS_sched_getparam, t2, (long)&sp, 0) == 0 && sp.sched_priority == 0);
+    check("sched_getparam of a missing thread",
+          sys(SYS_sched_getparam, missing, (long)&sp, 0) == -ESRCH);
+    check("sched_getparam without a param", sys(SYS_sched_getparam, 0, 0, 0) == -EINVAL);
+    check("sched_getscheduler of another thread",
+          sys(SYS_sched_getscheduler, t2, 0, 0) == SCHED_OTHER);
+    check("sched_getscheduler of a missing thread",
+          sys(SYS_sched_getscheduler, missing, 0, 0) == -ESRCH);
     nanosleep(&ts, NULL);
     check("tgkill to a blocked thread", tgkill(getpid(), (int)t2, SIGUSR2) == 0);
     check("its call is interrupted", wait_cleared(&ctid) && b.got == -EINTR && usr2_by == t2);
