@@ -77,6 +77,10 @@ pub const SA_RESETHAND: u64 = 0x8000_0000;
 /// `ss_flags` values.
 pub const SS_ONSTACK: u32 = 1;
 pub const SS_DISABLE: u32 = 2;
+pub const SS_AUTODISARM: u32 = 1 << 31;
+
+/// Minimum alternate signal stack size on arm64 Linux (`asm/signal.h`).
+pub const MINSIGSTKSZ: u64 = 5120;
 
 /// The bit for signal `sig` in a Linux `sigset_t`.
 pub const fn bit(sig: u32) -> u64 {
@@ -160,18 +164,51 @@ impl AltStack {
         b
     }
 
-    /// Whether `sp` lies on this stack.
+    /// Whether `sp` lies on this stack (`on_sig_stack` in `include/linux/sched/signal.h`).
     pub fn contains(&self, sp: u64) -> bool {
-        self.flags & SS_DISABLE == 0 && sp > self.sp && sp <= self.sp + self.size
+        self.flags & (SS_DISABLE | SS_AUTODISARM) == 0 && sp > self.sp && sp - self.sp <= self.size
     }
 
     /// The stack as `sigaltstack` reports it with the guest at `sp`.
     pub fn report(&self, sp: u64) -> Self {
+        if self.flags & SS_DISABLE != 0 {
+            return Self::disabled();
+        }
         let mut s = *self;
         if self.contains(sp) {
             s.flags |= SS_ONSTACK;
         }
         s
+    }
+
+    /// Updates this stack from a guest `stack_t` (`do_sigaltstack` in `kernel/signal.c`).
+    pub fn set(&mut self, sp: u64, next: AltStack) -> Result<(), i64> {
+        if self.contains(sp) {
+            return Err(anzu_abi::errno::EPERM);
+        }
+        let mode = next.flags & !SS_AUTODISARM;
+        if mode != 0 && mode != SS_DISABLE && mode != SS_ONSTACK {
+            return Err(anzu_abi::errno::EINVAL);
+        }
+        if mode == SS_DISABLE {
+            *self = Self::disabled();
+            return Ok(());
+        }
+        if next.size < MINSIGSTKSZ {
+            return Err(anzu_abi::errno::ENOMEM);
+        }
+        *self = AltStack {
+            sp: next.sp,
+            flags: next.flags & SS_AUTODISARM,
+            size: next.size,
+        };
+        Ok(())
+    }
+
+    /// Restores `uc_stack` during `rt_sigreturn`, ignoring validation errors
+    /// (`restore_altstack` in `kernel/signal.c`).
+    pub fn restore(&mut self, sp: u64, saved: AltStack) {
+        let _ = self.set(sp, saved);
     }
 }
 
@@ -240,6 +277,8 @@ const SC_RESERVED: usize = 288;
 const UCONTEXT_SIZE: usize = 4560;
 const FPSIMD_MAGIC: u32 = 0x4650_8001;
 const FPSIMD_SIZE: u32 = 528;
+const ESR_MAGIC: u32 = 0x4553_5201;
+const ESR_SIZE: u32 = 16;
 
 /// Bytes a signal frame takes on the guest stack, frame record included.
 pub const FRAME_SIZE: usize = UC + UCONTEXT_SIZE + 16;
@@ -253,15 +292,20 @@ pub struct FrameAddrs {
     pub record: u64,
 }
 
-/// Where a signal frame goes when the guest is at `sp`.
-pub fn frame_at(sp: u64) -> FrameAddrs {
-    let frame = (sp - FRAME_SIZE as u64) & !15;
-    FrameAddrs {
+/// Where a signal frame goes when the guest is at `sp`, or `None` on address underflow.
+pub fn checked_frame_at(sp: u64) -> Option<FrameAddrs> {
+    let frame = sp.checked_sub(FRAME_SIZE as u64)? & !15;
+    Some(FrameAddrs {
         frame,
         info: frame,
         ucontext: frame + UC as u64,
         record: frame + (UC + UCONTEXT_SIZE) as u64,
-    }
+    })
+}
+
+/// Where a signal frame goes when the guest is at `sp`.
+pub fn frame_at(sp: u64) -> FrameAddrs {
+    checked_frame_at(sp).expect("guest stack address underflow")
 }
 
 fn put(b: &mut [u8], at: usize, v: &[u8]) {
@@ -285,6 +329,7 @@ pub fn write_frame(
     mask: u64,
     stack: AltStack,
     fault_address: u64,
+    esr: Option<u64>,
 ) {
     b.fill(0);
     put(b, 0, info);
@@ -307,7 +352,13 @@ pub fn write_frame(
     for (i, v) in ctx.v.iter().enumerate() {
         put(b, fp + 16 + i * 16, &v.to_le_bytes());
     }
-    // The terminating record after fpsimd_context stays zero.
+    if let Some(esr) = esr.filter(|&e| e != 0) {
+        let ep = fp + FPSIMD_SIZE as usize;
+        put(b, ep, &ESR_MAGIC.to_le_bytes());
+        put(b, ep + 4, &ESR_SIZE.to_le_bytes());
+        put(b, ep + 8, &esr.to_le_bytes());
+    }
+    // The terminating record after the last record stays zero.
     let rec = UC + UCONTEXT_SIZE;
     put(b, rec, &ctx.x[29].to_le_bytes());
     put(b, rec + 8, &ctx.x[30].to_le_bytes());
@@ -345,6 +396,11 @@ pub fn read_ucontext(b: &[u8], fallback: &Context) -> (Context, u64) {
     (ctx, get64(b, UC_SIGMASK) & !UNBLOCKABLE)
 }
 
+/// Reads `uc_stack` from a 4560-byte `ucontext`.
+pub fn read_uc_stack(b: &[u8]) -> AltStack {
+    AltStack::from_bytes(b[UC_STACK..UC_STACK + AltStack::SIZE].try_into().unwrap())
+}
+
 /// Bytes of a `ucontext`.
 pub const UCONTEXT_BYTES: usize = UCONTEXT_SIZE;
 
@@ -354,8 +410,10 @@ pub const UCONTEXT_BYTES: usize = UCONTEXT_SIZE;
 pub fn handler_context(ctx: &Context, addrs: &FrameAddrs, sig: u32, action: &Action) -> Context {
     let mut h = *ctx;
     h.x[0] = sig.into();
-    h.x[1] = addrs.info;
-    h.x[2] = addrs.ucontext;
+    if action.flags & SA_SIGINFO != 0 {
+        h.x[1] = addrs.info;
+        h.x[2] = addrs.ucontext;
+    }
     h.x[29] = addrs.record;
     h.x[30] = action.restorer;
     h.sp = addrs.frame;
@@ -409,11 +467,71 @@ impl Default for Thread {
     }
 }
 
+/// Result of staging a signal delivery before committing thread state.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedDelivery {
+    pub addrs: FrameAddrs,
+    pub stack: AltStack,
+    pub handler: Context,
+    pub action: Action,
+}
+
 impl Thread {
     /// The lowest signal in `pending` that the mask lets through.
     pub fn next(&self, pending: u64) -> Option<u32> {
         let ready = pending & (!self.mask | UNBLOCKABLE);
         (ready != 0).then(|| ready.trailing_zeros() + 1)
+    }
+
+    /// Prepares signal `sig` delivery at `ctx` without mutating thread state yet
+    /// so callers can deliver `SIGSEGV` cleanly if writing the frame faults.
+    pub fn prepare_delivery(
+        &self,
+        actions: &Actions,
+        ctx: &Context,
+        sig: u32,
+    ) -> Option<PreparedDelivery> {
+        let action = *actions.get(sig);
+        let sp = if action.flags & SA_ONSTACK != 0
+            && self.altstack.flags & SS_DISABLE == 0
+            && !self.altstack.contains(ctx.sp)
+        {
+            self.altstack.sp.checked_add(self.altstack.size)?
+        } else {
+            ctx.sp
+        };
+        let addrs = checked_frame_at(sp)?;
+        let stack = self.altstack;
+        let handler = handler_context(ctx, &addrs, sig, &action);
+        Some(PreparedDelivery {
+            addrs,
+            stack,
+            handler,
+            action,
+        })
+    }
+
+    /// Applies mask, `SS_AUTODISARM`, and `SA_RESETHAND` after the signal frame
+    /// has been written to guest memory. The handler's mask is `active_mask`,
+    /// the mask in force when the signal was taken, plus the action's mask.
+    pub fn commit_delivery(
+        &mut self,
+        actions: &mut Actions,
+        sig: u32,
+        active_mask: u64,
+        action: Action,
+    ) {
+        self.mask = active_mask | action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            self.mask |= bit(sig);
+        }
+        self.mask &= !UNBLOCKABLE;
+        if self.altstack.flags & SS_AUTODISARM != 0 {
+            self.altstack = AltStack::disabled();
+        }
+        if action.flags & SA_RESETHAND != 0 {
+            actions.set(sig, Action::default());
+        }
     }
 
     /// Delivers `sig` to this thread at `ctx`: the frame to write (where
@@ -427,27 +545,11 @@ impl Thread {
         sig: u32,
         saved_mask: u64,
     ) -> (FrameAddrs, AltStack, Context) {
-        let action = *actions.get(sig);
-        let sp = if action.flags & SA_ONSTACK != 0
-            && self.altstack.flags & SS_DISABLE == 0
-            && !self.altstack.contains(ctx.sp)
-        {
-            self.altstack.sp + self.altstack.size
-        } else {
-            ctx.sp
-        };
-        let addrs = frame_at(sp);
-        let stack = self.altstack.report(ctx.sp);
-        let handler = handler_context(ctx, &addrs, sig, &action);
-        self.mask = saved_mask | action.mask;
-        if action.flags & SA_NODEFER == 0 {
-            self.mask |= bit(sig);
-        }
-        self.mask &= !UNBLOCKABLE;
-        if action.flags & SA_RESETHAND != 0 {
-            actions.set(sig, Action::default());
-        }
-        (addrs, stack, handler)
+        let prep = self
+            .prepare_delivery(actions, ctx, sig)
+            .expect("guest stack address underflow");
+        self.commit_delivery(actions, sig, saved_mask, prep.action);
+        (prep.addrs, prep.stack, prep.handler)
     }
 
     /// The thread a new program starts on after `execve` keeps its mask
@@ -545,6 +647,7 @@ mod tests {
             0x1234 | UNBLOCKABLE,
             AltStack::disabled(),
             0,
+            None,
         );
         assert_eq!(&b[..128], &info[..]);
         let (back, mask) = read_ucontext(&b[UC..UC + UCONTEXT_SIZE], &Context::default());
@@ -628,5 +731,141 @@ mod tests {
         assert_eq!(acts.0[1].handler, SIG_DFL);
         assert_eq!(st.mask, bit(3));
         assert_eq!(st.altstack.flags, SS_DISABLE);
+    }
+
+    #[test]
+    fn handler_without_siginfo_keeps_x1_and_x2() {
+        let mut acts = Actions::default();
+        let mut st = Thread::default();
+        acts.0[9] = Action {
+            handler: 0x5000,
+            flags: SA_RESTORER,
+            restorer: 0x6000,
+            mask: 0,
+        };
+        let ctx = sample();
+        let (_, _, h) = st.deliver(&mut acts, &ctx, 10, 0);
+        assert_eq!(h.x[0], 10);
+        assert_eq!((h.x[1], h.x[2]), (ctx.x[1], ctx.x[2]));
+    }
+
+    #[test]
+    fn altstack_autodisarm_disarms_on_deliver() {
+        let mut st = Thread {
+            altstack: AltStack {
+                sp: 0x9000_0000,
+                flags: SS_AUTODISARM,
+                size: 0x10000,
+            },
+            ..Thread::default()
+        };
+        let mut acts = Actions::default();
+        acts.0[9] = Action {
+            handler: 1 << 20,
+            flags: SA_ONSTACK,
+            ..Action::default()
+        };
+        let (addrs, saved_stack, _) = st.deliver(&mut acts, &sample(), 10, 0);
+        assert!(addrs.frame > 0x9000_0000 && addrs.frame < 0x9001_0000);
+        assert_eq!(saved_stack.flags, SS_AUTODISARM);
+        assert_eq!(st.altstack.flags, SS_DISABLE);
+        assert_eq!(st.altstack.size, 0);
+    }
+
+    #[test]
+    fn read_ucontext_skips_esr_before_fpsimd() {
+        let ctx = sample();
+        let mut b = [0; FRAME_SIZE];
+        write_frame(
+            &mut b,
+            &ctx,
+            &siginfo_sent(11, 1, 0, 0),
+            0,
+            AltStack::disabled(),
+            0x1234,
+            None,
+        );
+        // Splice a 16-byte esr_context ahead of fpsimd_context inside __reserved.
+        let res = UC + UC_MCONTEXT + SC_RESERVED;
+        let mut fpsimd = [0u8; FPSIMD_SIZE as usize];
+        fpsimd.copy_from_slice(&b[res..res + FPSIMD_SIZE as usize]);
+        put(&mut b, res, &0x4553_5201u32.to_le_bytes());
+        put(&mut b, res + 4, &16u32.to_le_bytes());
+        put(&mut b, res + 8, &0x9200_0047u64.to_le_bytes());
+        put(&mut b, res + 16, &fpsimd);
+        put(&mut b, res + 16 + FPSIMD_SIZE as usize, &[0; 8]);
+        let (back, _) = read_ucontext(&b[UC..UC + UCONTEXT_SIZE], &Context::default());
+        assert_eq!(back, ctx);
+    }
+
+    #[test]
+    fn esr_context_written_on_fault_and_skipped_on_restore() {
+        let ctx = sample();
+        let mut b = [0; FRAME_SIZE];
+        write_frame(
+            &mut b,
+            &ctx,
+            &siginfo_sent(11, 2, 0, 0),
+            0,
+            AltStack::disabled(),
+            0xfeed_beef,
+            Some(0x9200_0047),
+        );
+        let fp = UC + UC_MCONTEXT + SC_RESERVED;
+        assert_eq!(get32(&b, fp), FPSIMD_MAGIC);
+        assert_eq!(get32(&b, fp + 4), FPSIMD_SIZE);
+        let ep = fp + FPSIMD_SIZE as usize;
+        assert_eq!(get32(&b, ep), ESR_MAGIC);
+        assert_eq!(get32(&b, ep + 4), ESR_SIZE);
+        assert_eq!(get64(&b, ep + 8), 0x9200_0047);
+        assert_eq!(get32(&b, ep + 16), 0);
+        assert_eq!(get32(&b, ep + 20), 0);
+        let (back, _) = read_ucontext(&b[UC..UC + UCONTEXT_SIZE], &Context::default());
+        assert_eq!(back, ctx);
+    }
+
+    #[test]
+    fn checked_frame_at_and_altstack_rules() {
+        assert_eq!(MINSIGSTKSZ, 5120);
+        assert!(checked_frame_at(FRAME_SIZE as u64 - 1).is_none());
+        assert!(checked_frame_at(FRAME_SIZE as u64).is_some());
+
+        let mut st = AltStack::disabled();
+        assert_eq!(
+            st.set(
+                0x7000,
+                AltStack {
+                    sp: 0x9000,
+                    flags: 0,
+                    size: 2048,
+                }
+            ),
+            Err(anzu_abi::errno::ENOMEM)
+        );
+        assert_eq!(
+            st.set(
+                0x7000,
+                AltStack {
+                    sp: 0x9000,
+                    flags: 0x100,
+                    size: 8192,
+                }
+            ),
+            Err(anzu_abi::errno::EINVAL)
+        );
+        assert_eq!(
+            st.set(
+                0x7000,
+                AltStack {
+                    sp: 0x9000,
+                    flags: SS_AUTODISARM,
+                    size: 8192,
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(st.report(0x9100).flags, SS_AUTODISARM);
+        st.restore(0x7000, AltStack::disabled());
+        assert_eq!(st, AltStack::disabled());
     }
 }

@@ -34,6 +34,7 @@ use anzu_abi::nr;
 
 use super::entry::{self, Frame};
 use super::fault::Fault;
+use super::files::guest;
 use super::task;
 use crate::signal::*;
 
@@ -112,11 +113,24 @@ impl Default for TaskSignals {
     }
 }
 
+struct PendingFrame {
+    at: u64,
+    bytes: [u8; FRAME_SIZE],
+    sig: u32,
+    saved_ctx: Context,
+    /// The mask the frame restores on `sigreturn`.
+    saved_mask: u64,
+    /// The mask in force when the signal was taken; the handler's mask
+    /// builds on it.
+    active_mask: u64,
+    delivery: PreparedDelivery,
+}
+
 /// What the `SIGTRAP` handler switches to.
 struct Switch {
     ctx: Context,
     tp: u64,
-    frame: Option<(u64, [u8; FRAME_SIZE])>,
+    frame: Option<PendingFrame>,
 }
 
 fn actions() -> &'static mut Actions {
@@ -347,26 +361,110 @@ fn to_mcontext(c: &Context, mc: &mut libc::__darwin_mcontext64) {
     mc.__ns.__v = c.v;
 }
 
-/// Builds the frame for `s` interrupting `ctx`; returns where it goes, its
-/// bytes and the handler's registers.
-fn prepare(
+/// Builds the frame for `s` interrupting `ctx` without mutating thread state
+/// yet; returns `None` if the frame address underflows.
+fn prepare_frame(
     ctx: &Context,
     s: u32,
     info: &SigInfo,
     saved_mask: u64,
-) -> (u64, [u8; FRAME_SIZE], Context) {
+    esr: Option<u64>,
+) -> Option<PendingFrame> {
     // The handler inherits the active mask. Only sigreturn restores the
     // pre-suspend mask written into the frame below.
-    let active = thread().mask;
-    let (addrs, stack, handler) = thread().deliver(actions(), ctx, s, active);
+    let active_mask = thread().mask;
+    let delivery = thread().prepare_delivery(actions(), ctx, s)?;
     let fault = if SYNCHRONOUS & bit(s) != 0 {
         u64::from_le_bytes(info[16..24].try_into().unwrap())
     } else {
         0
     };
-    let mut b = [0; FRAME_SIZE];
-    write_frame(&mut b, ctx, info, saved_mask, stack, fault);
-    (addrs.frame, b, handler)
+    let mut bytes = [0; FRAME_SIZE];
+    write_frame(
+        &mut bytes,
+        ctx,
+        info,
+        saved_mask,
+        delivery.stack,
+        fault,
+        esr,
+    );
+    Some(PendingFrame {
+        at: delivery.addrs.frame,
+        bytes,
+        sig: s,
+        saved_ctx: *ctx,
+        saved_mask,
+        active_mask,
+        delivery,
+    })
+}
+
+fn segv_frame_fault_info(addr: u64) -> SigInfo {
+    const SEGV_MAPERR: i32 = 1;
+    siginfo(sig::SIGSEGV, SEGV_MAPERR, [addr, 0, 0])
+}
+
+/// Attempts `force_sigsegv` from a host signal handler when delivering `orig`
+/// fails to write a frame. Returns `true` if a `SIGSEGV` handler frame was
+/// written and `mc` was updated.
+fn try_deliver_sigsegv_in_handler(
+    orig: u32,
+    ctx: &Context,
+    saved_mask: u64,
+    mc: &mut libc::__darwin_mcontext64,
+    uc: *mut libc::ucontext_t,
+) -> bool {
+    if orig != sig::SIGSEGV
+        && actions().get(sig::SIGSEGV).catches()
+        && thread().mask & bit(sig::SIGSEGV) == 0
+    {
+        let info = segv_frame_fault_info(ctx.sp);
+        if let Some(pf) = prepare_frame(ctx, sig::SIGSEGV, &info, saved_mask, None)
+            && guest::write(pf.at, &pf.bytes) == FRAME_SIZE
+        {
+            thread().commit_delivery(actions(), sig::SIGSEGV, pf.active_mask, pf.delivery.action);
+            to_mcontext(&pf.delivery.handler, mc);
+            return true;
+        }
+    }
+    default_action_in_handler(sig::SIGSEGV, uc);
+    false
+}
+
+/// Delivers `orig`'s frame in a host signal handler or falls back to
+/// `force_sigsegv`. Returns `true` if guest execution should resume.
+fn deliver_in_handler(
+    ctx: &Context,
+    s: u32,
+    info: &SigInfo,
+    saved_mask: u64,
+    esr: Option<u64>,
+    mc: &mut libc::__darwin_mcontext64,
+    uc: *mut libc::ucontext_t,
+) -> bool {
+    if let Some(pf) = prepare_frame(ctx, s, info, saved_mask, esr)
+        && guest::write(pf.at, &pf.bytes) == FRAME_SIZE
+    {
+        thread().commit_delivery(actions(), s, pf.active_mask, pf.delivery.action);
+        to_mcontext(&pf.delivery.handler, mc);
+        return true;
+    }
+    try_deliver_sigsegv_in_handler(s, ctx, saved_mask, mc, uc)
+}
+
+fn force_sigsegv_syscall(orig: u32, ctx: &Context, saved_mask: u64, tp: u64) -> ! {
+    if orig != sig::SIGSEGV
+        && actions().get(sig::SIGSEGV).catches()
+        && thread().mask & bit(sig::SIGSEGV) == 0
+    {
+        let info = segv_frame_fault_info(ctx.sp);
+        if let Some(pf) = prepare_frame(ctx, sig::SIGSEGV, &info, saved_mask, None) {
+            let handler = pf.delivery.handler;
+            switch_to(handler, tp, Some(pf));
+        }
+    }
+    default_action(sig::SIGSEGV)
 }
 
 /// Takes the next pending signal the mask lets through, with its siginfo.
@@ -438,17 +536,25 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     if d == libc::SIGTRAP && mc.__ss.__pc == entry::anzu_switch_trap as *const () as u64 {
         // SAFETY: host code filled the switch target before trapping.
         let sw = unsafe { task.signals.switch.get() };
-        if let Some((at, bytes)) = sw.frame.take() {
-            // SAFETY: the frame goes below the guest stack pointer, in
-            // guest stack memory nothing uses any more.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
+        let resumed = if let Some(pf) = sw.frame.take() {
+            if guest::write(pf.at, &pf.bytes) == FRAME_SIZE {
+                thread().commit_delivery(actions(), pf.sig, pf.active_mask, pf.delivery.action);
+                to_mcontext(&sw.ctx, mc);
+                true
+            } else {
+                try_deliver_sigsegv_in_handler(pf.sig, &pf.saved_ctx, pf.saved_mask, mc, uc.cast())
+            }
+        } else {
+            to_mcontext(&sw.ctx, mc);
+            true
+        };
+        if resumed {
+            if SME.load(Ordering::Relaxed) {
+                // SAFETY: the SME path only runs where TPIDR2_EL0 is usable.
+                unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) sw.tp) };
+            }
+            task.in_host.store(0, Ordering::SeqCst);
         }
-        to_mcontext(&sw.ctx, mc);
-        if SME.load(Ordering::Relaxed) {
-            // SAFETY: the SME path only runs where TPIDR2_EL0 is usable.
-            unsafe { std::arch::asm!("msr S3_3_C13_C0_5, {}", in(reg) sw.tp) };
-        }
-        task.in_host.store(0, Ordering::SeqCst);
         return;
     }
     let in_guest = task.in_host.load(Ordering::SeqCst) == 0;
@@ -529,11 +635,8 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         }
         let ctx = from_mcontext(mc);
         let mask = thread().mask;
-        let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
-        // SAFETY: below the guest stack pointer; this handler runs on the
-        // host's alternate stack.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
-        to_mcontext(&handler, mc);
+        let esr = (mc.__es.__esr != 0).then(|| u64::from(mc.__es.__esr));
+        deliver_in_handler(&ctx, s, &linfo, mask, esr, mc, uc.cast());
         return;
     }
     if thread().mask & bit(s) == 0 && ignored(s) {
@@ -567,11 +670,7 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t
     }
     let ctx = from_mcontext(mc);
     let mask = thread().mask;
-    let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
-    // SAFETY: below the guest stack pointer; this handler runs on the
-    // host's alternate stack.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, FRAME_SIZE) };
-    to_mcontext(&handler, mc);
+    deliver_in_handler(&ctx, s, &linfo, mask, None, mc, uc);
 }
 
 /// The host signal that tells a thread another one queued a signal for
@@ -631,7 +730,7 @@ pub(super) fn inherit_thread(from: &task::Task, to: &task::Task) {
 
 /// Switches to `ctx`, writing `frame` first. Host code on the current stack
 /// is abandoned, so nothing that needs dropping may be live in callers.
-fn switch_to(ctx: Context, tp: u64, frame: Option<(u64, [u8; FRAME_SIZE])>) -> ! {
+fn switch_to(ctx: Context, tp: u64, frame: Option<PendingFrame>) -> ! {
     // SAFETY: only this thread's trap handler reads the switch target,
     // after the trap.
     unsafe {
@@ -796,10 +895,14 @@ pub(super) fn syscall(frame: &mut Frame) {
         ctx.x[0] = args[0];
     }
     let mask = saved.take().unwrap_or(thread().mask);
-    let (at, bytes, handler) = prepare(&ctx, s, &info, mask);
     let tp = frame.tpidr2;
+    let Some(pf) = prepare_frame(&ctx, s, &info, mask, None) else {
+        restore_mask(&old);
+        force_sigsegv_syscall(s, &ctx, mask, tp);
+    };
+    let handler = pf.delivery.handler;
     restore_mask(&old);
-    switch_to(handler, tp, Some((at, bytes)))
+    switch_to(handler, tp, Some(pf))
 }
 
 fn sigaction(s: u64, act: u64, oact: u64, size: u64) -> i64 {
@@ -810,29 +913,37 @@ fn sigaction(s: u64, act: u64, oact: u64, size: u64) -> i64 {
     if act != 0 && UNBLOCKABLE & bit(s) != 0 {
         return -EINVAL;
     }
+    let next = if act != 0 {
+        let mut buf = [0u8; Action::SIZE];
+        if guest::read(act, &mut buf) != buf.len() {
+            return -EFAULT;
+        }
+        let mut a = Action::from_bytes(&buf);
+        a.mask &= !UNBLOCKABLE;
+        if a.catches() && a.flags & SA_RESTORER == 0 {
+            a.restorer = if SME.load(Ordering::Relaxed) {
+                entry::anzu_restore_rt_sme as *const () as u64
+            } else {
+                entry::anzu_restore_rt as *const () as u64
+            };
+        }
+        Some(a)
+    } else {
+        None
+    };
     let acts = actions();
-    // SAFETY: guest pointers to struct sigaction.
-    unsafe {
-        if oact != 0 {
-            let b = acts.get(s).to_bytes();
-            std::ptr::copy_nonoverlapping(b.as_ptr(), oact as *mut u8, b.len());
+    let old_bytes = (oact != 0).then(|| acts.get(s).to_bytes());
+    if let Some(a) = next {
+        acts.set(s, a);
+        if a.handler == SIG_IGN || (a.handler == SIG_DFL && DEFAULT_IGNORED & bit(s) != 0) {
+            pending().fetch_and(!bit(s), Ordering::SeqCst);
         }
-        if act != 0 {
-            let mut a = Action::from_bytes(&*(act as *const [u8; Action::SIZE]));
-            a.mask &= !UNBLOCKABLE;
-            if a.catches() && a.flags & SA_RESTORER == 0 {
-                a.restorer = if SME.load(Ordering::Relaxed) {
-                    entry::anzu_restore_rt_sme as *const () as u64
-                } else {
-                    entry::anzu_restore_rt as *const () as u64
-                };
-            }
-            acts.set(s, a);
-            if a.handler == SIG_IGN || (a.handler == SIG_DFL && DEFAULT_IGNORED & bit(s) != 0) {
-                pending().fetch_and(!bit(s), Ordering::SeqCst);
-            }
-            install(s);
-        }
+        install(s);
+    }
+    if let Some(b) = old_bytes
+        && guest::write(oact, &b) != b.len()
+    {
+        return -EFAULT;
     }
     0
 }
@@ -843,19 +954,28 @@ fn sigprocmask(how: u64, set: u64, oset: u64, size: u64) -> i64 {
     }
     let st = thread();
     let old = st.mask;
-    if set != 0 {
-        // SAFETY: a guest pointer to a sigset_t.
-        let v = unsafe { *(set as *const u64) };
-        st.mask = match how {
-            0 => old | v,
-            1 => old & !v,
-            2 => v,
-            _ => return -EINVAL,
-        } & !UNBLOCKABLE;
+    let next = if set != 0 {
+        let mut buf = [0u8; 8];
+        if guest::read(set, &mut buf) != buf.len() {
+            return -EFAULT;
+        }
+        let v = u64::from_le_bytes(buf);
+        Some(
+            match how {
+                0 => old | v,
+                1 => old & !v,
+                2 => v,
+                _ => return -EINVAL,
+            } & !UNBLOCKABLE,
+        )
+    } else {
+        None
+    };
+    if let Some(m) = next {
+        st.mask = m;
     }
-    if oset != 0 {
-        // SAFETY: as above.
-        unsafe { *(oset as *mut u64) = old };
+    if oset != 0 && guest::write(oset, &old.to_le_bytes()) != 8 {
+        return -EFAULT;
     }
     0
 }
@@ -864,8 +984,10 @@ fn sigpending(set: u64, size: u64) -> i64 {
     if size != 8 {
         return -EINVAL;
     }
-    // SAFETY: a guest pointer to a sigset_t.
-    unsafe { *(set as *mut u64) = pending().load(Ordering::SeqCst) & thread().mask };
+    let v = pending().load(Ordering::SeqCst) & thread().mask;
+    if guest::write(set, &v.to_le_bytes()) != 8 {
+        return -EFAULT;
+    }
     0
 }
 
@@ -936,8 +1058,11 @@ fn sigsuspend(set: u64, size: u64) -> i64 {
     if size != 8 {
         return -EINVAL;
     }
-    // SAFETY: a guest pointer to a sigset_t.
-    let new = unsafe { *(set as *const u64) } & !UNBLOCKABLE;
+    let mut buf = [0u8; 8];
+    if guest::read(set, &mut buf) != buf.len() {
+        return -EFAULT;
+    }
+    let new = u64::from_le_bytes(buf) & !UNBLOCKABLE;
     let old = block_all();
     let st = thread();
     // SAFETY: host code alone touches the saved mask.
@@ -961,30 +1086,23 @@ fn sigsuspend(set: u64, size: u64) -> i64 {
 
 fn sigaltstack(ss: u64, oss: u64, sp: u64) -> i64 {
     let st = thread();
-    let on = st.altstack.contains(sp);
-    // SAFETY: guest pointers to stack_t.
-    unsafe {
-        if oss != 0 {
-            let b = st.altstack.report(sp).to_bytes();
-            std::ptr::copy_nonoverlapping(b.as_ptr(), oss as *mut u8, b.len());
+    let mut cand = st.altstack;
+    let old_bytes = st.altstack.report(sp).to_bytes();
+    if ss != 0 {
+        let mut buf = [0u8; AltStack::SIZE];
+        if guest::read(ss, &mut buf) != buf.len() {
+            return -EFAULT;
         }
-        if ss != 0 {
-            if on {
-                return -EPERM;
-            }
-            let mut n = AltStack::from_bytes(&*(ss as *const [u8; AltStack::SIZE]));
-            // SS_AUTODISARM is accepted and ignored.
-            let flags = n.flags & !(1 << 31);
-            if flags != 0 && flags != SS_DISABLE {
-                return -EINVAL;
-            }
-            if flags == SS_DISABLE {
-                n = AltStack::disabled();
-            } else if n.size < 2048 {
-                return -ENOMEM;
-            }
-            st.altstack = n;
+        let n = AltStack::from_bytes(&buf);
+        if let Err(e) = cand.set(sp, n) {
+            return -e;
         }
+    }
+    if ss != 0 {
+        st.altstack = cand;
+    }
+    if oss != 0 && guest::write(oss, &old_bytes) != old_bytes.len() {
+        return -EFAULT;
     }
     0
 }
@@ -992,23 +1110,36 @@ fn sigaltstack(ss: u64, oss: u64, sp: u64) -> i64 {
 /// Restores the context the frame at the guest's stack pointer holds.
 fn sigreturn(frame: &mut Frame) -> i64 {
     let f = frame as *const Frame as u64;
-    let uc = f + 816 + 128;
-    let mut b = vec![0u8; UCONTEXT_BYTES];
-    // SAFETY: the guest's frame lies at its stack pointer.
-    unsafe { std::ptr::copy_nonoverlapping(uc as *const u8, b.as_mut_ptr(), b.len()) };
-    let fallback = frame_context(frame, 0);
-    let (ctx, mask) = read_ucontext(&b, &fallback);
-    drop(b);
-    thread().mask = mask;
+    let frame_addr = f + 816;
     let tp = frame.tpidr2;
+    let fallback = frame_context(frame, 0);
+    if frame_addr & 15 != 0 {
+        force_sigsegv_syscall(sig::SIGSEGV, &fallback, thread().mask, tp);
+    }
+    let uc = frame_addr + 128;
+    let mut b = vec![0u8; UCONTEXT_BYTES];
+    if guest::read(uc, &mut b) != b.len() {
+        drop(b);
+        force_sigsegv_syscall(sig::SIGSEGV, &fallback, thread().mask, tp);
+    }
+    let (ctx, mask) = read_ucontext(&b, &fallback);
+    let saved_stack = read_uc_stack(&b);
+    drop(b);
+    let st = thread();
+    st.mask = mask;
+    st.altstack.restore(ctx.sp, saved_stack);
     let old = block_all();
     let next = take_pending();
     let target = match next {
         Some((s, info)) if actions().get(s).catches() => {
             let mask = thread().mask;
-            let (at, bytes, handler) = prepare(&ctx, s, &info, mask);
+            let Some(pf) = prepare_frame(&ctx, s, &info, mask, None) else {
+                restore_mask(&old);
+                force_sigsegv_syscall(s, &ctx, mask, tp);
+            };
+            let handler = pf.delivery.handler;
             restore_mask(&old);
-            switch_to(handler, tp, Some((at, bytes)))
+            switch_to(handler, tp, Some(pf))
         }
         Some((s, _)) => {
             let a = *actions().get(s);

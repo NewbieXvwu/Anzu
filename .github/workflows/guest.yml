@@ -55,6 +55,7 @@ jobs:
             target/guest/bionic
             target/guest/files
             target/guest/signals
+            target/guest/sigframe
             target/guest/sigwait
             target/guest/binder
             target/guest/threads
