@@ -254,6 +254,32 @@ pub trait Memory {
 
     /// Full memory barrier (`DMB` / `DSB`).
     fn fence(&self) {}
+
+    /// Host cache maintenance (`DC` / `IC`) for guest address `addr`.
+    ///
+    /// Default implementation is a no-op (suitable for synthetic test memory);
+    /// [`HostMemory`] validates `addr` and issues the host maintenance
+    /// instruction on AArch64.
+    fn cache_op(&self, _addr: u64, _op: CacheOp) -> Result<(), u64> {
+        Ok(())
+    }
+}
+
+/// Cache-maintenance operation issued by EL0 `DC` / `IC` instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOp {
+    /// `DC CVAC`: clean data cache by VA to PoC.
+    DataCleanPoc,
+    /// `DC CVAU`: clean data cache by VA to PoU.
+    DataCleanPou,
+    /// `DC CIVAC`: clean and invalidate data cache by VA to PoC.
+    DataCleanInvalidatePoc,
+    /// `DC CVAP` (`FEAT_DPB`): clean data cache by VA to PoP.
+    DataCleanPop,
+    /// `DC CVADP` (`FEAT_DPB2`): clean data cache by VA to PoDP.
+    DataCleanPodp,
+    /// `IC IVAU`: invalidate instruction cache by VA to PoU.
+    InsnInvalidatePou,
 }
 
 /// Direct host-memory implementation of [`Memory`].
@@ -603,6 +629,62 @@ impl Memory for HostMemory {
 
     fn fence(&self) {
         fence(Ordering::SeqCst);
+    }
+
+    fn cache_op(&self, addr: u64, op: CacheOp) -> Result<(), u64> {
+        let ptr = check_host_range(addr, 1)?;
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        // SAFETY: `check_host_range` verified `addr != 0` and caller's
+        // `HostMemory::new` contract covers valid mapped guest addresses.
+        // Every Apple Silicon chip (A14/M1+) implements `FEAT_DPB` (`DC CVAP`)
+        // and `FEAT_DPB2` (`DC CVADP`), encoded directly via `sys`.
+        unsafe {
+            match op {
+                CacheOp::DataCleanPoc => {
+                    core::arch::asm!("dc cvac, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::DataCleanPou => {
+                    core::arch::asm!("dc cvau, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::DataCleanInvalidatePoc => {
+                    core::arch::asm!("dc civac, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::DataCleanPop => {
+                    core::arch::asm!("sys #3, c7, c12, #1, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::DataCleanPodp => {
+                    core::arch::asm!("sys #3, c7, c13, #1, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::InsnInvalidatePou => {
+                    core::arch::asm!("ic ivau, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+        // SAFETY: `check_host_range` verified `addr != 0` and caller's
+        // `HostMemory::new` contract covers valid mapped guest addresses;
+        // `DC CVAP`/`DC CVADP` are skipped on non-Apple AArch64 hosts that may
+        // not implement `FEAT_DPB`/`FEAT_DPB2`.
+        unsafe {
+            match op {
+                CacheOp::DataCleanPoc => {
+                    core::arch::asm!("dc cvac, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::DataCleanPou => {
+                    core::arch::asm!("dc cvau, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::DataCleanInvalidatePoc => {
+                    core::arch::asm!("dc civac, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::InsnInvalidatePou => {
+                    core::arch::asm!("ic ivau, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
+                }
+                CacheOp::DataCleanPop | CacheOp::DataCleanPodp => {}
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (ptr, op);
+        Ok(())
     }
 }
 

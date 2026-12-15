@@ -35,8 +35,8 @@
 use std::collections::BTreeMap;
 
 use anzu_interp::{
-    AtomicRmwOp, AtomicSize, CpuState, DefaultSysRegs, Exit, Features, HostMemory, INTERP_FEATURES,
-    Interpreter, MemOrder, Memory,
+    AtomicRmwOp, AtomicSize, CacheOp, CpuState, DefaultSysRegs, Exit, Features, HostMemory,
+    INTERP_FEATURES, Interpreter, MemOrder, Memory,
 };
 
 struct ExtensionSpec {
@@ -203,6 +203,21 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         name: "BF16",
         feature: Some(Features::BF16),
         sysctls: &["hw.optional.arm.FEAT_BF16"],
+    },
+    ExtensionSpec {
+        name: "CSSC",
+        feature: Some(Features::CSSC),
+        sysctls: &["hw.optional.arm.FEAT_CSSC"],
+    },
+    ExtensionSpec {
+        name: "HBC",
+        feature: Some(Features::HBC),
+        sysctls: &["hw.optional.arm.FEAT_HBC"],
+    },
+    ExtensionSpec {
+        name: "WFXT",
+        feature: Some(Features::WFXT),
+        sysctls: &["hw.optional.arm.FEAT_WFxT"],
     },
     ExtensionSpec {
         name: "pauth",
@@ -413,9 +428,7 @@ fn classify(word: u32) -> (Class, u32) {
                 (Class::Branch, (word & 0xFF00_001F) | (2 << 5))
             }
             0b001 | 0b101 => (Class::Branch, (word & 0xFFF8_001F) | (2 << 5)),
-            0b010 if (word >> 24) & 3 == 0 && (word >> 4) & 1 == 0 => {
-                (Class::Branch, (word & 0xFF00_001F) | (2 << 5))
-            }
+            0b010 if (word >> 24) & 3 == 0 => (Class::Branch, (word & 0xFF00_001F) | (2 << 5)),
             0b110 if is_branch_reg(word) => (Class::BranchReg, word),
             // Safe EL0 HINT instructions (NOP, YIELD, SEV, SEVL, DGH, XPACLRI,
             // PACI*/AUTI*, ESB, PSB, TSB, CSDB, CLRBHB, BTI*, CHKFEAT, and
@@ -440,6 +453,9 @@ fn classify(word: u32) -> (Class, u32) {
             {
                 (Class::SysAddr, word)
             }
+            // WFET / WFIT (FEAT_WFxT): safe to run natively (wfet wakes on
+            // timer/event; xzr times out immediately).
+            0b110 if word & 0xFFFF_FFC0 == 0xD503_1000 => (Class::Plain, word),
             // System instructions safe to run natively: CFINV/XAFLAG/AXFLAG,
             // SB/DSB/DMB/ISB, and MRS/MSR of NZCV/FPSR plus MRS FPCR.
             0b110
@@ -631,6 +647,11 @@ impl Memory for GuardedHostMemory {
 
     fn fence(&self) {
         self.host.fence();
+    }
+
+    fn cache_op(&self, addr: u64, op: CacheOp) -> Result<(), u64> {
+        self.check_read(addr, 1)?;
+        self.host.cache_op(addr, op)
     }
 }
 

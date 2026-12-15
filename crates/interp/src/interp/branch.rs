@@ -17,7 +17,7 @@
 
 use super::alu::sign_extend;
 use super::{Aarch64Interp, Flags, Step, reg_field};
-use crate::mem::Memory;
+use crate::mem::{CacheOp, Memory};
 use crate::sysreg::{PstateImm, SysRegHandler, key as sysreg};
 
 impl Aarch64Interp {
@@ -60,9 +60,9 @@ impl Aarch64Interp {
                     Step::Next
                 }
             }
-            // B.cond (bit 4 = 1 would be FEAT_HBC's BC.cond).
+            // B.cond (bit 4 = 0) and FEAT_HBC BC.cond (bit 4 = 1).
             0b010 => {
-                if (instr >> 24) & 3 != 0 || (instr >> 4) & 1 != 0 {
+                if (instr >> 24) & 3 != 0 {
                     return Step::Illegal;
                 }
                 if self.cond_holds(instr & 0xf) {
@@ -153,8 +153,16 @@ impl Aarch64Interp {
 
         match op0 {
             0b00 => {
-                if l != 0 || rt != 31 {
-                    return Step::Illegal; // WFET/WFIT, …
+                if l != 0 {
+                    return Step::Illegal;
+                }
+                // FEAT_WFxT (`WFET Xt`, `WFIT Xt`): behaves like `WFE`/`WFI`
+                // and advances immediately so spin-wait loops make progress.
+                if op1 == 0b011 && crn == 0b0001 && crm == 0b0000 && matches!(op2, 0b000 | 0b001) {
+                    return Step::Next;
+                }
+                if rt != 31 {
+                    return Step::Illegal;
                 }
                 if crn == 0b0100 {
                     return self.exec_msr_imm(op1, crm, op2, sysregs);
@@ -285,9 +293,23 @@ impl Aarch64Interp {
                 }
                 Step::Next
             }
-            SYS_IC_IVAU => Step::Next,
-            // DC CVAP / DC CVADP: FEAT_DPB / FEAT_DPB2.
-            SYS_DC_CVAC | SYS_DC_CVAU | SYS_DC_CIVAC | SYS_DC_CVAP | SYS_DC_CVADP => Step::Next,
+            SYS_IC_IVAU | SYS_DC_CVAC | SYS_DC_CVAU | SYS_DC_CIVAC | SYS_DC_CVAP | SYS_DC_CVADP => {
+                let op = match (instr >> 5) & 0x3fff {
+                    SYS_DC_CVAC => CacheOp::DataCleanPoc,
+                    SYS_DC_CVAU => CacheOp::DataCleanPou,
+                    SYS_DC_CIVAC => CacheOp::DataCleanInvalidatePoc,
+                    SYS_DC_CVAP => CacheOp::DataCleanPop,
+                    SYS_DC_CVADP => CacheOp::DataCleanPodp,
+                    _ => CacheOp::InsnInvalidatePou,
+                };
+                if let Err(fault_addr) = mem.cache_op(self.read_x(rt), op) {
+                    return Step::Fault {
+                        addr: fault_addr,
+                        write: false,
+                    };
+                }
+                Step::Next
+            }
             _ => Step::Illegal,
         }
     }

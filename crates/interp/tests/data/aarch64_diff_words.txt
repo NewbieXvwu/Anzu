@@ -3631,3 +3631,80 @@ f8a04462 ldrab x2, [x3, #32]
 f8ffc462 ldrab x2, [x3, #-32]
 f8a05c62 ldrab x2, [x3, #40]!
 f8a02fe2 ldrab x2, [sp, #16]!
+# [CSSC]
+5ac02020 abs w0, w1
+5ac0205f abs w31, w2
+dac02020 abs x0, x1
+dac023e3 abs x3, xzr
+5ac01c20 cnt w0, w1
+5ac01fe4 cnt w4, wzr
+dac01c20 cnt x0, x1
+dac01fc5 cnt x5, x30
+5ac01820 ctz w0, w1
+5ac01be6 ctz w6, wzr
+dac01820 ctz x0, x1
+dac01be7 ctz x7, xzr
+1ac26020 smax w0, w1, w2
+9ac26020 smax x0, x1, x2
+9ac463e3 smax x3, xzr, x4
+1ac26420 umax w0, w1, w2
+9ac26420 umax x0, x1, x2
+1adf64c5 umax w5, w6, wzr
+1ac26820 smin w0, w1, w2
+9ac26820 smin x0, x1, x2
+9adf6907 smin x7, x8, xzr
+1ac26c20 umin w0, w1, w2
+9ac26c20 umin x0, x1, x2
+1aca6fe9 umin w9, wzr, w10
+11c00020 smax w0, w1, #0
+11c3fc62 smax w2, w3, #-1
+11c200a4 smax w4, w5, #-128
+11c1fce6 smax w6, w7, #127
+91c00020 smax x0, x1, #0
+91c3fc62 smax x2, x3, #-1
+91c200a4 smax x4, x5, #-128
+91c1fce6 smax x6, x7, #127
+11c40020 umax w0, w1, #0
+11c40462 umax w2, w3, #1
+11c7fca4 umax w4, w5, #255
+91c40020 umax x0, x1, #0
+91c4a862 umax x2, x3, #42
+91c7fca4 umax x4, x5, #255
+11c80020 smin w0, w1, #0
+11cbfc62 smin w2, w3, #-1
+11ca00a4 smin w4, w5, #-128
+11c9fce6 smin w6, w7, #127
+91c80020 smin x0, x1, #0
+91cbfc62 smin x2, x3, #-1
+91ca00a4 smin x4, x5, #-128
+91c9fce6 smin x6, x7, #127
+11cc0020 umin w0, w1, #0
+11cc0462 umin w2, w3, #1
+11cffca4 umin w4, w5, #255
+91cc0020 umin x0, x1, #0
+91cd8c62 umin x2, x3, #99
+91cffca4 umin x4, x5, #255
+
+# [HBC]
+54000050 bc.eq #8
+54000051 bc.ne #8
+54000052 bc.cs #8
+54000053 bc.cc #8
+54000054 bc.mi #8
+54000055 bc.pl #8
+54000056 bc.vs #8
+54000057 bc.vc #8
+54000058 bc.hi #8
+54000059 bc.ls #8
+5400005a bc.ge #8
+5400005b bc.lt #8
+5400005c bc.gt #8
+5400005d bc.le #8
+5400005e bc.al #8
+5400005f bc.nv #8
+
+# [WFXT]
+d503101f wfet xzr
+d5031000 wfet x0
+d503103f wfit xzr
+d5031021 wfit x1

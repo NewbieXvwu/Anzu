@@ -7,8 +7,9 @@
 //! `AT_HWCAP`/`AT_HWCAP2`, EL0 ID-register reads, and `/proc/cpuinfo` never
 //! advertise an instruction the interpreter treats as `UNDEFINED`.
 //!
-//! The feature set matches `KarpelesLab/nixvm` `CpuFeatures::INTERP` at
-//! revision `0d8142a7985750f0c95a5e6c56db06a7f640379f`.
+//! Covers `KarpelesLab/nixvm` `CpuFeatures::INTERP` (revision
+//! `0d8142a7985750f0c95a5e6c56db06a7f640379f`) plus the Apple Silicon
+//! extensions implemented in Anzu (`CSSC`, `HBC`, `WFxT`).
 
 /// Bitset of AArch64 user-space ISA extensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +46,9 @@ impl Features {
     pub const FRINT: Self = Self(1 << 26);
     pub const I8MM: Self = Self(1 << 27);
     pub const BF16: Self = Self(1 << 28);
+    pub const CSSC: Self = Self(1 << 29);
+    pub const HBC: Self = Self(1 << 30);
+    pub const WFXT: Self = Self(1 << 31);
 
     /// Raw bitmask representation.
     #[must_use]
@@ -101,7 +105,10 @@ pub const INTERP_FEATURES: Features = Features(
         | Features::FLAGM2.bits()
         | Features::FRINT.bits()
         | Features::I8MM.bits()
-        | Features::BF16.bits(),
+        | Features::BF16.bits()
+        | Features::CSSC.bits()
+        | Features::HBC.bits()
+        | Features::WFXT.bits(),
 );
 
 /// Identification-register values corresponding to [`INTERP_FEATURES`].
@@ -117,6 +124,8 @@ pub struct IdRegs {
     /// `ID_AA64ISAR1_EL1` (`DPB=2`, `JSCVT=1`, `FCMA=1`, `LRCPC=2`,
     /// `FRINTTS=1`, `SB=1`, `BF16=1`, `I8MM=1`).
     pub id_aa64isar1_el1: u64,
+    /// `ID_AA64ISAR2_EL1` (`WFxT=2`, `BC/HBC=1`, `CSSC=1`).
+    pub id_aa64isar2_el1: u64,
     /// `ID_AA64MMFR2_EL1` (`AT=1`, LSE2 unaligned atomicity).
     pub id_aa64mmfr2_el1: u64,
 }
@@ -127,6 +136,7 @@ pub const INTERP_ID_REGS: IdRegs = IdRegs {
     id_aa64pfr0_el1: 0x0001_0000_0011_0011,
     id_aa64isar0_el1: 0x0021_1001_1021_2120,
     id_aa64isar1_el1: 0x0010_1011_0021_1002,
+    id_aa64isar2_el1: 0x0010_0000_0010_0002,
     id_aa64mmfr2_el1: 1 << 32,
 };
 
