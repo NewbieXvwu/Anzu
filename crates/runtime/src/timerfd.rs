@@ -875,3 +875,36 @@ mod tests {
         assert_eq!(ep.wait(&mut out, Some(Duration::ZERO), None), Ok(0));
     }
 }
+
+#[cfg(test)]
+mod review_timer_lifetime {
+    use super::*;
+    #[test]
+    fn last_close_releases_scheduler_entries() {
+        let t = TimerFd::new(CLOCK_MONOTONIC, 0).unwrap();
+        let id = t.inner.id;
+        for sec in [300, 301, 302] {
+            t.settime(
+                0,
+                &Itimerspec::from_durations(Duration::from_secs(sec), Duration::ZERO),
+            )
+            .unwrap();
+        }
+        drop(t);
+        let counts = || {
+            let state = TimerScheduler::global().state.lock().unwrap();
+            (
+                state.heap.iter().filter(|r| r.0.1 == id).count(),
+                state.timers.contains_key(&id),
+            )
+        };
+        // Allow an asynchronous cleanup pass.
+        for _ in 0..20 {
+            if counts() == (0, false) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(counts(), (0, false));
+    }
+}
