@@ -284,8 +284,9 @@ jobs:
     # Remove once translated dalvikvm64 runs Hello under #179.
     continue-on-error: true
     # Translated on macOS, once the Linux arm64 reference has passed.
+    # Pull requests skip it until #179 is fixed; main and the daily run keep it.
     needs: [build, art-image, art-bionic, art-linux]
-    if: inputs.macos != ''
+    if: inputs.macos != '' && github.event_name != 'pull_request'
     runs-on: ${{ inputs.macos }}
     timeout-minutes: 30
     steps:
