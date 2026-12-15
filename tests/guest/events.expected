@@ -2,6 +2,17 @@ eventfd: ok
 eventfd read takes the counter: ok
 empty non-blocking eventfd gives EAGAIN: ok
 short eventfd read gives EINVAL: ok
+eventfd 7-byte write gives EINVAL: ok
+eventfd 9-byte write gives EINVAL: ok
+eventfd 16-byte write gives EINVAL: ok
+failed eventfd writes leave the count: ok
+eventfd 8-byte write adds the value: ok
+eventfd 7-byte read gives EINVAL: ok
+eventfd 16-byte read returns 8: ok
+eventfd 16-byte read delivers the count and writes only 8 bytes: ok
+eventfd 9-byte read returns 8: ok
+eventfd 9-byte read delivers the count and writes only 8 bytes: ok
+eventfd 8-byte read returns the count: ok
 semaphore eventfd counts down by one: ok
 epoll_create1: ok
 epoll_ctl add: ok

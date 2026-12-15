@@ -17,7 +17,7 @@ use super::binder;
 use super::fs::Dir;
 use super::propsock::PropSock;
 use crate::epoll::Epoll;
-use crate::eventfd::EventFd;
+use crate::eventfd::{COUNTER_BYTES, EventFd};
 use crate::fdtable::FdTable;
 use crate::timerfd::TimerFd;
 use crate::waitq::Pollable;
@@ -222,12 +222,23 @@ pub(super) mod guest;
 /// Runtime objects operate on Rust slices. Give them local storage, never
 /// a slice made from the caller's pointer. Counters use one 64-bit word.
 fn object_io(file: &File, object: &Object, addr: u64, len: u64, read: bool) -> i64 {
+    // eventfd(2), Linux fs/eventfd.c: eventfd_write() takes exactly eight
+    // bytes and eventfd_read() needs room for eight; both check the length
+    // before touching the buffer. Reject other lengths here, before the local
+    // buffer below truncates an oversized write to eight bytes. Oversized
+    // reads still go through and return eight.
+    if let Object::EventFd(_) = object {
+        let size = COUNTER_BYTES as u64;
+        if (!read && len != size) || (read && len < size) {
+            return -EINVAL;
+        }
+    }
     let limit = match object {
         Object::PropSock(_) => 65536,
         Object::Userfaultfd(u) if read => return super::uffd::read(u, len),
         Object::Epoll(_) | Object::Userfaultfd(_) => return -EINVAL,
         Object::TimerFd(_) if !read => return -EINVAL,
-        _ => 8,
+        _ => COUNTER_BYTES as u64,
     };
     let mut buf = vec![0; len.min(limit) as usize];
     if read {

@@ -62,6 +62,49 @@ int main(void) {
     int nb = eventfd(0, EFD_NONBLOCK);
     check("empty non-blocking eventfd gives EAGAIN", read(nb, &v, 8) == -1 && errno == EAGAIN);
     check("short eventfd read gives EINVAL", read(e, &v, 4) == -1 && errno == EINVAL);
+
+    // Linux fs/eventfd.c eventfd_write() requires exactly 8 bytes and
+    // eventfd_read() needs room for 8; other lengths give EINVAL and leave
+    // the counter alone. Reads given more than 8 bytes still transfer 8.
+    int lw = eventfd(5, EFD_NONBLOCK);
+    uint64_t seven = 7;
+    unsigned char w7[7], w9[9], w16[16];
+    memset(w7, 0, sizeof w7);
+    memset(w9, 0, sizeof w9);
+    memset(w16, 0, sizeof w16);
+    memcpy(w7, &seven, 7);
+    memcpy(w9, &seven, 8);
+    memcpy(w16, &seven, 8);
+    check("eventfd 7-byte write gives EINVAL", write(lw, w7, 7) == -1 && errno == EINVAL);
+    check("eventfd 9-byte write gives EINVAL", write(lw, w9, 9) == -1 && errno == EINVAL);
+    check("eventfd 16-byte write gives EINVAL", write(lw, w16, 16) == -1 && errno == EINVAL);
+    check("failed eventfd writes leave the count", read(lw, &v, 8) == 8 && v == 5);
+    int lw2 = eventfd(5, EFD_NONBLOCK);
+    uint64_t eight = 8;
+    check("eventfd 8-byte write adds the value",
+          write(lw2, &eight, 8) == 8 && read(lw2, &v, 8) == 8 && v == 13);
+
+    int lr = eventfd(9, EFD_NONBLOCK);
+    unsigned char r7[7], r9[9], r16[16];
+    uint64_t got = 0;
+    memset(r7, 0xaa, sizeof r7);
+    check("eventfd 7-byte read gives EINVAL",
+          read(lr, r7, 7) == -1 && errno == EINVAL && r7[0] == 0xaa);
+    memset(r16, 0xaa, sizeof r16);
+    check("eventfd 16-byte read returns 8", read(lr, r16, 16) == 8);
+    memcpy(&got, r16, 8);
+    check("eventfd 16-byte read delivers the count and writes only 8 bytes",
+          got == 9 && r16[8] == 0xaa && r16[15] == 0xaa);
+    if (write(lr, &got, 8) != 8) return 1;
+    memset(r9, 0xaa, sizeof r9);
+    check("eventfd 9-byte read returns 8", read(lr, r9, 9) == 8);
+    got = 0;
+    memcpy(&got, r9, 8);
+    check("eventfd 9-byte read delivers the count and writes only 8 bytes",
+          got == 9 && r9[8] == 0xaa);
+    if (write(lr, &got, 8) != 8) return 1;
+    check("eventfd 8-byte read returns the count", read(lr, &got, 8) == 8 && got == 9);
+
     int sem = eventfd(2, EFD_SEMAPHORE | EFD_NONBLOCK);
     int s1 = read(sem, &v, 8) == 8 && v == 1;
     int s2 = read(sem, &v, 8) == 8 && v == 1;
