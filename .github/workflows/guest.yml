@@ -165,6 +165,15 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
+      - name: Run translated programs with the SME thread pointer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          if [ "$(sysctl -n hw.optional.arm.FEAT_SME 2>/dev/null)" != 1 ]; then
+            echo "no FEAT_SME on this runner; skipped"
+            exit 0
+          fi
+          tests/guest/check.sh target/debug/anzu target/guest --tp sme
       - name: Run programs from the system image through linker64
         if: ${{ !cancelled() }}
         timeout-minutes: 5

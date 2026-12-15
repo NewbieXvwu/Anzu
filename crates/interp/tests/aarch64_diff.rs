@@ -1395,8 +1395,21 @@ mod darwin_diff {
         } else {
             None
         };
+        // XPACI/XPACD/XPACLRI of a pointer with bit 55 set strips against the
+        // host kernel's upper-half TCR_EL1 settings, which differ between
+        // Apple chips (TBI1/MTX1 on M5) and are never a Linux user address.
+        let xpac_rd = if word & 0xFFFF_FBE0 == 0xDAC1_43E0 {
+            Some((word & 0x1f) as usize)
+        } else if word == 0xD503_20FF {
+            Some(30)
+        } else {
+            None
+        };
         for i in 0..31 {
             if i as u32 == r || i == 18 {
+                continue;
+            }
+            if xpac_rd == Some(i) && (input.x[i] >> 55) & 1 == 1 {
                 continue;
             }
             if pacga_rd == Some(i) {
