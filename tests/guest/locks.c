@@ -67,11 +67,11 @@ int main(int argc, char **argv) {
     unlink(path);
     if (fd < 0 || other < 0 || copy < 0) return 1;
     struct flock relative = {.l_type=F_WRLCK, .l_whence=SEEK_CUR, .l_start=-2, .l_len=2};
-    int cur = lseek(fd, 4, SEEK_SET) == 4 && !fcntl(fd, F_OFD_SETLK, &relative);
+    int cur = write(fd, "abcd", 4) == 4 && lseek(fd, 0, SEEK_CUR) == 4 && !fcntl(fd, F_OFD_SETLK, &relative);
     relative.l_type = F_RDLCK;
     relative.l_whence = SEEK_END;
     relative.l_start = -2;
-    check("relative OFD conflict", cur && !ftruncate(fd, 4) &&
+    check("relative OFD conflict", cur &&
           !fcntl(other, F_OFD_GETLK, &relative) && relative.l_pid == -1 &&
           relative.l_type == F_WRLCK && relative.l_whence == SEEK_SET &&
           relative.l_start == 2 && relative.l_len == 2);
@@ -89,7 +89,8 @@ int main(int argc, char **argv) {
             snprintf(x, sizeof x, "%d", fd);
             snprintf(y, sizeof y, "%d", a[0]);
             snprintf(z, sizeof z, "%d", b[1]);
-            execl(argv[0], argv[0], "child", x, y, z, NULL);
+            const char *helper = argc > 2 ? argv[2] : argv[0];
+            execl(helper, helper, "child", x, y, z, NULL);
             _exit(5);
         }
         child(fd, a[0], b[1]);

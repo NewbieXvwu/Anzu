@@ -36,6 +36,11 @@ mkdir -p "$out"
     "$here/forks.c" -o "$out/forks"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/locks.c" -o "$out/locks"
+# Parent and exec child share the host address space. Give the child
+# a distinct fixed link address while the parent remains mapped.
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror \
+    -Wl,--image-base=0x20000000000 -Wl,-z,max-page-size=16384 \
+    "$here/locks.c" -o "$out/locks-child"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/creds.c" -o "$out/creds"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
@@ -57,4 +62,4 @@ mkdir -p "$out"
     "$here/exec.c" -o "$out/exec"
 "$cc" --target=aarch64-linux-android35 -O2 -Wall -Werror -Wl,-z,max-page-size=16384 \
     "$here/binderndk.c" -o "$out/binderndk"
-echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/threads $out/pthreads $out/forks $out/locks $out/creds $out/events $out/memory $out/faults $out/efault $out/uffd $out/sysregs $out/dynamic $out/exec $out/binderndk"
+echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/signals $out/binder $out/threads $out/pthreads $out/forks $out/locks $out/locks-child $out/creds $out/events $out/memory $out/faults $out/efault $out/uffd $out/sysregs $out/dynamic $out/exec $out/binderndk"
