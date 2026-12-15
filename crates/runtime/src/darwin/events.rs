@@ -4,8 +4,8 @@
 //! guest's descriptor table. `epoll` watches these objects and binder
 //! device files; a host descriptor cannot be watched yet (`EPERM`). Blocking
 //! calls wait on the runtime's wait queues, which the futex relay ends for
-//! a signal, an `execve` or a fork. `ppoll` takes both runtime objects and
-//! host descriptors.
+//! a signal, an `execve` or a fork. `ppoll` and `pselect6` take both
+//! runtime objects and host descriptors.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
