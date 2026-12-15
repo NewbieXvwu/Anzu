@@ -193,6 +193,13 @@ int main(void) {
           syscall(SYS_epoll_pwait, ep_one, out_ev, 1, 0, NULL, 8) == 1 &&
               out_ev[0].data.u64 == 0x111 &&
               syscall(SYS_epoll_pwait, ep_one, out_ev, 1, 0, NULL, 8) == 0);
+    // The delivered ONESHOT event is disarmed until MOD re-arms it.
+    struct epoll_event ev_rearm = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 0x112};
+    check("epoll_pwait ONESHOT MOD rearm",
+          epoll_ctl(ep_one, EPOLL_CTL_MOD, efd_one, &ev_rearm) == 0 &&
+              syscall(SYS_epoll_pwait, ep_one, out_ev, 1, 0, NULL, 8) == 1 &&
+              out_ev[0].data.u64 == 0x112 &&
+              syscall(SYS_epoll_pwait, ep_one, out_ev, 1, 0, NULL, 8) == 0);
     close(ep_one);
     close(efd_one);
 
@@ -213,6 +220,12 @@ int main(void) {
           syscall(SYS_epoll_pwait, ep_et, out_ev, 1, 0, NULL, 8) == 1 &&
               out_ev[0].data.u64 == 0x222 &&
               syscall(SYS_epoll_pwait, ep_et, out_ev, 1, 0, NULL, 8) == 0);
+    // A write after delivery is a new edge.
+    uint64_t two = 2;
+    check("epoll_pwait ET new edge",
+          write(efd_et, &two, sizeof two) == sizeof two &&
+              syscall(SYS_epoll_pwait, ep_et, out_ev, 1, 0, NULL, 8) == 1 &&
+              out_ev[0].data.u64 == 0x222);
     close(ep_et);
     close(efd_et);
 
@@ -345,6 +358,109 @@ int main(void) {
     pthread_join(pt, NULL);
     check("nanosleep interrupted bad rem",
           ns_bad == -1 && ns_bad_err == EFAULT && sleep_sig_seen == 1);
+
+    // Clock ids other than REALTIME/MONOTONIC/BOOTTIME follow the kernel's
+    // clock_nanosleep validation order: unknown clocks are EINVAL, clocks with
+    // no sleep callback are EOPNOTSUPP, both before req is read.
+    struct timespec tiny = {0, 1000000};
+    check("clock_nanosleep bad clock",
+          syscall(SYS_clock_nanosleep, 42, 0, &tiny, NULL) == -1 && errno == EINVAL);
+    check("clock_nanosleep bad clock bad req",
+          syscall(SYS_clock_nanosleep, 42, 0, bad, NULL) == -1 && errno == EINVAL);
+    check("clock_nanosleep thread cpu unsupported",
+          syscall(SYS_clock_nanosleep, CLOCK_THREAD_CPUTIME_ID, 0, &tiny, NULL) == -1 &&
+              errno == EOPNOTSUPP);
+    check("clock_nanosleep unsupported clock bad req",
+          syscall(SYS_clock_nanosleep, CLOCK_THREAD_CPUTIME_ID, 0, bad, NULL) == -1 &&
+              errno == EOPNOTSUPP);
+    check("clock_nanosleep raw and coarse clocks unsupported",
+          syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC_RAW, 0, bad, NULL) == -1 &&
+              errno == EOPNOTSUPP &&
+              syscall(SYS_clock_nanosleep, CLOCK_REALTIME_COARSE, 0, &tiny, NULL) == -1 &&
+              errno == EOPNOTSUPP &&
+              syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC_COARSE, 0, &tiny, NULL) == -1 &&
+              errno == EOPNOTSUPP);
+    // BOOTTIME and the alarm clocks are wall-clock timers; a bad req is EFAULT.
+    check("clock_nanosleep boottime bad req",
+          FAULT(syscall(SYS_clock_nanosleep, CLOCK_BOOTTIME, 0, bad, NULL)));
+    check("clock_nanosleep alarm clock bad req",
+          FAULT(syscall(SYS_clock_nanosleep, CLOCK_REALTIME_ALARM, 0, bad, NULL)));
+    check("clock_nanosleep boottime alarm bad req",
+          FAULT(syscall(SYS_clock_nanosleep, CLOCK_BOOTTIME_ALARM, 0, bad, NULL)));
+
+    // The alarm clocks sleep on Linux when the caller holds CAP_WAKE_ALARM and
+    // return EPERM without it; both outcomes are valid here.
+    errno = 0;
+    long cn_alarm = syscall(SYS_clock_nanosleep, CLOCK_REALTIME_ALARM, 0, &tiny, NULL);
+    int cn_alarm_err = errno;
+    check("clock_nanosleep alarm relative",
+          cn_alarm == 0 || (cn_alarm == -1 && cn_alarm_err == EPERM));
+    errno = 0;
+    long cn_boot_alarm = syscall(SYS_clock_nanosleep, CLOCK_BOOTTIME_ALARM, 0, &tiny, NULL);
+    int cn_boot_alarm_err = errno;
+    check("clock_nanosleep boottime alarm relative",
+          cn_boot_alarm == 0 || (cn_boot_alarm == -1 && cn_boot_alarm_err == EPERM));
+
+    // Range checks happen after req is copied; a completed sleep never writes rem.
+    struct timespec neg_ts = {-1, -1};
+    struct timespec big_ns = {0, 1000000000};
+    check("nanosleep negative req",
+          syscall(SYS_nanosleep, &neg_ts, NULL) == -1 && errno == EINVAL);
+    check("nanosleep nsec out of range",
+          syscall(SYS_nanosleep, &big_ns, NULL) == -1 && errno == EINVAL);
+    check("nanosleep completed bad rem",
+          syscall(SYS_nanosleep, &tiny, bad) == 0);
+    check("clock_nanosleep completed bad rem",
+          syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &tiny, bad) == 0);
+    struct timespec sentinel = {123, 456};
+    check("nanosleep completed leaves rem",
+          syscall(SYS_nanosleep, &tiny, &sentinel) == 0 &&
+              sentinel.tv_sec == 123 && sentinel.tv_nsec == 456);
+
+    // An interrupted relative sleep writes the remaining time; an interrupted
+    // absolute sleep ignores rem (EINTR even when it is bad).
+    struct timespec rem = {-7, -7};
+    sleep_sig_seen = 0;
+    if (pthread_create(&pt, NULL, signal_main_worker, NULL) != 0) return 2;
+    long ns_rem = syscall(SYS_nanosleep, &long_ts, &rem);
+    int ns_rem_err = errno;
+    pthread_join(pt, NULL);
+    check("nanosleep interrupted rem",
+          ns_rem == -1 && ns_rem_err == EINTR && sleep_sig_seen == 1 &&
+              rem.tv_sec >= 0 && rem.tv_sec < 2 && rem.tv_nsec >= 0 &&
+              rem.tv_nsec < 1000000000 && (rem.tv_sec != 0 || rem.tv_nsec > 0));
+
+    struct timespec abs_future = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &abs_future)) return 2;
+    abs_future.tv_sec += 2;
+    sleep_sig_seen = 0;
+    if (pthread_create(&pt, NULL, signal_main_worker, NULL) != 0) return 2;
+    long cn_abs = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME,
+                          &abs_future, bad);
+    int cn_abs_err = errno;
+    pthread_join(pt, NULL);
+    check("clock_nanosleep absolute interrupted bad rem",
+          cn_abs == -1 && cn_abs_err == EINTR && sleep_sig_seen == 1);
+
+    struct timespec abs_past = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &abs_past)) return 2;
+    abs_past.tv_sec -= 1;
+    check("clock_nanosleep absolute completed bad rem",
+          syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME,
+                  &abs_past, bad) == 0);
+
+    // An interrupted relative clock_nanosleep on BOOTTIME writes rem too.
+    struct timespec boot_rem = {-7, -7};
+    sleep_sig_seen = 0;
+    if (pthread_create(&pt, NULL, signal_main_worker, NULL) != 0) return 2;
+    long cn_boot = syscall(SYS_clock_nanosleep, CLOCK_BOOTTIME, 0, &long_ts, &boot_rem);
+    int cn_boot_err = errno;
+    pthread_join(pt, NULL);
+    check("clock_nanosleep boottime interrupted rem",
+          cn_boot == -1 && cn_boot_err == EINTR && sleep_sig_seen == 1 &&
+              boot_rem.tv_sec >= 0 && boot_rem.tv_sec < 2 && boot_rem.tv_nsec >= 0 &&
+              boot_rem.tv_nsec < 1000000000 &&
+              (boot_rem.tv_sec != 0 || boot_rem.tv_nsec > 0));
 
     close(ep);
     close(efd);

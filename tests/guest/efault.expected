@@ -44,9 +44,11 @@ epoll_pwait retry: ok
 epoll_pwait ONESHOT bad events: ok
 epoll_pwait ONESHOT read-only events: ok
 epoll_pwait ONESHOT retry without MOD: ok
+epoll_pwait ONESHOT MOD rearm: ok
 epoll_pwait ET bad events: ok
 epoll_pwait ET read-only events: ok
 epoll_pwait ET retry without re-trigger: ok
+epoll_pwait ET new edge: ok
 epoll_pwait two-event split buffer: ok
 ppoll bad fds: ok
 ppoll bad timeout: ok
@@ -68,3 +70,22 @@ clock_nanosleep split req: ok
 clock_nanosleep interrupted bad rem: ok
 clock_nanosleep interrupted read-only rem: ok
 nanosleep interrupted bad rem: ok
+clock_nanosleep bad clock: ok
+clock_nanosleep bad clock bad req: ok
+clock_nanosleep thread cpu unsupported: ok
+clock_nanosleep unsupported clock bad req: ok
+clock_nanosleep raw and coarse clocks unsupported: ok
+clock_nanosleep boottime bad req: ok
+clock_nanosleep alarm clock bad req: ok
+clock_nanosleep boottime alarm bad req: ok
+clock_nanosleep alarm relative: ok
+clock_nanosleep boottime alarm relative: ok
+nanosleep negative req: ok
+nanosleep nsec out of range: ok
+nanosleep completed bad rem: ok
+clock_nanosleep completed bad rem: ok
+nanosleep completed leaves rem: ok
+nanosleep interrupted rem: ok
+clock_nanosleep absolute interrupted bad rem: ok
+clock_nanosleep absolute completed bad rem: ok
+clock_nanosleep boottime interrupted rem: ok
