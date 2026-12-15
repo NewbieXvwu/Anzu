@@ -50,6 +50,7 @@ TYPES = """
     ashmem_pin sched_attr sched_param rlimit rlimit64
     sockaddr_in sockaddr_in6 sockaddr_nl nlmsghdr nlmsgerr nlattr ifinfomsg ifaddrmsg
     rtmsg rtattr ifa_cacheinfo termios termios2 winsize mount_attr net_device_flags
+    fsconfig_command
 """.split()
 
 VARS = """
@@ -65,7 +66,8 @@ VARS = """
     NETLINK_.* NLM_F_.* NLMSG_.* NLA_.* RTM_.* RTA_.* RTN_.* RTPROT_.* RT_SCOPE_.* RTNLGRP_.*
     IFLA_.* IFA_.* IFA_F_.* IFF_.* IFNAMSIZ ARPHRD_.*
     P_(ALL|PID|PGID|PIDFD) W(NOHANG|UNTRACED|STOPPED|EXITED|CONTINUED|NOWAIT|NOTHREAD|ALL|CLONE)
-    MS_.* MNT_.* MOUNT_ATTR_.* MOVE_MOUNT_.* OPEN_TREE_.* FSMOUNT_.* FSOPEN_.*
+    MS_.* MNT_.* UMOUNT_NOFOLLOW MOUNT_ATTR_.* MOVE_MOUNT_.* OPEN_TREE_.* FSMOUNT_.* FSOPEN_.*
+    AT_(RECURSIVE|EMPTY_PATH|NO_AUTOMOUNT|SYMLINK_NOFOLLOW)
     (TMPFS|PROC_SUPER|SYSFS|CGROUP_SUPER|CGROUP2_SUPER|EXT4_SUPER|EROFS_SUPER|DEVPTS_SUPER|SELINUX|BINDERFS_SUPER|FUSE_SUPER|TRACEFS|DEBUGFS|BPF_FS|OVERLAYFS_SUPER)_MAGIC(_V1)?
     TC[A-Z0-9_]+ TIOC[A-Z0-9_]+ FIO[A-Z0-9_]+ NCCS
 """.split()
@@ -111,6 +113,7 @@ WRAPPER = """
 #include <asm/termbits.h>
 #include <asm/ioctls.h>
 #include <asm/termios.h>
+#include <sys/mount.h>
 
 // bionic renames the kernel type to distinguish it from libc's sigaction.
 typedef struct __kernel_sigaction sigaction;
