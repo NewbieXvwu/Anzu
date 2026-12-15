@@ -520,6 +520,13 @@ fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize, i64> {
             }
         }
     }
+    if objects.is_empty() && hosts.is_empty() && bad == 0 {
+        // Nothing to watch: a sleep that a signal ends.
+        return match signal::wait_for_signal(timeout) {
+            Some(_) => Err(EINTR),
+            None => Ok(0),
+        };
+    }
     let ep = if objects.is_empty() {
         None
     } else {
