@@ -10,6 +10,7 @@ Tested with libclang 19.1.7 and the repository's rustfmt. No NDK is needed.
 
 import argparse
 import difflib
+import http.client
 import io
 import os
 import random
@@ -193,12 +194,16 @@ def download_with_retry(url, tries=5, base_delay=5.0):
     for attempt in range(tries):
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
-                return response.read()
+                data = response.read()
+                size = getattr(response, "headers", {}).get("Content-Length")
+                if size is not None and size.isdecimal() and len(data) < int(size):
+                    raise http.client.IncompleteRead(data, int(size) - len(data))
+                return data
         except urllib.error.HTTPError as err:
             if not (err.code == 429 or err.code >= 500):
                 raise
             last_err = err
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+        except (OSError, http.client.IncompleteRead) as err:
             last_err = err
         if attempt == tries - 1:
             raise TransientFetchError(f"failed to fetch {url}: {last_err}") from last_err

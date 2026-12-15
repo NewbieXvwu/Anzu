@@ -25,6 +25,7 @@ fsck.erofs (erofs-utils). Runs on Linux and macOS (brew install e2fsprogs).
 import argparse
 import collections
 import hashlib
+import http.client
 import io
 import os
 import shutil
@@ -306,24 +307,31 @@ class RemoteFile(io.RawIOBase):
         self.size = int(total)
 
     def _get(self, first, last):
-        for _ in range(4):
+        expected = f"bytes {first}-{last}"
+        for attempt in range(4):
             if self.url is None or time.monotonic() - self.url_time > self.URL_LIFETIME:
                 self.url, self.url_time = ci_url(*self.where), time.monotonic()
             req = urllib.request.Request(self.url, headers={"Range": f"bytes={first}-{last}"})
             try:
                 with urllib.request.urlopen(req, timeout=120) as r:
                     data = r.read()
-                    total = r.headers["Content-Range"].rsplit("/", 1)[1]
+                    span, _, total = (r.headers.get("Content-Range") or "").partition("/")
             except urllib.error.HTTPError as e:
                 if e.code in (400, 403):  # expired; sign again
                     self.url = None
                     continue
                 raise
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+                pass
+            else:
+                # A short block could otherwise stop readinto from making
+                # progress. Only publish a complete reply for this exact range.
+                if (len(data) == last - first + 1 and span == expected
+                        and total.isdecimal() and int(total) > last):
+                    self.fetched += len(data)
+                    return data, total
+            if attempt < 3:
                 time.sleep(2)
-                continue
-            self.fetched += len(data)
-            return data, total
         raise SystemExit(f"{self.where[2]}: range {first}-{last} failed")
 
     def readable(self):
