@@ -1,0 +1,5 @@
+A kill by pid, leader blocked, worker ready: ok
+B both blocked, then worker unblocks: ok
+C tgkill to the leader reaches it, not the worker: ok
+D SIGCHLD, both blocked, then worker unblocks: ok
+E SIGCHLD, leader blocked, worker ready: ok

@@ -19,8 +19,8 @@ forks the host process.
 
 | Guest | Host |
 | --- | --- |
-| process | a `Process` in the runtime: pid, parent, credentials, working directory, descriptor table, signal actions, its mappings, its binder processes |
-| thread | a host thread running a `Task`: tid, signal mask and pending signals, alternate stack, thread pointer, whether it is in runtime code |
+| process | a `Process` in the runtime: pid, parent, credentials, working directory, descriptor table, signal actions and process-directed pending signals, its mappings, its binder processes |
+| thread | a host thread running a `Task`: tid, signal mask and thread-directed pending signals, alternate stack, thread pointer, whether it is in runtime code |
 | pid and tid | numbers the runtime hands out |
 | memory | one address space; each `Process` owns the ranges it mapped, and they go when it exits |
 
@@ -85,7 +85,10 @@ threads before `execve` (`EAGAIN`).
 Children are reported through the runtime: `wait4` reads their status,
 `SIGCHLD` carries it, and `getpid`, `getppid`, `kill`, `tkill` and `tgkill`
 use runtime pids, queueing signals for a guest process instead of using the
-host's. Stop signals do nothing, since there is no job control. Once a
+host's. `kill` and `SIGCHLD` are process-directed: the signal waits in the
+`Process` until a thread that does not block it takes it, and the first such
+thread, the leader first, is woken. `tkill` and `tgkill` target one thread.
+Stop signals do nothing, since there is no job control. Once a
 second process exists, every host signal goes to the runtime's handler,
 which applies the action of the process it arrives in; a default action that
 ends a later process ends only that process.

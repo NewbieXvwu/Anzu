@@ -639,10 +639,17 @@ fn send(nr: u32, a: [u64; 6]) -> i64 {
         && let Some(p) = super::task::find_process(pid)
         && !(p.is_first() && me.is_first())
     {
+        // A process-directed signal waits for the process until a thread
+        // that does not block it takes it, as kill(2) and signal(7) say;
+        // Darwin would deliver it to the leader's host thread instead.
+        if sig == 0 || STOPS.contains(&sig) {
+            return p.with_thread(|_| ()).map_or(-ESRCH, |()| 0);
+        }
         if strace() {
             eprintln!("anzu: {}signal {sig} for process {pid}", who());
         }
-        return p.with_thread(queue).map_or(-ESRCH, |()| 0);
+        super::signal::queue_process(&p, sig, info);
+        return 0;
     }
     // SAFETY: plain signal calls.
     unsafe {

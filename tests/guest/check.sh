@@ -21,3 +21,14 @@ printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --uid 0 
     "$anzu" "$here/root" > "$runner"
 chmod +x "$runner"
 GUEST_TESTS=${GUEST_TESTS:-$tests} "$here/run.sh" "$dir" "$runner"
+# procsig signals a later process by process id, and that process execs its
+# own image, so it needs a translated tree: execve needs one.
+procsig=$(mktemp -d)
+trap 'rm -f "$runner"; rm -rf "$procsig"' EXIT
+mkdir -p "$procsig/root"
+cp "$dir/procsig" "$dir/procsig-child" "$procsig/root/"
+"$anzu" translate "$@" --tree "$procsig/root" -o "$procsig/tree"
+find "$procsig/tree/image" -name '*.anzu' -exec codesign -s - -f {} +
+printf '#!/bin/sh\np=$1; shift; n=$(basename "$p"); ANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" --uid 0 "/$n" "$@"\n' \
+    "$anzu" "$procsig/root" "$procsig/tree" > "$runner"
+GUEST_TESTS="procsig:0" "$here/run.sh" "$dir" "$runner"
