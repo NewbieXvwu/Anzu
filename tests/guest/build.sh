@@ -33,6 +33,8 @@ mkdir -p "$out"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/pthreads.c" -o "$out/pthreads"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/last_thread.c" -o "$out/last_thread"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/forks.c" -o "$out/forks"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/creds.c" -o "$out/creds"
