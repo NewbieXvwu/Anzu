@@ -1,0 +1,4 @@
+private anonymous range: ok
+shared anonymous range: ok
+private file range: ok
+shared file range retains backing: ok

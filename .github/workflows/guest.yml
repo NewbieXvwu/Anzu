@@ -55,6 +55,7 @@ jobs:
             target/guest/threads
             target/guest/pthreads
             target/guest/forks
+            target/guest/forkmem
             target/guest/creds
             target/guest/events
             target/guest/memory

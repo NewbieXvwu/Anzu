@@ -104,8 +104,8 @@ unsafe extern "C" {
 
 /// Address ranges, as start and end.
 type Ranges = Vec<(u64, u64)>;
-/// A copied region: its start, its length and where the copy is.
-type Copy = (u64, u64, u64);
+/// A saved mapping (private copy or shared alias): its start, its length and where the copy is.
+type Saved = (u64, u64, u64);
 
 /// A fork child's hold on its parent's thread: what puts the parent back.
 pub(super) struct Borrow {
@@ -116,8 +116,8 @@ pub(super) struct Borrow {
     parent_task: usize,
     /// The parent's mappings when it forked.
     inherited: Maps,
-    /// Copies of the parent's private regions.
-    copies: Vec<Copy>,
+    /// Private copies and shared aliases of the parent's mappings.
+    copies: Vec<Saved>,
     /// Inaccessible private regions the kernel would not copy; they come
     /// back as fresh inaccessible memory.
     fresh: Ranges,
@@ -196,7 +196,7 @@ pub(super) fn fork(frame: &Frame, flags: u64, a: [u64; 6]) -> i64 {
     // comes back here through anzu_fork_resume with its stack as it was.
     let r = unsafe { anzu_fork_save(&raw mut (*b).buf, child_starts, b.cast()) };
     signal::restore_mask(&mask);
-    if flags & CLONE_PARENT_SETTID != 0 {
+    if r > 0 && flags & CLONE_PARENT_SETTID != 0 {
         // SAFETY: a guest pointer the caller passed for this flag.
         unsafe { *(a[2] as *mut i32) = r as i32 };
     }
@@ -214,7 +214,17 @@ extern "C" fn child_starts(b: *mut libc::c_void) -> ! {
     b.frames = unsafe { std::slice::from_raw_parts(sp as *const u8, (b.frames_top - sp) as usize) }
         .to_vec();
     if !b.shares_memory {
-        (b.copies, b.fresh) = copy_private(&b.inherited);
+        let Some(saved) = save_mappings(&b.inherited) else {
+            // No task or mapping has been replaced yet.
+            if b.stopped {
+                task::resume_others(&b.parent);
+            }
+            let buf = b.buf;
+            drop(b);
+            // SAFETY: the original frames and task are still in place.
+            unsafe { anzu_fork_resume(&buf, -EAGAIN) }
+        };
+        (b.copies, b.fresh) = saved;
         // Registrations do not follow a fork: the parent's missing pages
         // are ordinary memory to the child.
         let host = super::uffd::Host(&b.parent);
@@ -250,19 +260,20 @@ extern "C" fn child_starts(b: *mut libc::c_void) -> ! {
     signal::resume(ctx, tp)
 }
 
-/// Copy-on-write copies of the private regions of `m` that hold no code,
-/// and the inaccessible ones the kernel would not copy.
-fn copy_private(m: &Maps) -> (Vec<Copy>, Ranges) {
+/// fork(2), mmap(2): preserve both the contents and the backing object.
+/// A child may MAP_FIXED over a shared mapping. Keep an alias so earlier
+/// writes survive even if the child no longer maps the original object.
+fn save_mappings(m: &Maps) -> Option<(Vec<Saved>, Ranges)> {
     let mut copies = Vec::new();
     let mut fresh = Vec::new();
     for (start, r) in m.iter() {
-        if r.shared || r.prot & PROT_EXEC != 0 {
+        if !r.shared && r.prot & PROT_EXEC != 0 {
             continue;
         }
         let len = r.end - start;
         let mut at = 0;
         let (mut cur, mut max) = (0, 0);
-        // SAFETY: copies a guest range to a new place the kernel picks.
+        // SAFETY: remaps a guest range to a new place the kernel picks.
         let kr = unsafe {
             mach2::vm::mach_vm_remap(
                 mach_task_self(),
@@ -272,7 +283,7 @@ fn copy_private(m: &Maps) -> (Vec<Copy>, Ranges) {
                 VM_FLAGS_ANYWHERE,
                 mach_task_self(),
                 start,
-                1,
+                (!r.shared).into(),
                 &mut cur,
                 &mut max,
                 mach2::vm_inherit::VM_INHERIT_NONE,
@@ -280,13 +291,17 @@ fn copy_private(m: &Maps) -> (Vec<Copy>, Ranges) {
         };
         if kr == 0 {
             copies.push((start, len, at));
-        } else if r.prot == 0 {
+        } else if !r.shared && r.prot == 0 {
             fresh.push((start, len));
         } else {
-            eprintln!("anzu: fork: copying {start:#x}+{len:#x} failed (kern_return {kr})");
+            for (_, size, saved) in copies {
+                // SAFETY: only the temporary mappings made above.
+                unsafe { mach2::vm::mach_vm_deallocate(mach_task_self(), saved, size) };
+            }
+            return None;
         }
     }
-    (copies, fresh)
+    Some((copies, fresh))
 }
 
 /// The parts of `start..end` inside regions of `m`, and the parts outside.
