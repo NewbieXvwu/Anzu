@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef MREMAP_DONTUNMAP
@@ -37,6 +38,32 @@ static int holds(const char *p, int value) {
     for (int i = 0; i < P; i++)
         if (p[i] != value) return 0;
     return 1;
+}
+
+// ART discards unused pages below the active stack after installing
+// a guard. Run the syscall with 2 KiB between the range and guest SP.
+// No C code or stack access in the temporary-stack window.
+static long trim(char *base, long nr, long arg) {
+    register long x0 __asm__("x0") = (long)base;
+    register long x1 __asm__("x1") = 4 * P;
+    register long x2 __asm__("x2") = arg;
+    register long x8 __asm__("x8") = nr;
+    __asm__ volatile("mov x19, sp\n mov sp, %4\n svc #0\n mov sp, x19"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x8), "r"(base + 4 * P + 2048)
+                     : "x19", "memory");
+    return x0;
+}
+
+static void trim_stack(void) {
+    char *p = map(5, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    if (!p) { check("stack mapping", 0); return; }
+    fill(p, 5);
+    check("discard below SP", trim(p, SYS_madvise, MADV_DONTNEED) == 0 &&
+          holds(p, 0) && holds(p + 3 * P, 0) && p[4 * P + 2048] == 5);
+    check("protect below SP", trim(p, SYS_mprotect, PROT_NONE) == 0 &&
+          p[4 * P + 2048] == 5);
+    munmap(p, 5 * P);
 }
 
 static void dontneed(void) {
@@ -116,6 +143,7 @@ static void dontunmap(void) {
 }
 
 int main(void) {
+    trim_stack();
     dontneed();
     dontunmap();
     printf("%d failures\n", failures);
