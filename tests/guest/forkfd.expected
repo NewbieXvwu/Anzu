@@ -12,6 +12,9 @@ close_range CLOSE_RANGE_CLOEXEC: ok
 close_range closes open fds with gaps: ok
 close_range ~0U with CLOSE_RANGE_UNSHARE: ok
 close_range CLOSE_RANGE_UNSHARE across fork: ok
+setup descriptors for per-thread close_range: ok
+close_range CLOSE_RANGE_UNSHARE is per-thread: ok
+close_range CLOSE_RANGE_UNSHARE with CLOEXEC stays on the caller's table: ok
 epoll setup: ok
 child writes eventfd and keeps shared epoll entry alive after child close: ok
 parent sees child event through shared epoll: ok

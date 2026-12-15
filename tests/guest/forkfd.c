@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -43,6 +44,14 @@ static void check(const char *what, int ok) {
 static void pause_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+}
+
+// Descriptor checks: open without FD_CLOEXEC, open with it, or EBADF.
+static int fd_open(int fd) { return fcntl(fd, F_GETFD) == 0; }
+static int fd_cloexec(int fd) { return fcntl(fd, F_GETFD) == FD_CLOEXEC; }
+static int fd_closed(int fd) {
+    errno = 0;
+    return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
 }
 
 static int run_fork_wait(int (*child_fn)(void)) {
@@ -128,6 +137,68 @@ static int child_timerfd(void) {
 
 static int child_noop(void) { return 0; }
 
+// Threads share a descriptor table until one unshares it with
+// CLOSE_RANGE_UNSHARE: the sibling keeps the old table, the unsharing
+// thread's new threads share its table (CLONE_FILES), and a child it forks
+// copies its table (Linux fs/file.c unshare_fd(), kernel/fork.c copy_files()).
+static atomic_int g_threads_go;
+
+static int child_unshare_table(void) {
+    return fd_closed(56) && fd_open(57) && fd_open(58) && fd_open(59) ? 0 : 1;
+}
+
+static atomic_int g_unshare_done, g_unshare_a_ok, g_unshare_b_ok;
+
+static void *thread_unshare_a(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_threads_go)) pause_ms(1);
+    int ok = syscall(SYS_close_range, 56U, 56U, CLOSE_RANGE_UNSHARE) == 0 &&
+             fd_closed(56) && fd_open(57) && fd_open(58) && fd_open(59) &&
+             run_fork_wait(child_unshare_table);
+    atomic_store(&g_unshare_a_ok, ok);
+    atomic_store(&g_unshare_done, 1);
+    return NULL;
+}
+
+static void *thread_unshare_b(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_threads_go)) pause_ms(1);
+    while (!atomic_load(&g_unshare_done)) pause_ms(1);
+    atomic_store(&g_unshare_b_ok, fd_open(56) && fd_open(57) && fd_open(58) && fd_open(59));
+    return NULL;
+}
+
+static atomic_int g_cloexec_done, g_cloexec_a_ok, g_cloexec_b_ok, g_cloexec_c_ok;
+
+static void *thread_cloexec_c(void *arg) {
+    (void)arg;
+    atomic_store(&g_cloexec_c_ok,
+                 fd_closed(56) && fd_open(57) && fd_cloexec(58) && fd_cloexec(59));
+    return NULL;
+}
+
+static void *thread_cloexec_a(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_threads_go)) pause_ms(1);
+    int ok = syscall(SYS_close_range, 56U, 56U, CLOSE_RANGE_UNSHARE) == 0 &&
+             syscall(SYS_close_range, 58U, 59U, CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) == 0 &&
+             fd_closed(56) && fd_open(57) && fd_cloexec(58) && fd_cloexec(59);
+    pthread_t c;
+    int created = pthread_create(&c, NULL, thread_cloexec_c, NULL) == 0;
+    if (created) pthread_join(c, NULL);
+    atomic_store(&g_cloexec_a_ok, ok && created && atomic_load(&g_cloexec_c_ok));
+    atomic_store(&g_cloexec_done, 1);
+    return NULL;
+}
+
+static void *thread_cloexec_b(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_threads_go)) pause_ms(1);
+    while (!atomic_load(&g_cloexec_done)) pause_ms(1);
+    atomic_store(&g_cloexec_b_ok, fd_open(56) && fd_open(57) && fd_open(58) && fd_open(59));
+    return NULL;
+}
+
 static void test_main(void) {
     char buf[16] = {0};
 
@@ -187,6 +258,53 @@ static void test_main(void) {
               fcntl(55, F_GETFD) == 0);
     close(55);
 
+    // 2b. CLOSE_RANGE_UNSHARE isolates the calling thread's table: threads
+    // that shared it keep their descriptors, a new thread of the caller
+    // shares the unshared table, and a fork child copies it.
+    base = open("/dev/null", O_RDONLY);
+    int fd56 = dup3(base, 56, 0), fd57 = dup3(base, 57, 0);
+    int fd58 = dup3(base, 58, 0), fd59 = dup3(base, 59, 0);
+    close(base);
+    check("setup descriptors for per-thread close_range",
+          fd56 == 56 && fd57 == 57 && fd58 == 58 && fd59 == 59 &&
+              fd_open(56) && fd_open(57) && fd_open(58) && fd_open(59));
+
+    pthread_t a, b;
+    atomic_store(&g_threads_go, 0);
+    atomic_store(&g_unshare_done, 0);
+    atomic_store(&g_unshare_a_ok, 0);
+    atomic_store(&g_unshare_b_ok, 0);
+    int started = pthread_create(&a, NULL, thread_unshare_a, NULL) == 0 &&
+                  pthread_create(&b, NULL, thread_unshare_b, NULL) == 0;
+    atomic_store(&g_threads_go, 1);
+    if (started) {
+        pthread_join(a, NULL);
+        pthread_join(b, NULL);
+    }
+    check("close_range CLOSE_RANGE_UNSHARE is per-thread",
+          started && atomic_load(&g_unshare_a_ok) && atomic_load(&g_unshare_b_ok) &&
+              fd_open(56) && fd_open(57) && fd_open(58) && fd_open(59));
+
+    atomic_store(&g_threads_go, 0);
+    atomic_store(&g_cloexec_done, 0);
+    atomic_store(&g_cloexec_a_ok, 0);
+    atomic_store(&g_cloexec_b_ok, 0);
+    atomic_store(&g_cloexec_c_ok, 0);
+    started = pthread_create(&a, NULL, thread_cloexec_a, NULL) == 0 &&
+              pthread_create(&b, NULL, thread_cloexec_b, NULL) == 0;
+    atomic_store(&g_threads_go, 1);
+    if (started) {
+        pthread_join(a, NULL);
+        pthread_join(b, NULL);
+    }
+    check("close_range CLOSE_RANGE_UNSHARE with CLOEXEC stays on the caller's table",
+          started && atomic_load(&g_cloexec_a_ok) && atomic_load(&g_cloexec_b_ok) &&
+              fd_open(56) && fd_open(57) && fd_open(58) && fd_open(59));
+    close(56);
+    close(57);
+    close(58);
+    close(59);
+
     // 3. epoll across fork: shared instance, shared open file descriptions.
     g_ep = epoll_create1(EPOLL_CLOEXEC);
     g_ev = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -220,15 +338,17 @@ static void test_main(void) {
 
     g_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     struct itimerspec its = {{0, 0}, {0, 20 * 1000000L}};
-    struct itimerspec cur = {0};
     check("timerfd armed", g_tfd >= 0 && timerfd_settime(g_tfd, 0, &its, NULL) == 0);
     int child_tfd_ok = run_fork_wait(child_timerfd);
-    int armed_ok = timerfd_gettime(g_tfd, &cur) == 0 &&
-                   (cur.it_value.tv_sec > 0 || cur.it_value.tv_nsec > 0);
-    pause_ms(45);
+    // The child's 30 ms rearm may expire before the parent resumes, so wait
+    // for the timerfd to become readable (it is already readable then)
+    // instead of requiring it to still be armed.
+    struct pollfd pfd = {.fd = g_tfd, .events = POLLIN};
+    int ready = g_tfd >= 0 ? poll(&pfd, 1, 1000) : -1;
     uint64_t exp = 0;
     check("timerfd timer shared across fork",
-          child_tfd_ok && armed_ok && read(g_tfd, &exp, 8) == 8 && exp >= 1);
+          child_tfd_ok && ready == 1 && (pfd.revents & POLLIN) != 0 &&
+              read(g_tfd, &exp, 8) == 8 && exp >= 1);
     close(g_tfd);
 
     // 5. CLONE_CHILD_CLEARTID across fork (set_robust_list is in robust.c,
@@ -274,7 +394,10 @@ static int run_exec(char *self) {
     if (fd30 != 30 || fd_oclo < 0 || fd32 != 32 || fd33 != 33 || fd34 != 34 || fd35 != 35)
         return 1;
     if (syscall(SYS_close_range, 34U, 34U, CLOSE_RANGE_CLOEXEC) != 0) return 1;
-    if (syscall(SYS_close_range, 35U, 35U, 0U) != 0) return 1;
+    // Unshare first, then close 35 only in this thread's private table:
+    // execve must act on that table, so 35 is closed and 34 (CLOEXEC in
+    // both tables) is closed too.
+    if (syscall(SYS_close_range, 35U, 35U, CLOSE_RANGE_UNSHARE) != 0) return 1;
 
     uintptr_t probe = 0x10010000000ULL;
     void *p = MAP_FAILED;
