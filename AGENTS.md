@@ -5,7 +5,7 @@ precedence.
 
 Anzu runs unmodified Android on stock iOS: a Rust runtime provides the Linux
 system-call interface, Android's native code is translated ahead of time into
-signed Mach-O, and ART runs natively. Read before changing anything:
+signed Mach-O, ART included. Read before changing anything:
 
 - [README.md](README.md) for the goal and status;
 - [docs/architecture.md](docs/architecture.md) for layers and contracts;
@@ -166,6 +166,8 @@ Before marking a pull request ready, its author reviews it as a reviewer
 would, and puts the result in the pull request body under `Self-review`.
 
 - Each acceptance item in the issue is checked off against the diff.
+- The issue's `Test plan` is met. The author may add tests or adjust the
+  plan, and names each departure from it with the reason.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and every
   test that runs on Linux pass locally.
 - A new guest test is wired into all four places: `tests/guest/build.sh`, the
@@ -181,7 +183,9 @@ would, and puts the result in the pull request body under `Self-review`.
   ticked, in both languages.
 
 New agent-ready issues use the "Agent task" issue template, in English with the
-Chinese translation below.
+Chinese translation below. Every new issue, whoever opens it, fills in its
+`Test plan`: which tests, the cases they cover at least, the CI lists they
+join and the Linux behaviour they follow.
 
 ## Unattended loop
 
@@ -189,7 +193,7 @@ An agent that works through issues on its own, one after another, runs this
 loop in a lane the owner gives it.
 
 - **Lanes.** Each agent-ready issue carries one lane label (`lane:cpu`,
-  `lane:runtime`, `lane:services`, `lane:astra`). An agent takes issues with
+  `lane:runtime`, `lane:services`, `lane:gpu`, `lane:astra`). An agent takes issues with
   its own lane's label. If its lane has nothing it can take, it may take an
   unclaimed issue from another lane, except `lane:astra`.
 - **Hardest tasks.** `lane:astra` holds the hardest conformance and
