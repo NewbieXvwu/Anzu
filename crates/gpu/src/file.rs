@@ -23,8 +23,8 @@
 //!   `virtio_gpu_resource_info_ioctl`, `virtio_gpu_map_ioctl`,
 //!   `virtio_gpu_transfer_to_host_ioctl`, `virtio_gpu_transfer_from_host_ioctl`
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use anzu_abi::drm::{
     DRM_CAP_ADDFB2_MODIFIERS, DRM_CAP_ASYNC_PAGE_FLIP, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP,
@@ -238,7 +238,6 @@ impl<B: Backend + 'static> DrmDevice<B> {
             ctx_id,
             context: None,
             gem: GemTable::new(),
-            active_mappings: BTreeMap::new(),
         }
     }
 
@@ -264,11 +263,6 @@ pub struct DrmFile<B: Backend + 'static> {
     ctx_id: Option<u32>,
     context: Option<ContextInitParams>,
     gem: GemTable,
-    /// Live [`GemMapping`] targets indexed by fake `mmap` offset so that
-    /// `VIRTGPU_MAP` / `MODE_MAP_DUMB` offsets remain resolvable after
-    /// `GEM_CLOSE` while at least one mapping still holds the [`GemObject`]
-    /// (`drivers/gpu/drm/drm_gem.c`, `drm_gem_mmap` / `drm_vma_offset_manager`).
-    active_mappings: BTreeMap<u64, Weak<GemObject>>,
 }
 
 impl<B: Backend + 'static> DrmFile<B> {
@@ -321,12 +315,16 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// `MODE_MAP_DUMB`) on this file and asks the backend for the host pointer
     /// the runtime will hand to `mmap(2)`.
     ///
-    /// Follows `drm_gem_mmap` (`drivers/gpu/drm/drm_gem.c`) and
-    /// `virtio_gpu_vram_mmap` (`drivers/gpu/drm/virtio/virtgpu_vram.c`):
-    /// - Unknown offsets (or offsets belonging to another file) return `ENOENT`.
+    /// Follows `drm_gem_mmap` (`drivers/gpu/drm/drm_gem.c`, checking
+    /// `drm_vma_node_is_allowed`, which `drm_gem_handle_delete` revokes on
+    /// `GEM_CLOSE`) and `virtio_gpu_vram_mmap`
+    /// (`drivers/gpu/drm/virtio/virtgpu_vram.c`):
+    /// - Offsets with no open GEM handle on this file return `ENOENT`, even if
+    ///   another file, an exported dma-buf, or an existing [`GemMapping`] still
+    ///   keeps the underlying object alive.
     /// - Non-mappable `HOST3D` blobs return `EINVAL`.
     pub fn map_offset(&mut self, offset: u64) -> Result<BlobMapping, i64> {
-        let obj = self.resolve_mmap_object(offset)?;
+        let obj = self.gem.find_by_mmap_offset(offset).ok_or(ENOENT)?.clone();
         if !obj.is_mappable() {
             return Err(EINVAL);
         }
@@ -339,11 +337,11 @@ impl<B: Backend + 'static> DrmFile<B> {
     /// alive across `GEM_CLOSE` and file close until the mapping is dropped
     /// (`drivers/gpu/drm/drm_gem.c`, `drm_gem_mmap` / `drm_gem_vm_open`).
     ///
-    /// While at least one [`GemMapping`] for `offset` is live, subsequent
-    /// lookups of `offset` on this file continue to succeed even after
-    /// `DRM_IOCTL_GEM_CLOSE` removes the GEM handle.
+    /// Creating a new mapping requires an open GEM handle on this file
+    /// (`drm_gem_handle_delete` revokes per-file VMA authorization on
+    /// `GEM_CLOSE`); existing [`GemMapping`] values remain valid independently.
     pub fn mmap_offset(&mut self, offset: u64) -> Result<GemMapping, i64> {
-        let obj = self.resolve_mmap_object(offset)?;
+        let obj = self.gem.find_by_mmap_offset(offset).ok_or(ENOENT)?.clone();
         if !obj.is_mappable() {
             return Err(EINVAL);
         }
@@ -351,22 +349,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             let mut inner = self.device.lock().unwrap();
             inner.backend.map_blob(obj.resource_id)?
         };
-        self.active_mappings.retain(|_, w| w.strong_count() > 0);
-        self.active_mappings.insert(offset, Arc::downgrade(&obj));
         Ok(GemMapping::new(obj, mapping))
-    }
-
-    fn resolve_mmap_object(&mut self, offset: u64) -> Result<Arc<GemObject>, i64> {
-        if let Some(obj) = self.gem.find_by_mmap_offset(offset) {
-            return Ok(Arc::clone(obj));
-        }
-        if let Some(weak) = self.active_mappings.get(&offset) {
-            if let Some(obj) = weak.upgrade() {
-                return Ok(obj);
-            }
-            self.active_mappings.remove(&offset);
-        }
-        Err(ENOENT)
     }
 
     /// Exports a GEM handle as a [`DmaBuf`] value (`PRIME_HANDLE_TO_FD`),
@@ -632,6 +615,10 @@ impl<B: Backend + 'static> DrmFile<B> {
 
     /// `DRM_IOCTL_GEM_CLOSE` (`drivers/gpu/drm/drm_gem.c`, `drm_gem_close_ioctl`
     /// and `drm_gem_handle_delete`).
+    ///
+    /// Note: Linux v6.12's `drm_gem_close_ioctl` passes only `args->handle` to
+    /// `drm_gem_handle_delete`. Anzu additionally rejects non-zero `pad` with
+    /// `EINVAL` per #262 so callers cannot pass uninitialized padding.
     fn ioctl_gem_close(&mut self, kbuf: &[u8]) -> Result<(), i64> {
         let handle = read_u32(kbuf, 0);
         let pad = read_u32(kbuf, 4);
