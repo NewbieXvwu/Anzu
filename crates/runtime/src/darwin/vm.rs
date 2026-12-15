@@ -149,6 +149,7 @@ pub(super) fn anon(prot: u64, shared: bool, name: Option<&str>) -> Region {
         end: 0,
         prot: prot as u32 & (PROT_READ | PROT_WRITE | PROT_EXEC),
         shared,
+        native: false,
         backing: Backing::Anon(name.map(Into::into)),
     }
 }

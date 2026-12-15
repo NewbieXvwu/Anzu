@@ -494,6 +494,32 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     }
     let Some(s) = to_linux(d as u32) else { return };
     let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
+    // Only instruction aborts on guest-executable, unsigned pages enter
+    // the interpreter. Return from the host handler first, on this task's
+    // free host stack, so faults and wakeups can use the alternate stack.
+    if synchronous
+        && in_guest
+        && matches!(s, sig::SIGSEGV | sig::SIGBUS)
+        && super::fault::access(mc.__es.__esr) == Some(super::fault::Access::Fetch)
+        && super::fallback::interpreted(mc.__ss.__pc)
+    {
+        task.in_host.store(1, Ordering::SeqCst);
+        let mut tp = tp_slot();
+        if sme() {
+            // SAFETY: the SME path was selected only on a supporting CPU.
+            unsafe {
+                std::arch::asm!("mrs {}, S3_3_C13_C0_5", "msr S3_3_C13_C0_5, xzr",
+                    out(reg) tp, options(nomem, nostack));
+            }
+        }
+        // SAFETY: the switch is private to this interrupted guest thread.
+        let sw = unsafe { task.signals.switch.get() };
+        sw.ctx = from_mcontext(mc);
+        sw.tp = tp;
+        mc.__ss.__sp = task.exit_stack;
+        mc.__ss.__pc = interpret as *const () as u64;
+        return;
+    }
     let fault = if synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS) {
         super::fault::guest_fault(info.si_addr as u64, mc.__es.__esr)
     } else {
@@ -643,6 +669,76 @@ fn switch_to(ctx: Context, tp: u64, frame: Option<(u64, [u8; FRAME_SIZE])>) -> !
     }
 }
 
+extern "C" fn interpret() -> ! {
+    // SAFETY: on_signal saved this thread's input before redirecting PC.
+    let (ctx, tp) = unsafe {
+        let sw = sigs().switch.get();
+        (sw.ctx, sw.tp)
+    };
+    super::fallback::run(ctx, tp)
+}
+
+/// Deliver a pending signal or a synchronous interpreted exception with
+/// the architectural PC and SP, never the host interpreter's registers.
+pub(super) fn interpreted_signal(ctx: Context, tp: u64, fault: Option<SigInfo>) {
+    let old = block_all();
+    let next = match fault {
+        Some(info) => Some((u32::from_le_bytes(info[..4].try_into().unwrap()), info)),
+        None => take_pending(),
+    };
+    if let Some((s, info)) = next {
+        let mask = thread().mask;
+        if actions().get(s).catches() && mask & bit(s) == 0 {
+            let (at, bytes, handler) = prepare(&ctx, s, &info, mask);
+            restore_mask(&old);
+            switch_to(handler, tp, Some((at, bytes)))
+        }
+        if fault.is_some() || !ignored(s) {
+            restore_mask(&old);
+            default_action(s);
+        }
+    }
+    restore_mask(&old);
+}
+
+/// A synthetic entry uses the same guest-stack frame as the native stub.
+/// The saved pair above Frame carries the real x16 and LR. A zero stub LR
+/// identifies this entry, with the guest continuation in the padding word.
+pub(super) fn interpreted_svc(ctx: Context, tp: u64) -> ! {
+    let mut frame = Frame {
+        x: ctx.x,
+        nzcv: ctx.pstate,
+        fpsr: ctx.fpsr.into(),
+        fpcr: ctx.fpcr.into(),
+        tpidr2: tp,
+        pad: ctx.pc.wrapping_add(4),
+        q: ctx.v,
+    };
+    frame.x[30] = 0;
+    let sp = ctx.sp.wrapping_sub(816);
+    // SAFETY: Frame is repr(C), exactly 800 initialized bytes with no holes.
+    let bytes = unsafe { std::slice::from_raw_parts((&raw const frame).cast::<u8>(), 800) };
+    let write = super::files::guest::write;
+    if sp & 15 != 0
+        || write(sp, bytes) != 800
+        || write(sp + 800, &ctx.x[16].to_ne_bytes()) != 8
+        || write(sp + 808, &ctx.x[30].to_ne_bytes()) != 8
+    {
+        default_action(sig::SIGSEGV);
+    }
+    // SAFETY: use the guest stack below the frame, as anzu_syscall_entry
+    // does. In particular, fork can now save and restore these frames.
+    unsafe {
+        std::arch::asm!("mov sp, x0", "b {dispatch}", in("x0") sp,
+            dispatch = sym interpreted_dispatch, options(noreturn));
+    }
+}
+
+extern "C" fn interpreted_dispatch(frame: &mut Frame) -> ! {
+    syscall(frame);
+    resume(frame_context(frame, frame.pad), frame.tpidr2)
+}
+
 /// The guest's registers at a system call that returns to `pc`.
 fn frame_context(frame: &Frame, pc: u64) -> Context {
     let f = frame as *const Frame as u64;
@@ -666,6 +762,9 @@ fn frame_context(frame: &Frame, pc: u64) -> Context {
 /// The address a system call made through a stub returns to: the stub
 /// pops x16 and x30, then branches to it.
 fn return_pc(frame: &Frame) -> u64 {
+    if frame.x[30] == 0 {
+        return frame.pad;
+    }
     let b_at = frame.x[30] + 4;
     // SAFETY: the stub's code is mapped and readable.
     let insn = unsafe { *(b_at as *const u32) };

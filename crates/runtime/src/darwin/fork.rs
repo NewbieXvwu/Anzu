@@ -256,7 +256,7 @@ fn copy_private(m: &Maps) -> (Vec<Copy>, Ranges) {
     let mut copies = Vec::new();
     let mut fresh = Vec::new();
     for (start, r) in m.iter() {
-        if r.shared || r.prot & PROT_EXEC != 0 {
+        if r.shared || r.host_prot() & PROT_EXEC != 0 {
             continue;
         }
         let len = r.end - start;
@@ -455,7 +455,11 @@ fn finish(b: Box<Borrow>, child: Arc<Process>, status: Option<i32>) -> ! {
             );
         }
         for (start, r) in b.inherited.iter() {
-            libc::mprotect(start as *mut _, (r.end - start) as usize, r.prot as i32);
+            libc::mprotect(
+                start as *mut _,
+                (r.end - start) as usize,
+                r.host_prot() as i32,
+            );
         }
         // The copies put back are new memory, which the views do not
         // show, and the parent's missing pages fault again.

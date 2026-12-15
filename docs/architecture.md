@@ -41,7 +41,9 @@ From the top:
    Code that was not translated runs in an interpreter, slowly; its
    dispatcher hands control back to native code as soon as a branch target
    reaches a translated address, passing the full `#[repr(C)]` register
-   state across the boundary.
+   state across the boundary. Darwin keeps unsigned guest code non-executable,
+   enters the interpreter on instruction aborts and fetches each word afresh
+   so remaps and native writes cannot leave a stale decoded block.
    Aligned 16-byte reads rely on FEAT_LSE2 on Apple Silicon, and the
    interpreter validates both halves of a failed pair compare-and-swap
    before returning them.

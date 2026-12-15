@@ -50,13 +50,14 @@ const PROT_ARM64_ONLY: u64 = 0x10 | 0x20;
 
 fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     let mut maps = vm::maps();
-    let r = place(addr, len, prot, flags, fd, off);
+    let mut native = false;
+    let r = place(addr, len, prot, flags, fd, off, &mut native);
     if r >= 0 {
         let shared = flags & LINUX_MAP_SHARED != 0;
         let file = (flags & LINUX_MAP_ANONYMOUS == 0)
             .then(|| files::get(fd as i32).ok())
             .flatten();
-        let region = match file {
+        let mut region = match file {
             // The binder receive area is not copied on fork either.
             Some(f) => vm::file(
                 prot,
@@ -67,6 +68,7 @@ fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
             ),
             None => vm::anon(prot, shared, None),
         };
+        region.native = native;
         maps.map(r as u64, vm::pages(len), region);
         forget_uffd(r as u64, vm::pages(len));
     }
@@ -82,7 +84,7 @@ fn forget_uffd(start: u64, len: u64) {
 }
 
 /// `mmap` on the host, for each kind of file.
-fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
+fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64, native: &mut bool) -> i64 {
     let known = LINUX_MAP_SHARED
         | LINUX_MAP_PRIVATE
         | LINUX_MAP_FIXED
@@ -126,10 +128,12 @@ fn place(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     let host_prot = (prot & !PROT_ARM64_ONLY) as i32;
     if let Some(file) = &file
         && !noreplace
-        && let Some(r) = super::translated::mmap(file, addr, len, host_prot, f, off)
+        && let Some((r, signed)) = super::translated::mmap(file, addr, len, host_prot, f, off)
     {
+        *native = signed;
         return r;
     }
+    let host_prot = crate::mm::host_prot(host_prot as u32, false) as i32;
     // SAFETY: the guest owns its address space; a MAP_FIXED request
     // replaces whatever it names, as on Linux.
     let p = unsafe {
@@ -331,7 +335,7 @@ fn mremap_dontunmap(old: u64, len: u64, to: Option<u64>) -> i64 {
     for (start, region) in parts {
         let part = region.end - start;
         if !region.shared {
-            let z = vm::zero(start, part, region.prot);
+            let z = vm::zero(start, part, region.host_prot());
             if z < 0 {
                 return z;
             }
@@ -363,7 +367,7 @@ fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
     for (start, region) in parts {
         if !region.shared && matches!(region.backing, crate::mm::Backing::Anon(_)) {
             let len = region.end - start;
-            let z = vm::zero(start, len, region.prot);
+            let z = vm::zero(start, len, region.host_prot());
             if z < 0 {
                 return z;
             }
@@ -863,18 +867,33 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             }
             nr::MPROTECT => {
                 let mut maps = vm::maps();
-                let r = ret(libc::mprotect(
-                    a[0] as *mut _,
-                    a[1] as usize,
-                    (a[2] & !PROT_ARM64_ONLY) as i32,
-                )
-                .into());
-                if r == 0 {
-                    maps.protect(a[0], vm::pages(a[1]), vm::anon(a[2], false, None).prot);
-                    // Missing registered pages stay inaccessible.
-                    super::task::process().uffd.rehide(a[0], vm::pages(a[1]));
+                let (start, len, prot) = (a[0], a[1], (a[2] & !PROT_ARM64_ONLY) as u32);
+                if !start.is_multiple_of(vm::PAGE) {
+                    return -EINVAL;
                 }
-                r
+                if len == 0 {
+                    return 0;
+                }
+                let Some(end) = len
+                    .checked_next_multiple_of(vm::PAGE)
+                    .and_then(|l| start.checked_add(l))
+                else {
+                    return -ENOMEM;
+                };
+                let (parts, hole) = maps.within(start, end);
+                if hole {
+                    return -ENOMEM;
+                }
+                for (at, region) in parts {
+                    let size = region.end - at;
+                    let host = crate::mm::host_prot(prot, region.native);
+                    if libc::mprotect(at as *mut _, size as usize, host as i32) != 0 {
+                        return errno();
+                    }
+                    maps.protect(at, size, prot);
+                    super::task::process().uffd.rehide(at, size);
+                }
+                0
             }
             nr::MSYNC => msync(a[0], a[1], a[2]),
             nr::MADVISE => madvise(a[0], a[1], a[2]),
