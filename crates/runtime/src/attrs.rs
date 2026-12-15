@@ -11,6 +11,7 @@
 //! - Scheduling priorities, nice values, CPU affinity masks, and I/O
 //!   priorities are tracked as guest state without modifying host threads.
 
+use anzu_abi::auxv::{HWCAP_PACA, HWCAP_PACG};
 use anzu_abi::errno::{E2BIG, EACCES, EFAULT, EINVAL, EPERM, ESRCH};
 use anzu_abi::uapi::{
     IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, IOPRIO_CLASS_NONE, IOPRIO_CLASS_RT, IOPRIO_CLASS_SHIFT,
@@ -26,6 +27,11 @@ use anzu_abi::uapi::{
     SCHED_FLAG_KEEP_PARAMS, SCHED_FLAG_KEEP_POLICY, SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP_MAX, SCHED_FLAG_UTIL_CLAMP_MIN, SCHED_IDLE, SCHED_NORMAL,
     SCHED_RESET_ON_FORK, SCHED_RR, rlimit64, sched_attr,
+};
+use anzu_abi::uapi::{
+    PR_PAC_APDAKEY, PR_PAC_APDBKEY, PR_PAC_APGAKEY, PR_PAC_APIAKEY, PR_PAC_APIBKEY,
+    PR_PAC_GET_ENABLED_KEYS, PR_PAC_RESET_KEYS, PR_PAC_SET_ENABLED_KEYS, PR_SME_GET_VL,
+    PR_SME_SET_VL, PR_SVE_GET_VL, PR_SVE_SET_VL,
 };
 
 use crate::cred::{CAP_LAST_CAP, Creds, SECBIT_KEEP_CAPS};
@@ -222,6 +228,9 @@ pub enum SetVmaRequest {
 }
 
 /// Decoded `prctl(2)` request produced from the six raw syscall arguments.
+///
+/// The caller applies a [`PrctlRequest::Cpu`] arm64 CPU option (SVE, SME,
+/// PAuth) with [`apply_cpu_prctl`] and the process's CPU model.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PrctlRequest {
     SetName { name_ptr: u64 },
@@ -243,6 +252,7 @@ pub enum PrctlRequest {
     GetSeccomp,
     SetSeccomp { mode: u64, filter_ptr: u64 },
     SetVma(SetVmaRequest),
+    Cpu(CpuPrctl),
 }
 
 /// Decodes raw 6-argument `prctl(option, arg2, arg3, arg4, arg5, _)` syscall
@@ -256,6 +266,9 @@ pub fn decode_prctl(args: [u64; 6]) -> Result<PrctlRequest, i64> {
     let arg4 = args[3];
     let arg5 = args[4];
 
+    if let Some(cpu) = decode_cpu_prctl(args) {
+        return cpu.map(PrctlRequest::Cpu);
+    }
     match option {
         PR_SET_NAME => Ok(PrctlRequest::SetName { name_ptr: arg2 }),
         PR_GET_NAME => Ok(PrctlRequest::GetName { buf_ptr: arg2 }),
@@ -564,6 +577,135 @@ pub fn apply_prctl(
             }
         }
         PrctlOp::SetVma(req) => Ok(PrctlReply::SetVma(req)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// arm64 CPU options of prctl(2): SVE, SME and pointer authentication
+// ---------------------------------------------------------------------------
+
+/// The PAuth keys `PR_PAC_SET_ENABLED_KEYS` and `PR_PAC_GET_ENABLED_KEYS` name
+/// (`IA`, `IB`, `DA`, `DB`); `GA` cannot be disabled (Linux
+/// `arch/arm64/kernel/pointer_auth.c`, `PR_PAC_ENABLED_KEYS_MASK`).
+pub const PAC_ENABLED_KEYS_MASK: u64 =
+    (PR_PAC_APIAKEY | PR_PAC_APIBKEY | PR_PAC_APDAKEY | PR_PAC_APDBKEY) as u64;
+
+/// Every key `PR_PAC_RESET_KEYS` accepts: the address keys and `GA`.
+const PAC_KEYS_MASK: u64 = PAC_ENABLED_KEYS_MASK | PR_PAC_APGAKEY as u64;
+
+/// The address keys that are on in a guest process.
+///
+/// Translated code runs as a plain `arm64` Darwin process, where the host
+/// keeps the `IA`/`IB`/`DA`/`DB` keys disabled, and the interpreter runs
+/// `PAC*`/`AUT*` as with those keys disabled (`crates/interp/src/lib.rs`), so
+/// no key is on. The host owns the keys: a guest cannot turn one on or off.
+pub const GUEST_PAC_ENABLED_KEYS: u64 = 0;
+
+/// Decoded arm64 CPU option of `prctl(2)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CpuPrctl {
+    /// `PR_SVE_SET_VL` with its `arg2` (length and flags).
+    SveSetVl(u64),
+    /// `PR_SVE_GET_VL`.
+    SveGetVl,
+    /// `PR_SME_SET_VL` with its `arg2` (length and flags).
+    SmeSetVl(u64),
+    /// `PR_SME_GET_VL`.
+    SmeGetVl,
+    /// `PR_PAC_RESET_KEYS` with the keys to reset (`0`: all).
+    PacResetKeys(u64),
+    /// `PR_PAC_SET_ENABLED_KEYS`: turn `keys` on where set in `enabled`, off
+    /// elsewhere.
+    PacSetEnabledKeys { keys: u64, enabled: u64 },
+    /// `PR_PAC_GET_ENABLED_KEYS`.
+    PacGetEnabledKeys,
+}
+
+/// Decodes the arm64 CPU options of `prctl(2)`; `None` for any other option.
+///
+/// Rejects non-zero unused arguments with `EINVAL` before anything else, as
+/// Linux `kernel/sys.c` does for the PAuth options. The SVE and SME options
+/// have no unused-argument check there.
+pub fn decode_cpu_prctl(args: [u64; 6]) -> Option<Result<CpuPrctl, i64>> {
+    let [option, arg2, arg3, arg4, arg5, _] = args;
+    let option = u32::try_from(option).ok()?;
+    let unused = |rest: &[u64], req| {
+        if rest.iter().any(|&a| a != 0) {
+            Err(EINVAL)
+        } else {
+            Ok(req)
+        }
+    };
+    Some(match option {
+        PR_SVE_SET_VL => Ok(CpuPrctl::SveSetVl(arg2)),
+        PR_SVE_GET_VL => Ok(CpuPrctl::SveGetVl),
+        PR_SME_SET_VL => Ok(CpuPrctl::SmeSetVl(arg2)),
+        PR_SME_GET_VL => Ok(CpuPrctl::SmeGetVl),
+        PR_PAC_RESET_KEYS => unused(&[arg3, arg4, arg5], CpuPrctl::PacResetKeys(arg2)),
+        PR_PAC_SET_ENABLED_KEYS => unused(
+            &[arg4, arg5],
+            CpuPrctl::PacSetEnabledKeys {
+                keys: arg2,
+                enabled: arg3,
+            },
+        ),
+        PR_PAC_GET_ENABLED_KEYS => unused(&[arg2, arg3, arg4, arg5], CpuPrctl::PacGetEnabledKeys),
+        _ => return None,
+    })
+}
+
+/// Applies an arm64 CPU option for a process whose CPU model advertises
+/// `hwcap` (`AT_HWCAP`) and whose address keys `enabled_keys` are on
+/// ([`GUEST_PAC_ENABLED_KEYS`]). Returns the `prctl` result.
+///
+/// Follows Linux `Documentation/arch/arm64/sve.rst`, `sme.rst`,
+/// `pointer-authentication.rst` and `arch/arm64/kernel/fpsimd.c`,
+/// `pointer_auth.c`, with one departure: a request that would change a key
+/// (resetting one, or turning one on or off) gets `EINVAL`, where Linux
+/// carries it out. The host owns the keys of the process the guest runs in,
+/// and the guest cannot reach them.
+pub fn apply_cpu_prctl(hwcap: u64, enabled_keys: u64, req: CpuPrctl) -> Result<i64, i64> {
+    let address_auth = hwcap & HWCAP_PACA != 0;
+    let generic_auth = hwcap & HWCAP_PACG != 0;
+    match req {
+        // Anzu never advertises SVE or SME (`cpu::NEVER_ADVERTISED_HWCAP`,
+        // `NEVER_ADVERTISED_HWCAP2`), and Linux returns EINVAL for these on
+        // a CPU without them.
+        CpuPrctl::SveSetVl(_) | CpuPrctl::SveGetVl | CpuPrctl::SmeSetVl(_) | CpuPrctl::SmeGetVl => {
+            Err(EINVAL)
+        }
+        CpuPrctl::PacResetKeys(keys) => {
+            if !address_auth && !generic_auth {
+                return Err(EINVAL);
+            }
+            if keys & !PAC_KEYS_MASK != 0
+                || (keys & PAC_ENABLED_KEYS_MASK != 0 && !address_auth)
+                || (keys & PR_PAC_APGAKEY as u64 != 0 && !generic_auth)
+            {
+                return Err(EINVAL);
+            }
+            // Departure: Linux gives the keys new random values and returns
+            // 0. The host owns the keys, so they cannot be reset.
+            Err(EINVAL)
+        }
+        CpuPrctl::PacSetEnabledKeys { keys, enabled } => {
+            if !address_auth || keys & !PAC_ENABLED_KEYS_MASK != 0 || enabled & !keys != 0 {
+                return Err(EINVAL);
+            }
+            // Departure: Linux turns the keys on or off and returns 0. The
+            // host owns the keys, so only a request that keeps every key as
+            // it is succeeds.
+            if (enabled_keys & !keys) | enabled != enabled_keys {
+                return Err(EINVAL);
+            }
+            Ok(0)
+        }
+        CpuPrctl::PacGetEnabledKeys => {
+            if !address_auth {
+                return Err(EINVAL);
+            }
+            Ok((enabled_keys & PAC_ENABLED_KEYS_MASK) as i64)
+        }
     }
 }
 
@@ -1744,6 +1886,149 @@ mod tests {
         assert_eq!(child_thread.name_bytes(), b"very-long-andro");
         assert_eq!(child_thread.timerslack_ns, 77_777);
         assert_eq!(child_thread.default_timerslack_ns, 77_777);
+    }
+
+    fn cpu_prctl(hwcap: u64, enabled: u64, args: [u64; 6]) -> Result<i64, i64> {
+        let req = decode_cpu_prctl(args).expect("an arm64 CPU option")?;
+        assert_eq!(decode_prctl(args), Ok(PrctlRequest::Cpu(req)));
+        apply_cpu_prctl(hwcap, enabled, req)
+    }
+
+    const NO_PAUTH: u64 = 0;
+    const PAUTH: u64 = HWCAP_PACA | HWCAP_PACG;
+    const ALL_KEYS: u64 = PAC_ENABLED_KEYS_MASK;
+
+    #[test]
+    fn cpu_prctl_decodes_only_arm64_cpu_options() {
+        assert_eq!(
+            decode_cpu_prctl([u64::from(PR_SET_NAME), 0, 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            decode_cpu_prctl([1 << 32 | u64::from(PR_SVE_GET_VL), 0, 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            decode_cpu_prctl([u64::from(PR_SVE_SET_VL), 16, 1, 1, 1, 1]),
+            Some(Ok(CpuPrctl::SveSetVl(16)))
+        );
+        assert_eq!(
+            decode_cpu_prctl([u64::from(PR_PAC_SET_ENABLED_KEYS), 3, 1, 0, 0, 7]),
+            Some(Ok(CpuPrctl::PacSetEnabledKeys {
+                keys: 3,
+                enabled: 1
+            }))
+        );
+    }
+
+    #[test]
+    fn cpu_prctl_sve_and_sme_are_einval_with_or_without_pauth() {
+        // The CPU model never advertises them.
+        assert_ne!(
+            crate::cpu::NEVER_ADVERTISED_HWCAP & anzu_abi::auxv::HWCAP_SVE,
+            0
+        );
+        assert_ne!(
+            crate::cpu::NEVER_ADVERTISED_HWCAP2 & anzu_abi::auxv::HWCAP2_SME,
+            0
+        );
+        for hwcap in [NO_PAUTH, PAUTH] {
+            for args in [
+                [u64::from(PR_SVE_SET_VL), 16, 0, 0, 0, 0],
+                [u64::from(PR_SVE_GET_VL), 0, 0, 0, 0, 0],
+                [u64::from(PR_SME_SET_VL), 16, 0, 0, 0, 0],
+                [u64::from(PR_SME_GET_VL), 0, 0, 0, 0, 0],
+            ] {
+                assert_eq!(cpu_prctl(hwcap, ALL_KEYS, args), Err(EINVAL), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_prctl_pauth_options_are_einval_without_pauth() {
+        for args in [
+            [u64::from(PR_PAC_RESET_KEYS), 0, 0, 0, 0, 0],
+            [u64::from(PR_PAC_RESET_KEYS), 1, 0, 0, 0, 0],
+            [u64::from(PR_PAC_SET_ENABLED_KEYS), 0, 0, 0, 0, 0],
+            [
+                u64::from(PR_PAC_SET_ENABLED_KEYS),
+                ALL_KEYS,
+                ALL_KEYS,
+                0,
+                0,
+                0,
+            ],
+            [u64::from(PR_PAC_GET_ENABLED_KEYS), 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(cpu_prctl(NO_PAUTH, 0, args), Err(EINVAL), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn cpu_prctl_pauth_get_enabled_keys_reports_the_keys_that_are_on() {
+        let get = [u64::from(PR_PAC_GET_ENABLED_KEYS), 0, 0, 0, 0, 0];
+        assert_eq!(cpu_prctl(PAUTH, GUEST_PAC_ENABLED_KEYS, get), Ok(0));
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, get), Ok(15));
+        assert_eq!(cpu_prctl(HWCAP_PACA, 5, get), Ok(5));
+        // Generic authentication alone does not provide the address keys.
+        assert_eq!(cpu_prctl(HWCAP_PACG, ALL_KEYS, get), Err(EINVAL));
+        // Each unused argument must be zero.
+        for i in 1..5 {
+            let mut args = get;
+            args[i] = 1;
+            assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, args), Err(EINVAL), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn cpu_prctl_pauth_set_enabled_keys_only_keeps_keys_as_they_are() {
+        let set =
+            |keys: u64, enabled: u64| [u64::from(PR_PAC_SET_ENABLED_KEYS), keys, enabled, 0, 0, 0];
+        // Requests that change nothing succeed.
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, set(0, 0)), Ok(0));
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, set(ALL_KEYS, ALL_KEYS)), Ok(0));
+        assert_eq!(cpu_prctl(PAUTH, 0, set(ALL_KEYS, 0)), Ok(0));
+        assert_eq!(cpu_prctl(HWCAP_PACA, 3, set(6, 2)), Ok(0));
+        // Departure: turning a key off or on is the host's, so EINVAL.
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, set(1, 0)), Err(EINVAL));
+        assert_eq!(cpu_prctl(PAUTH, 0, set(1, 1)), Err(EINVAL));
+        // Invalid arguments: the GA key or an unknown key, enabled keys
+        // outside keys, and non-zero unused arguments.
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, set(16, 0)), Err(EINVAL));
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, set(1 << 5, 0)), Err(EINVAL));
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, set(1, 3)), Err(EINVAL));
+        let mut args = set(0, 0);
+        args[3] = 1;
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, args), Err(EINVAL));
+        args = set(0, 0);
+        args[4] = 1;
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, args), Err(EINVAL));
+        // The sixth argument is not checked, as on Linux.
+        args = set(0, 0);
+        args[5] = 1;
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, args), Ok(0));
+        // Address authentication is required, generic alone is not enough.
+        assert_eq!(cpu_prctl(HWCAP_PACG, ALL_KEYS, set(0, 0)), Err(EINVAL));
+    }
+
+    #[test]
+    fn cpu_prctl_pauth_reset_keys_is_einval() {
+        let reset = |keys: u64| [u64::from(PR_PAC_RESET_KEYS), keys, 0, 0, 0, 0];
+        // Departure: Linux resets valid keys and returns 0, but the host
+        // owns them.
+        for keys in [0, 1, ALL_KEYS, PAC_KEYS_MASK] {
+            assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, reset(keys)), Err(EINVAL));
+        }
+        // Invalid on Linux too: unknown key bits, keys the CPU lacks, and
+        // non-zero unused arguments.
+        assert_eq!(cpu_prctl(PAUTH, ALL_KEYS, reset(1 << 5)), Err(EINVAL));
+        assert_eq!(cpu_prctl(HWCAP_PACA, ALL_KEYS, reset(16)), Err(EINVAL));
+        assert_eq!(cpu_prctl(HWCAP_PACG, ALL_KEYS, reset(1)), Err(EINVAL));
+        for i in 2..5 {
+            let mut args = reset(1);
+            args[i] = 1;
+            assert_eq!(decode_cpu_prctl(args), Some(Err(EINVAL)), "{args:?}");
+        }
     }
 
     #[test]
