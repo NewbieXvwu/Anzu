@@ -47,6 +47,7 @@ pub(super) struct File {
 
 impl Drop for File {
     fn drop(&mut self) {
+        super::locks::last_close(self);
         // The last descriptor for it is gone: waiters wake, and epoll
         // forgets it.
         match &self.object {
@@ -162,7 +163,10 @@ pub fn close(fd: i32) -> i64 {
     // The file is dropped after the lock, since closing a binder process
     // takes the device's own lock.
     match with(|t| t.remove(fd)) {
-        Some(_) => 0,
+        Some(file) => {
+            super::locks::close(&file);
+            0
+        }
         None => -EBADF,
     }
 }
@@ -187,7 +191,12 @@ pub fn dup3(old: i32, new: i32, cloexec: bool) -> i64 {
         t.replace(new, f, cloexec)
     });
     match r {
-        Ok(_replaced) => new.into(),
+        Ok(replaced) => {
+            if let Some(file) = replaced {
+                super::locks::close(&file);
+            }
+            new.into()
+        }
         Err(e) => -e,
     }
 }
@@ -213,6 +222,9 @@ pub fn set_cloexec(fd: i32, on: bool) -> i64 {
 pub fn exec() {
     // Dropped after the lock, as in `close`.
     let closed = with(|t| t.exec());
+    for file in &closed {
+        super::locks::close(file);
+    }
     drop(closed);
 }
 

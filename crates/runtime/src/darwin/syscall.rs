@@ -160,6 +160,9 @@ const LINUX_O_NONBLOCK: u64 = 0o4000;
 const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 
 fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
+    if matches!(cmd, 5..=7 | 36..=38) {
+        return super::locks::record(fd, cmd, arg).unwrap_or_else(|e| -e);
+    }
     let min = i32::try_from(arg).unwrap_or(-1);
     match cmd {
         0 => return files::dup(fd, min, false),
@@ -880,6 +883,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::MADVISE => madvise(a[0], a[1], a[2]),
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
+            nr::FLOCK => super::locks::whole(a[0] as i32, a[1] as u32).unwrap_or_else(|e| -e),
             nr::FUTEX => super::futex::syscall(a),
             nr::SCHED_GETSCHEDULER => super::sched::sched_getscheduler(a[0]),
             nr::SCHED_GETPARAM => super::sched::sched_getparam(a[0], a[1]),

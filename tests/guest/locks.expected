@@ -1,0 +1,11 @@
+relative OFD conflict: ok
+negative length: ok
+child conflict: ok
+GETLK pid: ok
+close releases POSIX locks: ok
+deadlock: ok
+exit releases locks: ok
+OFD survives dup: ok
+blocking lock interrupted: ok
+independent flock: ok
+last close: ok
