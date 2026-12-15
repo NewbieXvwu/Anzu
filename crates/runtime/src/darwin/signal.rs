@@ -494,7 +494,12 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         return;
     }
     let Some(s) = to_linux(d as u32) else { return };
-    let synchronous = SYNCHRONOUS & bit(s) != 0 && info.si_code > 0 && info.si_code < 0x10000;
+    // XNU bsd/dev/arm/unix_signal.c sendsig leaves si_code zero for
+    // SIGTRAP. Only a BRK exception qualifies, not a queued SIGTRAP.
+    // The runtime's own switch trap has already returned above.
+    let brk = s == sig::SIGTRAP && mc.__es.__esr >> 26 == 0x3c;
+    let synchronous = (SYNCHRONOUS & bit(s) != 0 && (1..0x10000).contains(&info.si_code))
+        || (brk && info.si_code == 0);
     let fault = if synchronous && in_guest && matches!(s, sig::SIGSEGV | sig::SIGBUS) {
         super::fault::guest_fault(info.si_addr as u64, mc.__es.__esr)
     } else {
@@ -509,9 +514,7 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
             const ILL_ILLOPC: i32 = 1;
             (s, siginfo(s, ILL_ILLOPC, [mc.__ss.__pc, 0, 0]))
         }
-        Fault::Host
-            if synchronous && in_guest && s == sig::SIGTRAP && mc.__es.__esr >> 26 == 0x3c =>
-        {
+        Fault::Host if synchronous && in_guest && brk => {
             const TRAP_BRKPT: i32 = 1;
             (s, siginfo(s, TRAP_BRKPT, [mc.__ss.__pc, 0, 0]))
         }
