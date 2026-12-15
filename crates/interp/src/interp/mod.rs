@@ -106,10 +106,6 @@ pub(crate) struct Aarch64Interp {
     pub(crate) sp: u64,
     pub(crate) pc: u64,
     pub(crate) tpidr: u64,
-    /// The deterministic counter behind `CNTVCT_EL0` when the handler supplies
-    /// no `CounterSource`: incremented on every read so guest spin loops
-    /// waiting for the counter to advance always terminate.
-    pub(crate) cntvct: u64,
     /// `FPCR` (rounding mode, `FZ`, `DN`, `AHP`, `FZ16`) and `FPSR` (cumulative
     /// exception flags and `QC`).
     pub(crate) fpcr: u64,
@@ -130,7 +126,6 @@ impl Aarch64Interp {
             sp: stack,
             pc: entry,
             tpidr: 0,
-            cntvct: 0,
             fpcr: 0,
             fpsr: 0,
             flags: Flags::default(),
