@@ -1294,7 +1294,11 @@ mod darwin_diff {
         }
     }
 
-    fn rand_state(rng: &mut Rng, pc: u64) -> (CpuState, bool) {
+    /// Draw a random input state. With `afp` (the host has `FEAT_AFP`) half
+    /// the states also set `FPCR.FIZ` and/or `FPCR.AH`, which a host without
+    /// it ignores; without it no random draw is spent, so other hosts keep
+    /// their sequence.
+    fn rand_state(rng: &mut Rng, pc: u64, afp: bool) -> (CpuState, bool) {
         let mut s = CpuState::default();
         for x in &mut s.x {
             *x = rand_gpr(rng);
@@ -1321,6 +1325,9 @@ mod darwin_diff {
         }
         if rng.chance(20) {
             fpcr |= 1 << 19; // FZ16
+        }
+        if afp && rng.chance(50) {
+            fpcr |= 1 + rng.below(3) as u32; // FIZ (bit 0), AH (bit 1)
         }
         s.fpcr = fpcr;
         s.fpsr = match rng.below(4) {
@@ -1542,6 +1549,7 @@ mod darwin_diff {
         let mut native_after = vec![0u8; DATA_LEN];
         let mut host_groups: BTreeMap<String, bool> = BTreeMap::new();
         let misalign = std::env::var_os("ANZU_DIFF_MISALIGN").is_some();
+        let afp = host_has_sysctl("hw.optional.arm.FEAT_AFP");
 
         for entry in words {
             let group = entry.group.as_str();
@@ -1623,7 +1631,7 @@ mod darwin_diff {
                 .checked += 1;
 
             for _ in 0..iters {
-                let (mut st, init_dit) = rand_state(&mut rng, slot_addr);
+                let (mut st, init_dit) = rand_state(&mut rng, slot_addr, afp);
                 if class == Class::Mem {
                     let rn = ((word >> 5) & 0x1f) as usize;
                     let mut base = data_base + DATA_BASE_OFF + 16 * rng.below(64);

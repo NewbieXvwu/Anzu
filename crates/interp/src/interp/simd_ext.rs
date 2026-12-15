@@ -180,6 +180,7 @@ impl Aarch64Interp {
             }
             (1, 0b1111) if size == 1 => {
                 // BFDOT (vector)
+                let env = self.fpenv();
                 let mut r = 0u128;
                 for e in 0..width / 32 {
                     let x = fpu::bf_dot_add(
@@ -188,6 +189,7 @@ impl Aarch64Interp {
                         elem(n, 2 * e + 1, 16),
                         elem(m, 2 * e, 16),
                         elem(m, 2 * e + 1, 16),
+                        env,
                     );
                     r |= u128::from(x) << (32 * e);
                 }
@@ -203,7 +205,7 @@ impl Aarch64Interp {
                 for e in 0..4 {
                     let a = elem(n, 2 * e + sel, 16) << 16;
                     let b = elem(m, 2 * e + sel, 16) << 16;
-                    let x = fpu::mul_add(elem(d, e, 32), a, b, S, &mut env);
+                    let x = fpu::bf_mul_add(elem(d, e, 32), a, b, &mut env);
                     r |= u128::from(x) << (32 * e);
                 }
                 self.set_fpenv(env);
@@ -212,6 +214,7 @@ impl Aarch64Interp {
             }
             (1, 0b1101) if size == 1 && q => {
                 // BFMMLA: 2x4 · (2x4)^T BF16 into a 2x2 of single.
+                let env = self.fpenv();
                 let mut r = 0u128;
                 for i in 0..2 {
                     for j in 0..2 {
@@ -223,6 +226,7 @@ impl Aarch64Interp {
                                 elem(n, 4 * i + 2 * k + 1, 16),
                                 elem(m, 4 * j + 2 * k, 16),
                                 elem(m, 4 * j + 2 * k + 1, 16),
+                                env,
                             );
                         }
                         r |= u128::from(sum) << (32 * (2 * i + j));
@@ -237,17 +241,17 @@ impl Aarch64Interp {
                     return Step::Illegal;
                 };
                 let lanes = width / esize;
-                let sign = 1u64 << (esize - 1);
                 let rot270 = opcode == 0b1110;
                 let mut env = self.fpenv();
                 let mut r = 0u128;
                 for e in 0..lanes / 2 {
                     let (n_re, n_im) = (elem(n, 2 * e, esize), elem(n, 2 * e + 1, esize));
                     let (m_re, m_im) = (elem(m, 2 * e, esize), elem(m, 2 * e + 1, esize));
+                    let neg = |x| fpu::neg(x, fmt, env);
                     let (e2, e4) = if rot270 {
-                        (m_im, m_re ^ sign)
+                        (m_im, neg(m_re))
                     } else {
-                        (m_im ^ sign, m_re)
+                        (neg(m_im), m_re)
                     };
                     let re = fpu::add(n_re, e2, false, fmt, &mut env);
                     let im = fpu::add(n_im, e4, false, fmt, &mut env);
@@ -280,7 +284,7 @@ impl Aarch64Interp {
         for e in 0..width / 32 {
             let mut a = elem(n, e, 16);
             if sub {
-                a ^= 0x8000;
+                a = fpu::neg(a, fpu::H, env);
             }
             let x = fpu::mul_add_mixed(elem(d, e, 32), a, elem(m, e, 16), S, fpu::H, &mut env);
             r |= u128::from(x) << (32 * e);
@@ -314,6 +318,7 @@ impl Aarch64Interp {
                     let rm = reg_field(instr, 16);
                     let mm = self.v[rm];
                     let index = (h << 1) | l;
+                    let env = self.fpenv();
                     for e in 0..width / 32 {
                         let x = fpu::bf_dot_add(
                             elem(d, e, 32),
@@ -321,6 +326,7 @@ impl Aarch64Interp {
                             elem(n, 2 * e + 1, 16),
                             elem(mm, 2 * index, 16),
                             elem(mm, 2 * index + 1, 16),
+                            env,
                         );
                         r |= u128::from(x) << (32 * e);
                     }
@@ -334,7 +340,7 @@ impl Aarch64Interp {
                     let mut env = self.fpenv();
                     for e in 0..4 {
                         let a = elem(n, 2 * e + sel, 16) << 16;
-                        let x = fpu::mul_add(elem(d, e, 32), a, b, S, &mut env);
+                        let x = fpu::bf_mul_add(elem(d, e, 32), a, b, &mut env);
                         r |= u128::from(x) << (32 * e);
                     }
                     self.set_fpenv(env);
@@ -358,7 +364,7 @@ impl Aarch64Interp {
                 for e in 0..width / 32 {
                     let mut a = elem(n, e, 16);
                     if sub {
-                        a ^= 0x8000;
+                        a = fpu::neg(a, fpu::H, env);
                     }
                     let x = fpu::mul_add_mixed(elem(d, e, 32), a, b, S, fpu::H, &mut env);
                     r |= u128::from(x) << (32 * e);
@@ -543,7 +549,7 @@ fn fcmla_pair(
     fmt: Fmt,
     env: &mut fpu::Env,
 ) -> (u64, u64) {
-    let neg = |x: u64| x ^ (1u64 << (fmt.n() - 1));
+    let neg = |x: u64| fpu::neg(x, fmt, *env);
     let (e1, e2, e3, e4) = match rot {
         0 => (m.0, n.0, m.1, n.0),
         1 => (neg(m.1), n.1, m.0, n.1),

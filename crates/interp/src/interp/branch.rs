@@ -21,7 +21,8 @@ use super::alu::sign_extend;
 use super::{Aarch64Interp, Flags, Step, reg_field};
 use crate::mem::{CacheOp, Memory};
 use crate::sysreg::{
-    CNTFRQ_EL0, CNTVCT_EL0, CNTVCTSS_EL0, ID_AA64MMFR0_EL1, PstateImm, SysRegHandler, key as sysreg,
+    CNTFRQ_EL0, CNTVCT_EL0, CNTVCTSS_EL0, ID_AA64MMFR0_EL1, ID_AA64MMFR1_EL1, PstateImm,
+    SysRegHandler, key as sysreg,
 };
 
 impl Aarch64Interp {
@@ -377,9 +378,12 @@ impl Aarch64Interp {
             NZCV => self.flags = Flags::from_nzcv((value >> 28) as u32),
             DIT => self.dit = (value >> 24) & 1 == 1,
             // FPCR: only the fields this CPU implements are writable (AHP, DN,
-            // FZ, RMode, FZ16; the trap enables are RES0 without trapping
-            // support).
-            FPCR => self.fpcr = value & FPCR_WRITABLE,
+            // FZ, RMode, FZ16, and FIZ/AH with FEAT_AFP; the trap enables are
+            // RES0 without trapping support).
+            FPCR => {
+                let afp = if has_afp(sysregs) { FPCR_AFP } else { 0 };
+                self.fpcr = value & (FPCR_WRITABLE | afp);
+            }
             FPSR => self.fpsr = value & FPSR_WRITABLE,
             TPIDR_EL0 => self.tpidr = value,
             k => return sysregs.write(k, value),
@@ -399,6 +403,17 @@ const DCZID_EL0: u32 = sysreg(3, 3, 0, 0, 7);
 /// `FPCR` bits with an effect on this CPU: `AHP`(26) `DN`(25) `FZ`(24)
 /// `RMode`(23:22) `FZ16`(19).
 pub(super) const FPCR_WRITABLE: u64 = 0x07C8_0000;
+
+/// `FPCR` bits writable only with `FEAT_AFP`: `AH`(1) `FIZ`(0).
+pub(super) const FPCR_AFP: u64 = 0x3;
+
+/// Whether the handler's CPU model has `FEAT_AFP`
+/// (`ID_AA64MMFR1_EL1.AFP`, bits 47:44, at least 1).
+fn has_afp<S: SysRegHandler>(sysregs: &mut S) -> bool {
+    sysregs
+        .read(ID_AA64MMFR1_EL1)
+        .is_some_and(|mmfr1| (mmfr1 >> 44) & 0xf >= 1)
+}
 
 /// `FPSR`: `QC`(27), `IDC`(7) and the cumulative `IXC`/`UFC`/`OFC`/`DZC`/
 /// `IOC` (4:0); everything else is RES0 in AArch64.

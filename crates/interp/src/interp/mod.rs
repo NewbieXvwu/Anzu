@@ -98,6 +98,11 @@ pub(crate) struct ExclusiveMonitor {
     pub(crate) value: u128,
 }
 
+/// `FPCR` fields kept from injected state (`CpuState`, `set_fpcr`): the
+/// writable ones plus `FIZ`/`AH`, whose presence the caller's CPU model
+/// decides (`MSR FPCR` checks `ID_AA64MMFR1_EL1.AFP`).
+pub(crate) const FPCR_STATE: u64 = branch::FPCR_WRITABLE | branch::FPCR_AFP;
+
 /// A user-mode AArch64 interpreter.
 #[derive(Clone)]
 pub(crate) struct Aarch64Interp {
@@ -165,7 +170,7 @@ impl Aarch64Interp {
         self.pc = state.pc;
         self.flags = Flags::from_nzcv(state.nzcv >> 28);
         self.v = state.v;
-        self.fpcr = u64::from(state.fpcr) & branch::FPCR_WRITABLE;
+        self.fpcr = u64::from(state.fpcr) & FPCR_STATE;
         self.fpsr = u64::from(state.fpsr) & branch::FPSR_WRITABLE;
         self.tpidr = state.tpidr_el0;
         self.excl = None;

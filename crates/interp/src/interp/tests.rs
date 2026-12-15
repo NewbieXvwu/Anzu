@@ -9,9 +9,10 @@
 #![allow(clippy::float_cmp)]
 
 use super::crypto::{AES_INV_SBOX, AES_SBOX, pack_u32_lanes, u32_lanes};
+use super::fpu::{FPCR_AH, IOC};
 use super::*;
 use crate::mem::{AtomicRmwOp, AtomicSize, HostMemory, MemOrder, Memory};
-use crate::sysreg::DefaultSysRegs;
+use crate::sysreg::{DefaultSysRegs, SysRegHandler};
 
 const PAGE_SIZE: u64 = 4096;
 const CTR_EL0_VAL: u64 = crate::features::DEFAULT_CTR_EL0;
@@ -1708,6 +1709,120 @@ fn faddp_fmaxp_vector_and_scalar() {
     assert_eq!(f32::from_bits(c.v[0] as u32), 8.0);
 }
 
+/// `FEAT_AFP` `AH` changes the lane results of `FMAX`/`FMIN` for NaNs and
+/// opposite signed zeros, and of `FMAXNM`/`FMINNM` for a signalling NaN.
+/// Fixed lane data exercises those differences on Linux, which has no AFP,
+/// without an AFP-capable host or random draws.
+#[test]
+fn afp_vector_min_max_lanes() {
+    let (mut c, mut m) = (cpu(), scratch());
+    let (q, qsn, sn) = (0x7FC0_0001u32, 0x7FC0_0002u32, 0x7F80_0002u32);
+    let (one, zp, zn) = (0x3F80_0000u32, 0, 0x8000_0000u32);
+    let ah = u64::from(FPCR_AH);
+    let ioc = u64::from(IOC);
+
+    // 4S, P1: (q,one) (one,sn) (+0,-0) (-0,+0).
+    let (a1, b1) = (quad_u32(q, one, zp, zn), quad_u32(one, sn, zn, zp));
+    for (fpcr, fmax, fmin, flags) in [
+        (0, quad_u32(q, qsn, zp, zp), quad_u32(q, qsn, zn, zn), ioc),
+        (
+            ah,
+            quad_u32(one, sn, zn, zp),
+            quad_u32(one, sn, zn, zp),
+            ioc,
+        ),
+    ] {
+        for (instr, want, name) in [(0x4E22_F420, fmax, "fmax"), (0x4EA2_F420, fmin, "fmin")] {
+            c.fpcr = fpcr;
+            c.fpsr = 0;
+            c.v[1] = a1;
+            c.v[2] = b1;
+            exec(&mut c, instr, &mut m); // fmax/fmin v0.4s, v1.4s, v2.4s
+            assert_eq!((c.v[0], c.fpsr), (want, flags), "{name} AH={}", fpcr != 0);
+        }
+    }
+
+    // 4S, P2: (q,one) (one,sn) (q,sn) (+0,-0).
+    let (a2, b2) = (quad_u32(q, one, q, zp), quad_u32(one, sn, sn, zn));
+    for (fpcr, fmaxnm, fminnm, flags) in [
+        (
+            0,
+            quad_u32(one, qsn, qsn, zp),
+            quad_u32(one, qsn, qsn, zn),
+            ioc,
+        ),
+        (
+            ah,
+            quad_u32(one, qsn, q, zp),
+            quad_u32(one, qsn, q, zn),
+            ioc,
+        ),
+    ] {
+        for (instr, want, name) in [
+            (0x4E22_C420, fmaxnm, "fmaxnm"),
+            (0x4EA2_C420, fminnm, "fminnm"),
+        ] {
+            c.fpcr = fpcr;
+            c.fpsr = 0;
+            c.v[1] = a2;
+            c.v[2] = b2;
+            exec(&mut c, instr, &mut m); // fmaxnm/fminnm v0.4s, v1.4s, v2.4s
+            assert_eq!((c.v[0], c.fpsr), (want, flags), "{name} AH={}", fpcr != 0);
+        }
+    }
+
+    // 2D: (qNaN,one) (-0,+0) for FMAX/FMIN; (qNaN,+0) (sNaN,-0) for the NM
+    // forms. The quiet bit of a double is bit 51 (0x0008_0000_0000_0000).
+    let pack2 = |lo: u64, hi: u64| (u128::from(hi) << 64) | u128::from(lo);
+    let (qd, snqd) = (0x7FF8_0000_0000_0001u64, 0x7FF8_0000_0000_0002u64);
+    let (one_d, sn_d, zn_d) = (
+        0x3FF0_0000_0000_0000u64,
+        0x7FF0_0000_0000_0002u64,
+        0x8000_0000_0000_0000u64,
+    );
+    let (ad, bd) = (pack2(qd, zn_d), pack2(one_d, 0));
+    for (fpcr, fmax, fmin, flags) in [
+        (0, pack2(qd, 0), pack2(qd, zn_d), 0),
+        (ah, pack2(one_d, 0), pack2(one_d, 0), ioc),
+    ] {
+        for (instr, want, name) in [(0x4E62_F420, fmax, "fmax"), (0x4EE2_F420, fmin, "fmin")] {
+            c.fpcr = fpcr;
+            c.fpsr = 0;
+            c.v[1] = ad;
+            c.v[2] = bd;
+            exec(&mut c, instr, &mut m); // fmax/fmin v0.2d, v1.2d, v2.2d
+            assert_eq!(
+                (c.v[0], c.fpsr),
+                (want, flags),
+                "{name}.2d AH={}",
+                fpcr != 0
+            );
+        }
+    }
+    let (an, bn) = (pack2(qd, 0), pack2(sn_d, zn_d));
+    for (fpcr, fmaxnm, fminnm, flags) in [
+        (0, pack2(snqd, 0), pack2(snqd, zn_d), ioc),
+        (ah, pack2(qd, 0), pack2(qd, zn_d), ioc),
+    ] {
+        for (instr, want, name) in [
+            (0x4E62_C420, fmaxnm, "fmaxnm"),
+            (0x4EE2_C420, fminnm, "fminnm"),
+        ] {
+            c.fpcr = fpcr;
+            c.fpsr = 0;
+            c.v[1] = an;
+            c.v[2] = bn;
+            exec(&mut c, instr, &mut m); // fmaxnm/fminnm v0.2d, v1.2d, v2.2d
+            assert_eq!(
+                (c.v[0], c.fpsr),
+                (want, flags),
+                "{name}.2d AH={}",
+                fpcr != 0
+            );
+        }
+    }
+}
+
 #[test]
 fn smaxv_sminv_umaxv_uminv_across_lanes() {
     let (mut c, mut m) = (cpu(), scratch());
@@ -2248,6 +2363,26 @@ fn nzcv_fpcr_fpsr_roundtrip_and_masking() {
     exec(&mut c, 0xD51B_4421, &mut m); // msr fpsr, x1
     exec(&mut c, 0xD53B_4422, &mut m); // mrs x2, fpsr
     assert_eq!(c.x[2], 0x0800_009F);
+}
+
+/// `FPCR.{FIZ, AH}` are writable only when the handler's CPU model reports
+/// `ID_AA64MMFR1_EL1.AFP` (bits 47:44); otherwise RES0. `NEP` stays RES0.
+#[test]
+fn fpcr_fiz_ah_need_afp() {
+    struct Afp(u64);
+    impl SysRegHandler for Afp {
+        fn read(&mut self, reg: u32) -> Option<u64> {
+            (reg == crate::sysreg::ID_AA64MMFR1_EL1).then_some(self.0 << 44)
+        }
+    }
+    for (afp, want) in [(0, 0x07C8_0000), (1, 0x07C8_0003)] {
+        let (mut c, mut m) = (cpu(), scratch());
+        c.x[1] = u64::MAX;
+        let mut sys = Afp(afp);
+        c.exec(0xD51B_4401, &mut m, &mut sys); // msr fpcr, x1
+        c.exec(0xD53B_4402, &mut m, &mut sys); // mrs x2, fpcr
+        assert_eq!(c.x[2], want, "AFP={afp}");
+    }
 }
 
 /// `CLREX` closes the exclusive monitor, so a following store-exclusive

@@ -153,8 +153,11 @@ impl Interpreter {
         self.inner.fpcr as u32
     }
 
+    /// Sets `FPCR`, keeping the fields the interpreter implements (`FIZ` and
+    /// `AH` included: the caller's CPU model decides whether it has
+    /// `FEAT_AFP`).
     pub fn set_fpcr(&mut self, fpcr: u32) {
-        self.inner.fpcr = u64::from(fpcr) & 0x07C8_0000;
+        self.inner.fpcr = u64::from(fpcr) & (interp::FPCR_STATE);
     }
 
     #[must_use]
