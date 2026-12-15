@@ -59,6 +59,9 @@ pub(super) struct Process {
     /// userfaultfd registrations of this process's memory. A fork child
     /// starts without any, as on Linux.
     pub uffd: super::uffd::Mm,
+    /// `membarrier(2)` registrations of this process, inherited across `fork`
+    /// (`dup_mm`) and reset on `execve` (`membarrier_exec_mmap`).
+    pub membarrier: crate::membarrier::MembarrierState,
     pub signals: super::signal::ProcessSignals,
     pub cpu: Mutex<Option<Arc<CpuModel>>>,
     /// What the running program was started with.
@@ -96,6 +99,7 @@ impl Process {
             fs: Mutex::new(None),
             maps: Mutex::new(Maps::new()),
             uffd: Default::default(),
+            membarrier: crate::membarrier::MembarrierState::new(),
             signals: Default::default(),
             exec: Mutex::new(Exec::default()),
             cpu: Mutex::new(None),
@@ -118,6 +122,7 @@ impl Process {
         *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
         *p.maps.lock().unwrap() = parent.maps.lock().unwrap().clone();
         p.signals.copy_from(&parent.signals);
+        p.membarrier.inherit(&parent.membarrier);
         *p.exec.lock().unwrap() = parent.exec.lock().unwrap().clone();
         *p.cpu.lock().unwrap() = parent.cpu.lock().unwrap().clone();
         let p = Arc::new(p);

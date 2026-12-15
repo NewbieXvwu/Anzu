@@ -13,3 +13,10 @@ fork beside running threads: ok
 they run again after the child: ok
 a blocked read goes on: ok
 a futex wait goes on: ok
+membarrier QUERY lists private expedited: ok
+membarrier rejects nonzero flags and unknown cmds: ok
+membarrier PRIVATE_EXPEDITED before REGISTER is EPERM: ok
+membarrier REGISTER_PRIVATE_EXPEDITED succeeds: ok
+membarrier PRIVATE_EXPEDITED after REGISTER succeeds: ok
+membarrier PRIVATE_EXPEDITED across sibling threads: ok
+membarrier SYNC_CORE if advertised: ok

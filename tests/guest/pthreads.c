@@ -6,6 +6,7 @@
 // thread, one blocked in read and one in a futex wait.
 #include <errno.h>
 #include <linux/futex.h>
+#include <linux/membarrier.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -131,6 +132,66 @@ static void pause_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
+
+static long sys_membarrier(int cmd, unsigned int flags, int cpu_id) {
+    long r = syscall(SYS_membarrier, cmd, flags, cpu_id);
+    return r < 0 ? -errno : r;
+}
+
+static atomic_int mb_worker_ok;
+
+static void *mb_worker(void *arg) {
+    (void)arg;
+    int ok = 1;
+    for (int i = 0; i < 16; i++) {
+        if (sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0) ok = 0;
+    }
+    atomic_store(&mb_worker_ok, ok);
+    return NULL;
+}
+
+static void check_membarrier(void) {
+    long q = sys_membarrier(MEMBARRIER_CMD_QUERY, 0, 0);
+    int need = MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+    check("membarrier QUERY lists private expedited", q > 0 && (q & need) == need);
+    check("membarrier rejects nonzero flags and unknown cmds",
+          sys_membarrier(MEMBARRIER_CMD_QUERY, 1, 0) == -EINVAL &&
+              sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 1, 0) == -EINVAL &&
+              sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 1, 0) == -EINVAL &&
+              sys_membarrier(-1, 0, 0) == -EINVAL &&
+              sys_membarrier(need, 0, 0) == -EINVAL);
+    check("membarrier PRIVATE_EXPEDITED before REGISTER is EPERM",
+          sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == -EPERM);
+    check("membarrier REGISTER_PRIVATE_EXPEDITED succeeds",
+          sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0 &&
+              sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0);
+    check("membarrier PRIVATE_EXPEDITED after REGISTER succeeds",
+          sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0);
+
+    // Sibling threads share registration and can invoke the barrier concurrently.
+    pthread_t t;
+    atomic_store(&mb_worker_ok, 0);
+    int spawned = pthread_create(&t, NULL, mb_worker, NULL) == 0;
+    int main_ok = 1;
+    for (int i = 0; i < 16; i++) {
+        if (sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0) main_ok = 0;
+    }
+    if (spawned) pthread_join(t, NULL);
+    check("membarrier PRIVATE_EXPEDITED across sibling threads",
+          spawned && main_ok && atomic_load(&mb_worker_ok) == 1);
+
+    int sc_ok = 1;
+    int sc_pair = MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE |
+                  MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+    if ((q & sc_pair) == sc_pair) {
+        if (sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) != -EPERM) sc_ok = 0;
+        if (sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) != 0)
+            sc_ok = 0;
+        if (sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) != 0) sc_ok = 0;
+    }
+    check("membarrier SYNC_CORE if advertised", sc_ok);
+}
+
 int main(void) {
     pthread_t t;
     void *ret = NULL;
@@ -229,5 +290,7 @@ int main(void) {
     futex(&word, FUTEX_WAKE_PRIVATE, 1, NULL);
     pthread_join(waiter, NULL);
     check("a futex wait goes on", woken == 0);
+
+    check_membarrier();
     return failures;
 }

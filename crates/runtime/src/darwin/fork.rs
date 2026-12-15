@@ -398,6 +398,7 @@ pub(super) fn child_execs(program: String, argv: Vec<CString>, envp: Vec<CString
     unmap_own(&child, &b.inherited);
     files::exec();
     super::ids::with(|c| c.exec());
+    child.membarrier.reset();
     super::fs::set_exe(program.clone());
     child.remove_thread(tid);
     match signal::spawn_program(child.clone(), b.pid, program, argv, envp, mask) {
