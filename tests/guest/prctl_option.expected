@@ -1,0 +1,25 @@
+get_name high option bits: ok
+set_name plain: ok
+get_name after plain set: ok
+set_name high option bits: ok
+get_name after high set: ok
+get_dumpable high option bits: ok
+reset_keepcaps 0: ok
+set_keepcaps 1: ok
+get_keepcaps after set: ok
+get_keepcaps high option bits: ok
+reset_keepcaps 0 again: ok
+set_keepcaps 1 high option bits: ok
+get_keepcaps after high set: ok
+set_keepcaps arg2 high: ok
+reset_keepcaps 0 final: ok
+capbset_read CAP_CHOWN: ok
+capbset_read high option bits: ok
+capbset_read cap index high: ok
+set_tagged_addr_ctrl high option bits: ok
+get_tagged_addr_ctrl high option bits: ok
+set_vma plain consistent with maps: ok
+set_vma high option bits: ok
+set_vma high option bits name visible: ok
+set_vma arg2 high: ok
+unknown option high bits: ok

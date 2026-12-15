@@ -927,3 +927,53 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // linux/prctl.h
+    const PR_CAPBSET_READ: u32 = 23;
+    const PR_SET_TAGGED_ADDR_CTRL: u32 = 55;
+    const PR_GET_TAGGED_ADDR_CTRL: u32 = 56;
+    const PR_SET_VMA: u32 = 0x5356_4d41;
+
+    /// Linux `kernel/sys.c` declares prctl's `option` as `int` and arg2..arg5
+    /// as `unsigned long`: upper option bits are ignored, while the trailing
+    /// arguments keep all 64 bits.
+    #[test]
+    fn prctl_option_keeps_low_32_bits() {
+        const HIGH: u64 = 1 << 32;
+
+        // The credential path in ids::prctl reads the same bounding-set bit.
+        assert_eq!(prctl([u64::from(PR_CAPBSET_READ), 0, 0, 0, 0, 0]), 1);
+        assert_eq!(prctl([HIGH | u64::from(PR_CAPBSET_READ), 0, 0, 0, 0, 0]), 1);
+
+        // Tagged-address controls stay EINVAL through the high-bit option.
+        for option in [PR_SET_TAGGED_ADDR_CTRL, PR_GET_TAGGED_ADDR_CTRL] {
+            assert_eq!(prctl([u64::from(option), 0, 0, 0, 0, 0]), -EINVAL);
+            assert_eq!(prctl([HIGH | u64::from(option), 0, 0, 0, 0, 0]), -EINVAL);
+        }
+
+        // PR_SET_VMA with no mapping at 0x1000 is EINVAL either way.
+        assert_eq!(
+            prctl([u64::from(PR_SET_VMA), 0, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_VMA), 0, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
+
+        // A high bit in arg2 is not PR_SET_VMA_ANON_NAME: the subcommand keeps
+        // all 64 bits and is rejected, with or without option upper bits.
+        assert_eq!(
+            prctl([u64::from(PR_SET_VMA), HIGH, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_VMA), HIGH, 0x1000, 0x4000, 0, 0]),
+            -EINVAL
+        );
+    }
+}

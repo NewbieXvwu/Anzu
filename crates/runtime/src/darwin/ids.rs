@@ -237,3 +237,47 @@ pub(super) fn prctl(a: [u64; 6]) -> Option<i64> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // linux/prctl.h
+    const PR_GET_KEEPCAPS: u32 = 7;
+    const PR_SET_KEEPCAPS: u32 = 8;
+    const PR_CAPBSET_READ: u32 = 23;
+
+    /// Linux `kernel/sys.c` declares prctl's `option` as `int`: only the low
+    /// 32 bits select the operation, while arg2..arg5 keep all 64 bits.
+    #[test]
+    fn prctl_option_keeps_low_32_bits() {
+        const HIGH: u64 = 1 << 32;
+        let chown = u64::from(crate::cred::CAP_CHOWN);
+
+        // The high-bit option reads the same bounding-set bit as the plain one.
+        assert_eq!(
+            prctl([u64::from(PR_CAPBSET_READ), chown, 0, 0, 0, 0]),
+            Some(1)
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_CAPBSET_READ), chown, 0, 0, 0, 0]),
+            Some(1)
+        );
+
+        // A setter with upper option bits still runs; a high bit in arg2 stays
+        // above the accepted range.
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_KEEPCAPS), 2, 0, 0, 0, 0]),
+            Some(-EINVAL)
+        );
+        assert_eq!(
+            prctl([HIGH | u64::from(PR_SET_KEEPCAPS), 1, 0, 0, 0, 0]),
+            Some(0)
+        );
+        assert_eq!(prctl([u64::from(PR_GET_KEEPCAPS), 0, 0, 0, 0, 0]), Some(1));
+        assert_eq!(prctl([u64::from(PR_SET_KEEPCAPS), 0, 0, 0, 0, 0]), Some(0));
+
+        // An unknown low word stays unknown when upper bits are set.
+        assert_eq!(prctl([HIGH | 0xdead, 0, 0, 0, 0, 0]), None);
+    }
+}
