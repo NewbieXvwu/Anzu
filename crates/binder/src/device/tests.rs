@@ -1479,3 +1479,19 @@ fn spawn_waits_for_the_last_idle_looper_and_respects_registration() {
     );
     send(&mut svc, Return::SpawnLooper);
 }
+
+#[test]
+fn replacement_receive_area_stays_untouched() {
+    let World {
+        mut svc,
+        mut client,
+        client_handle,
+        ..
+    } = world();
+    let base = svc.region + AREA_AT;
+    svc.host.mem = Arc::new(Mutex::new(vec![0xaa; 8 * REGION as usize]));
+    let call = client.call(client_handle, ECHO, TF_ONE_WAY, b"marker", &[]);
+    client.drain(&[call]);
+    let _ = svc.talk(&[], true, true);
+    assert_eq!(svc.get(base, 6), vec![0xaa; 6]);
+}
