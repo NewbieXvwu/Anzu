@@ -231,7 +231,7 @@ static void test_ready(enum call c) {
         long r = wait_call(c, ep, efd, -1, &during);
         int err = errno;
         if (r == -1) {
-            fprintf(stderr, "%s: EINTR with readiness, round %d\n", call_names[c], i);
+            fprintf(stderr, "%s: errno %d with readiness, round %d\n", call_names[c], err, i);
             ok &= err == EINTR && wait_call(c, ep, efd, 1000, &during) == 1;
         }
         ok &= r == 1;
