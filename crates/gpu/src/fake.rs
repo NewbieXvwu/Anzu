@@ -3,14 +3,16 @@
 //! Fake [`Backend`] implementation for unit tests on Linux.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anzu_abi::drm::{VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN};
 use anzu_abi::errno::{EINVAL, ENOENT};
 
 use crate::backend::{
-    Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, ResourceCreateBlobParams,
-    ResourceCreateParams, TransferParams,
+    Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, ExecBufferParams,
+    ResourceCreateBlobParams, ResourceCreateParams, TransferParams,
 };
+use crate::sync::Fence;
 
 #[derive(Debug)]
 struct FakeResource {
@@ -35,12 +37,16 @@ pub struct FakeBackend {
     unmapped_resources: Vec<u32>,
     transfers_to_host: Vec<TransferParams>,
     transfers_from_host: Vec<TransferParams>,
+    submitted_execbuffers: Vec<ExecBufferParams>,
+    fences: Vec<Arc<Fence>>,
+    next_fence_context: u64,
     destroyed_resources: Vec<u32>,
     fail_create_context: Option<i64>,
     fail_get_capset: Option<i64>,
     fail_create_resource: Option<i64>,
     fail_create_blob: Option<i64>,
     fail_map_blob: Option<i64>,
+    fail_execbuffer: Option<i64>,
 }
 
 impl Default for FakeBackend {
@@ -67,12 +73,16 @@ impl FakeBackend {
             unmapped_resources: Vec::new(),
             transfers_to_host: Vec::new(),
             transfers_from_host: Vec::new(),
+            submitted_execbuffers: Vec::new(),
+            fences: Vec::new(),
+            next_fence_context: 1,
             destroyed_resources: Vec::new(),
             fail_create_context: None,
             fail_get_capset: None,
             fail_create_resource: None,
             fail_create_blob: None,
             fail_map_blob: None,
+            fail_execbuffer: None,
         };
         backend.add_capset(
             CapsetInfo {
@@ -156,6 +166,11 @@ impl FakeBackend {
         self.fail_map_blob = errno;
     }
 
+    /// Forces `execbuffer` to fail with `errno`.
+    pub fn set_fail_execbuffer(&mut self, errno: Option<i64>) {
+        self.fail_execbuffer = errno;
+    }
+
     /// Contexts created via `VIRTGPU_CONTEXT_INIT` or implicit 3D ops, in order.
     pub fn created_contexts(&self) -> &[ContextInitParams] {
         &self.created_contexts
@@ -199,6 +214,40 @@ impl FakeBackend {
     /// Resource IDs destroyed when their last handle and last `DmaBuf` closed.
     pub fn destroyed_resources(&self) -> &[u32] {
         &self.destroyed_resources
+    }
+
+    /// `VIRTGPU_EXECBUFFER` submissions recorded, in call order.
+    pub fn submitted_execbuffers(&self) -> &[ExecBufferParams] {
+        &self.submitted_execbuffers
+    }
+
+    /// Fences created for `VIRTGPU_EXECBUFFER` submissions, in call order.
+    pub fn fences(&self) -> &[Arc<Fence>] {
+        &self.fences
+    }
+
+    /// Returns the most recently created submission fence, if any.
+    pub fn last_fence(&self) -> Option<Arc<Fence>> {
+        self.fences.last().cloned()
+    }
+
+    /// Signals the `index`-th recorded submission fence without error.
+    pub fn signal_fence(&self, index: usize) -> bool {
+        self.fences.get(index).is_some_and(|f| f.signal())
+    }
+
+    /// Signals the `index`-th recorded submission fence with an error status.
+    pub fn signal_fence_with_error(&self, index: usize, errno: i32) -> bool {
+        self.fences
+            .get(index)
+            .is_some_and(|f| f.signal_with_error(errno))
+    }
+
+    /// Signals every recorded submission fence without error.
+    pub fn signal_all_fences(&self) {
+        for fence in &self.fences {
+            fence.signal();
+        }
     }
 
     /// Whether `resource_id` is currently live in the backend.
@@ -323,6 +372,19 @@ impl Backend for FakeBackend {
         }
         self.transfers_from_host.push(*params);
         Ok(())
+    }
+
+    fn execbuffer(&mut self, params: &ExecBufferParams) -> Result<Arc<Fence>, i64> {
+        if let Some(err) = self.fail_execbuffer {
+            return Err(err);
+        }
+        let ctx = self.next_fence_context;
+        self.next_fence_context += 1;
+        let obj_name = format!("ctx{}-ring{}", params.ctx_id, params.ring_idx);
+        let fence = Fence::new("virtio_gpu", obj_name, ctx, 1);
+        self.submitted_execbuffers.push(params.clone());
+        self.fences.push(Arc::clone(&fence));
+        Ok(fence)
     }
 
     fn destroy_resource(&mut self, resource_id: u32) {

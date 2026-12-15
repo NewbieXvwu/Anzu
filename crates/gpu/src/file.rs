@@ -21,7 +21,8 @@
 //!   `virtio_gpu_get_caps_ioctl`, `virtio_gpu_context_init_ioctl`,
 //!   `virtio_gpu_resource_create_ioctl`, `virtio_gpu_resource_create_blob_ioctl`,
 //!   `virtio_gpu_resource_info_ioctl`, `virtio_gpu_map_ioctl`,
-//!   `virtio_gpu_transfer_to_host_ioctl`, `virtio_gpu_transfer_from_host_ioctl`
+//!   `virtio_gpu_transfer_to_host_ioctl`, `virtio_gpu_transfer_from_host_ioctl`,
+//!   `virtio_gpu_execbuffer_ioctl`, `virtio_gpu_wait_ioctl`
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -34,30 +35,33 @@ use anzu_abi::drm::{
     DRM_CAP_VBLANK_HIGH_CRTC, DRM_CLOEXEC, DRM_COMMAND_BASE, DRM_IOCTL_BASE, DRM_IOCTL_GEM_CLOSE,
     DRM_IOCTL_GET_CAP, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB,
     DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
-    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_GET_CAPS,
-    DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,
-    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
-    DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_PRIME_CAP_EXPORT,
-    DRM_PRIME_CAP_IMPORT, DRM_RDWR, DRM_VIRTGPU_CONTEXT_INIT, DRM_VIRTGPU_GET_CAPS,
-    DRM_VIRTGPU_GETPARAM, DRM_VIRTGPU_MAP, DRM_VIRTGPU_RESOURCE_CREATE,
+    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER,
+    DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP,
+    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB,
+    DRM_IOCTL_VIRTGPU_RESOURCE_INFO, DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,
+    DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT,
+    DRM_PRIME_CAP_IMPORT, DRM_RDWR, DRM_VIRTGPU_CONTEXT_INIT, DRM_VIRTGPU_EXECBUFFER,
+    DRM_VIRTGPU_GET_CAPS, DRM_VIRTGPU_GETPARAM, DRM_VIRTGPU_MAP, DRM_VIRTGPU_RESOURCE_CREATE,
     DRM_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_VIRTGPU_RESOURCE_INFO, DRM_VIRTGPU_TRANSFER_FROM_HOST,
-    DRM_VIRTGPU_TRANSFER_TO_HOST, VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE,
+    DRM_VIRTGPU_TRANSFER_TO_HOST, DRM_VIRTGPU_WAIT, VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE,
     VIRTGPU_BLOB_FLAG_USE_MAPPABLE, VIRTGPU_BLOB_FLAG_USE_SHAREABLE, VIRTGPU_BLOB_MEM_GUEST,
     VIRTGPU_BLOB_MEM_HOST3D, VIRTGPU_BLOB_MEM_HOST3D_GUEST, VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
     VIRTGPU_CONTEXT_PARAM_DEBUG_NAME, VIRTGPU_CONTEXT_PARAM_NUM_RINGS,
-    VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK, VIRTGPU_PARAM_3D_FEATURES,
-    VIRTGPU_PARAM_CAPSET_QUERY_FIX, VIRTGPU_PARAM_CONTEXT_INIT, VIRTGPU_PARAM_CROSS_DEVICE,
-    VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME, VIRTGPU_PARAM_HOST_VISIBLE, VIRTGPU_PARAM_RESOURCE_BLOB,
-    VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs,
+    VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK, VIRTGPU_EXECBUF_FENCE_FD_IN,
+    VIRTGPU_EXECBUF_FENCE_FD_OUT, VIRTGPU_EXECBUF_FLAGS, VIRTGPU_EXECBUF_RING_IDX,
+    VIRTGPU_PARAM_3D_FEATURES, VIRTGPU_PARAM_CAPSET_QUERY_FIX, VIRTGPU_PARAM_CONTEXT_INIT,
+    VIRTGPU_PARAM_CROSS_DEVICE, VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME, VIRTGPU_PARAM_HOST_VISIBLE,
+    VIRTGPU_PARAM_RESOURCE_BLOB, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs, VIRTGPU_WAIT_NOWAIT,
 };
-use anzu_abi::errno::{EEXIST, EINVAL, ENOENT, ENOSYS, ENOTTY, EOPNOTSUPP};
+use anzu_abi::errno::{EEXIST, EINVAL, ENOENT, ENOMEM, ENOSYS, ENOTTY, EOPNOTSUPP};
 
 use crate::backend::{
-    Backend, BlobMapping, ContextInitParams, MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN, MAX_RINGS,
-    ResourceCreateBlobParams, ResourceCreateParams, TransferBox, TransferParams,
+    Backend, BlobMapping, ContextInitParams, ExecBufferParams, MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN,
+    MAX_RINGS, ResourceCreateBlobParams, ResourceCreateParams, TransferBox, TransferParams,
 };
 use crate::gem::{DmaBuf, GemObject, GemTable, ResourceKind, ResourceOwner};
 use crate::mem::UserMemory;
+use crate::sync::SyncFile;
 
 /// Driver name returned by `DRM_IOCTL_VERSION` (`DRIVER_NAME` in
 /// `drivers/gpu/drm/virtio/virtgpu_drv.h`). Android's minigbm inspects this
@@ -99,6 +103,13 @@ const MAX_CONTEXT_INIT_PARAMS: u32 = 4;
 
 /// Size of `struct drm_virtgpu_context_set_param` on arm64 Linux (2 × `u64`).
 const CONTEXT_SET_PARAM_SIZE: usize = 16;
+
+/// Upper bound on command buffer length accepted by `VIRTGPU_EXECBUFFER`
+/// so a malformed guest size cannot exhaust host memory.
+const MAX_EXECBUFFER_CMD_SIZE: usize = 16 * 1024 * 1024;
+
+/// Upper bound on `num_bo_handles` accepted by `VIRTGPU_EXECBUFFER`.
+const MAX_EXECBUFFER_BO_HANDLES: u32 = 65_536;
 
 /// Stack scratch buffer size for ioctl argument staging, matching
 /// `stack_kdata[128]` in `drivers/gpu/drm/drm_ioctl.c`.
@@ -391,6 +402,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             n if n == ioc_nr(DRM_IOCTL_MODE_MAP_DUMB) => DRM_IOCTL_MODE_MAP_DUMB,
             n if n == ioc_nr(DRM_IOCTL_MODE_DESTROY_DUMB) => DRM_IOCTL_MODE_DESTROY_DUMB,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_MAP => DRM_IOCTL_VIRTGPU_MAP,
+            n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_EXECBUFFER => DRM_IOCTL_VIRTGPU_EXECBUFFER,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_GETPARAM => DRM_IOCTL_VIRTGPU_GETPARAM,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_CREATE => {
                 DRM_IOCTL_VIRTGPU_RESOURCE_CREATE
@@ -404,6 +416,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_TRANSFER_TO_HOST => {
                 DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST
             }
+            n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_WAIT => DRM_IOCTL_VIRTGPU_WAIT,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_GET_CAPS => DRM_IOCTL_VIRTGPU_GET_CAPS,
             n if n == DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_CREATE_BLOB => {
                 DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB
@@ -449,6 +462,9 @@ impl<B: Backend + 'static> DrmFile<B> {
             DRM_IOCTL_MODE_MAP_DUMB => self.ioctl_mode_map_dumb(&mut kbuf[..drv_size]),
             DRM_IOCTL_MODE_DESTROY_DUMB => self.ioctl_mode_destroy_dumb(&kbuf[..drv_size]),
             DRM_IOCTL_VIRTGPU_MAP => self.ioctl_virtgpu_map(&mut kbuf[..drv_size]),
+            DRM_IOCTL_VIRTGPU_EXECBUFFER => {
+                self.ioctl_virtgpu_execbuffer(&mut kbuf[..drv_size], mem)
+            }
             DRM_IOCTL_VIRTGPU_GETPARAM => self.ioctl_virtgpu_getparam(&kbuf[..drv_size], mem),
             DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => {
                 self.ioctl_virtgpu_resource_create(&mut kbuf[..drv_size])
@@ -462,6 +478,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST => {
                 self.ioctl_virtgpu_transfer_to_host(&kbuf[..drv_size])
             }
+            DRM_IOCTL_VIRTGPU_WAIT => self.ioctl_virtgpu_wait(&kbuf[..drv_size]),
             DRM_IOCTL_VIRTGPU_GET_CAPS => self.ioctl_virtgpu_get_caps(&kbuf[..drv_size], mem),
             DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB => {
                 self.ioctl_virtgpu_resource_create_blob(&mut kbuf[..drv_size], mem)
@@ -1080,6 +1097,139 @@ impl<B: Backend + 'static> DrmFile<B> {
         // Linux copies `sizeof(int)` (4 bytes) to `u64_to_user_ptr(param->value)`
         // (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, `virtio_gpu_getparam_ioctl`).
         mem.write(value_ptr, &value.to_le_bytes())
+    }
+
+    /// `DRM_IOCTL_VIRTGPU_EXECBUFFER` (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`,
+    /// `virtio_gpu_execbuffer_ioctl`).
+    fn ioctl_virtgpu_execbuffer(
+        &mut self,
+        kbuf: &mut [u8],
+        mem: &mut (impl UserMemory + ?Sized),
+    ) -> Result<(), i64> {
+        let flags = read_u32(kbuf, 0);
+        let cmd_size = read_u32(kbuf, 4);
+        let command_ptr = read_u64(kbuf, 8);
+        let bo_handles_ptr = read_u64(kbuf, 16);
+        let num_bo_handles = read_u32(kbuf, 24);
+        let fence_fd_in = read_i32(kbuf, 28);
+        let raw_ring_idx = read_u32(kbuf, 32);
+        let num_in_syncobjs = read_u32(kbuf, 40);
+        let num_out_syncobjs = read_u32(kbuf, 44);
+
+        let features = self.device.lock().unwrap().backend.features();
+        if !features.has_virgl_3d {
+            return Err(ENOSYS);
+        }
+        if (flags & !VIRTGPU_EXECBUF_FLAGS) != 0 {
+            return Err(EINVAL);
+        }
+        if num_in_syncobjs != 0 || num_out_syncobjs != 0 {
+            return Err(EINVAL);
+        }
+
+        self.ensure_context()?;
+        let ctx = self.context.as_ref().ok_or(EINVAL)?;
+        let ctx_id = ctx.ctx_id;
+
+        // `virtio_gpu_execbuffer_ioctl` in `drivers/gpu/drm/virtio/virtgpu_ioctl.c`
+        // rejects `VIRTGPU_EXECBUF_RING_IDX` when `ring_idx >= vfpriv->num_rings`.
+        let ring_idx = if (flags & VIRTGPU_EXECBUF_RING_IDX) != 0 {
+            if raw_ring_idx >= ctx.num_rings {
+                return Err(EINVAL);
+            }
+            raw_ring_idx
+        } else {
+            0
+        };
+
+        // Import input fence before `fence_fd` may be overwritten by an out-fence
+        // (`sync_file_get_fence` returning NULL maps to `-EINVAL` in
+        // `virtio_gpu_execbuffer_ioctl`).
+        let in_fence = if (flags & VIRTGPU_EXECBUF_FENCE_FD_IN) != 0 {
+            Some(mem.get_sync_file(fence_fd_in).map_err(|_| EINVAL)?)
+        } else {
+            None
+        };
+
+        // Resolve `bo_handles` via `drm_gem_objects_lookup` (`ENOENT` on missing
+        // handle, `EFAULT` on invalid guest pointer).
+        let mut bo_objects = Vec::new();
+        let mut bo_resource_ids = Vec::new();
+        if num_bo_handles > 0 {
+            if num_bo_handles > MAX_EXECBUFFER_BO_HANDLES {
+                return Err(ENOMEM);
+            }
+            let byte_len = (num_bo_handles as usize) * 4;
+            let mut raw_handles = vec![0u8; byte_len];
+            mem.read(bo_handles_ptr, &mut raw_handles)?;
+            bo_objects.reserve(num_bo_handles as usize);
+            bo_resource_ids.reserve(num_bo_handles as usize);
+            for chunk in raw_handles.as_chunks::<4>().0 {
+                let handle = u32::from_le_bytes(*chunk);
+                let obj = self.gem.get(handle).ok_or(ENOENT)?.clone();
+                bo_resource_ids.push(obj.resource_id);
+                bo_objects.push(obj);
+            }
+        }
+
+        // Copy command buffer (`memdup_user` when `exbuf->size > 0`).
+        let mut command = Vec::new();
+        if cmd_size > 0 {
+            let len = cmd_size as usize;
+            if len > MAX_EXECBUFFER_CMD_SIZE {
+                return Err(ENOMEM);
+            }
+            command.resize(len, 0);
+            mem.read(command_ptr, &mut command)?;
+        }
+
+        let wants_out_fence = (flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) != 0;
+        let params = ExecBufferParams {
+            ctx_id,
+            flags,
+            ring_idx,
+            command,
+            bo_resource_ids,
+            in_fence,
+            wants_out_fence,
+        };
+
+        let fence = self.device.lock().unwrap().backend.execbuffer(&params)?;
+
+        // Attach the submission fence to every referenced BO so `VIRTGPU_WAIT`
+        // synchronizes against it (`virtio_gpu_array_add_fence`).
+        for obj in &bo_objects {
+            obj.add_fence(Arc::clone(&fence));
+        }
+
+        if wants_out_fence {
+            let sync_name = format!(
+                "{}-{}-{}",
+                fence.driver_name(),
+                fence.obj_name(),
+                fence.seqno()
+            );
+            let sync_file = SyncFile::new(sync_name, fence);
+            let out_fd = mem.install_sync_file(sync_file)?;
+            write_i32(kbuf, 28, out_fd);
+        }
+
+        Ok(())
+    }
+
+    /// `DRM_IOCTL_VIRTGPU_WAIT` (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`,
+    /// `virtio_gpu_wait_ioctl`).
+    fn ioctl_virtgpu_wait(&self, kbuf: &[u8]) -> Result<(), i64> {
+        let handle = read_u32(kbuf, 0);
+        let flags = read_u32(kbuf, 4);
+
+        if (flags & !VIRTGPU_WAIT_NOWAIT) != 0 {
+            return Err(EINVAL);
+        }
+
+        let obj = self.gem.get(handle).ok_or(ENOENT)?.clone();
+        let nowait = (flags & VIRTGPU_WAIT_NOWAIT) != 0;
+        obj.wait_fences(nowait)
     }
 
     /// `DRM_IOCTL_VIRTGPU_GET_CAPS` (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`,

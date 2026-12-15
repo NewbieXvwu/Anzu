@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use anzu_abi::errno::{EBADF, EFAULT, ENOSYS};
 
 use crate::gem::DmaBuf;
+use crate::sync::SyncFile;
 
 /// Guest user-space memory and fd-table accessor used by [`crate::DrmFile::ioctl`].
 pub trait UserMemory {
@@ -39,6 +40,20 @@ pub trait UserMemory {
     /// `DRM_IOCTL_PRIME_FD_TO_HANDLE` (`dma_buf_get` in
     /// `drivers/dma-buf/dma-buf.c` returns `EBADF` for invalid fds).
     fn get_dmabuf(&self, _fd: i32) -> Result<DmaBuf, i64> {
+        Err(EBADF)
+    }
+
+    /// Installs an exported [`SyncFile`] as a guest file descriptor for
+    /// `VIRTGPU_EXECBUFFER` (`VIRTGPU_EXECBUF_FENCE_FD_OUT`) and
+    /// `SYNC_IOC_MERGE`.
+    fn install_sync_file(&mut self, _sync_file: SyncFile) -> Result<i32, i64> {
+        Err(ENOSYS)
+    }
+
+    /// Looks up a guest file descriptor as a [`SyncFile`] for
+    /// `VIRTGPU_EXECBUFFER` (`VIRTGPU_EXECBUF_FENCE_FD_IN`) and
+    /// `SYNC_IOC_MERGE` (`sync_file_fdget` in `drivers/dma-buf/sync_file.c`).
+    fn get_sync_file(&self, _fd: i32) -> Result<SyncFile, i64> {
         Err(EBADF)
     }
 
@@ -101,6 +116,7 @@ pub struct TestMemory {
     regions: Vec<Region>,
     next_fd: i32,
     dmabufs: BTreeMap<i32, DmaBuf>,
+    sync_files: BTreeMap<i32, SyncFile>,
 }
 
 impl Default for TestMemory {
@@ -117,6 +133,7 @@ impl TestMemory {
             regions: Vec::new(),
             next_fd: 10,
             dmabufs: BTreeMap::new(),
+            sync_files: BTreeMap::new(),
         }
     }
 
@@ -143,6 +160,17 @@ impl TestMemory {
     /// underlying [`DmaBuf`].
     pub fn close_dmabuf(&mut self, fd: i32) -> Option<DmaBuf> {
         self.dmabufs.remove(&fd)
+    }
+
+    /// Looks up a [`SyncFile`] previously installed in this test fd table.
+    pub fn sync_file(&self, fd: i32) -> Option<SyncFile> {
+        self.sync_files.get(&fd).cloned()
+    }
+
+    /// Closes a `sync_file` fd previously installed by `VIRTGPU_EXECBUFFER` or
+    /// `SYNC_IOC_MERGE`.
+    pub fn close_sync_file(&mut self, fd: i32) -> Option<SyncFile> {
+        self.sync_files.remove(&fd)
     }
 
     fn alloc_region(&mut self, bytes: &[u8], writable: bool) -> u64 {
@@ -225,5 +253,16 @@ impl UserMemory for TestMemory {
 
     fn get_dmabuf(&self, fd: i32) -> Result<DmaBuf, i64> {
         self.dmabufs.get(&fd).cloned().ok_or(EBADF)
+    }
+
+    fn install_sync_file(&mut self, sync_file: SyncFile) -> Result<i32, i64> {
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.sync_files.insert(fd, sync_file);
+        Ok(fd)
+    }
+
+    fn get_sync_file(&self, fd: i32) -> Result<SyncFile, i64> {
+        self.sync_files.get(&fd).cloned().ok_or(EBADF)
     }
 }

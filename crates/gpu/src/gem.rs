@@ -12,13 +12,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anzu_abi::drm::{
     VIRTGPU_BLOB_FLAG_USE_MAPPABLE, VIRTGPU_BLOB_MEM_GUEST, VIRTGPU_BLOB_MEM_HOST3D,
     VIRTGPU_BLOB_MEM_HOST3D_GUEST,
 };
-use anzu_abi::errno::EINVAL;
+use anzu_abi::errno::{EBUSY, EINVAL};
+
+use crate::sync::Fence;
 
 /// Ownership hook invoked when the final reference to a [`GemObject`] (all
 /// GEM handles across all files and all exported [`DmaBuf`]s) is dropped.
@@ -53,6 +55,10 @@ pub struct GemObject {
     /// Resource kind and blob metadata.
     pub kind: ResourceKind,
     owner: Option<Arc<dyn ResourceOwner>>,
+    /// Pending fences attached to this buffer object (mirrors `drm_gem_object.resv`
+    /// / `dma_resv` waited on by `virtio_gpu_wait_ioctl` in
+    /// `drivers/gpu/drm/virtio/virtgpu_ioctl.c`).
+    fences: Mutex<Vec<Arc<Fence>>>,
 }
 
 impl fmt::Debug for GemObject {
@@ -95,6 +101,7 @@ impl GemObject {
             mmap_offset: u64::from(resource_id) << 32,
             kind: ResourceKind::Classic,
             owner: None,
+            fences: Mutex::new(Vec::new()),
         }
     }
 
@@ -111,11 +118,45 @@ impl GemObject {
             mmap_offset,
             kind,
             owner: Some(owner),
+            fences: Mutex::new(Vec::new()),
         }
     }
 
     pub(crate) fn has_owner(&self) -> bool {
         self.owner.is_some()
+    }
+
+    /// Attaches a completion [`Fence`] to this buffer object (`dma_resv_add_fence`)
+    /// so subsequent `VIRTGPU_WAIT` calls synchronize against it.
+    pub fn add_fence(&self, fence: Arc<Fence>) {
+        let mut fences = self.fences.lock().unwrap();
+        fences.retain(|f| !f.is_signaled());
+        fences.push(fence);
+    }
+
+    /// Waits on all fences attached to this buffer object, following
+    /// `virtio_gpu_wait_ioctl` (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`) and
+    /// `dma_resv_wait_timeout`:
+    /// - If `nowait` is `true` and any attached fence is unsignalled, returns
+    ///   `Err(EBUSY)` without blocking.
+    /// - Otherwise blocks (without holding the internal lock) until every
+    ///   attached fence has signalled, then returns `Ok(())`.
+    pub fn wait_fences(&self, nowait: bool) -> Result<(), i64> {
+        let pending: Vec<Arc<Fence>> = {
+            let mut fences = self.fences.lock().unwrap();
+            fences.retain(|f| !f.is_signaled());
+            if fences.is_empty() {
+                return Ok(());
+            }
+            if nowait {
+                return Err(EBUSY);
+            }
+            fences.clone()
+        };
+        for fence in pending {
+            fence.wait();
+        }
+        Ok(())
     }
 
     /// Returns whether this object is a guest-only blob (`VIRTGPU_BLOB_MEM_GUEST`).
