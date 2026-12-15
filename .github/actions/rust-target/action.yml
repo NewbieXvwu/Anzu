@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Keeps Cargo's build output between runs. GitHub-hosted runners use
+# Swatinem/rust-cache; a self-hosted runner links target/ to its own
+# persistent directory, which checkout's clean leaves alone.
+name: rust-target
+description: Reuse Cargo build output between runs
+runs:
+  using: composite
+  steps:
+    - if: runner.environment == 'github-hosted'
+      uses: Swatinem/rust-cache@v2
+    - if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        dir=${ANZU_CACHE_DIR:-$HOME/anzu-cache}/target-$RUNNER_NAME
+        mkdir -p "$dir"
+        rm -rf target
+        ln -s "$dir" target
+        rm -rf "$dir/guest" "$dir/art-bionic"

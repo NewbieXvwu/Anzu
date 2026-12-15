@@ -1429,8 +1429,21 @@ mod darwin_diff {
         } else {
             None
         };
+        // XPACI/XPACD/XPACLRI of a pointer with bit 55 set strips against the
+        // host kernel's upper-half TCR_EL1 settings, which differ between
+        // Apple chips (TBI1/MTX1 on M5) and are never a Linux user address.
+        let xpac_rd = if word & 0xFFFF_FBE0 == 0xDAC1_43E0 {
+            Some((word & 0x1f) as usize)
+        } else if word == 0xD503_20FF {
+            Some(30)
+        } else {
+            None
+        };
         for i in 0..31 {
             if i as u32 == r || i == 18 {
+                continue;
+            }
+            if xpac_rd == Some(i) && (input.x[i] >> 55) & 1 == 1 {
                 continue;
             }
             if pacga_rd == Some(i) {
@@ -1702,7 +1715,12 @@ mod darwin_diff {
                 report.cases += 1;
 
                 if sig != 0 {
+                    // Darwin traps WFET/WFIT at EL0 (SIGILL); Linux sets
+                    // SCTLR_EL1.nTWE/nTWI, so they run there, as in the
+                    // interpreter.
+                    let wfxt = word & 0xFFFF_FFC0 == 0xD503_1000;
                     let ok = match sig {
+                        SIGILL if wfxt => exit.is_none(),
                         SIGILL => matches!(exit, Some(Exit::Undefined { .. })),
                         SIGSEGV | SIGBUS => matches!(exit, Some(Exit::Fault { .. })),
                         SIGTRAP => matches!(exit, Some(Exit::Brk { .. })),

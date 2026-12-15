@@ -14,6 +14,7 @@ mod ids;
 mod process;
 mod props;
 mod propsock;
+mod sched;
 mod signal;
 mod syscall;
 mod task;
@@ -453,7 +454,7 @@ pub(super) fn can_start(path: &str) -> Result<(), (i64, String)> {
         translated::open(&image_of(path).map_err(noexec)?).map_err(noexec)?;
     if let Some(i) = image.interpreter(&data) {
         // A missing interpreter is ENOENT, as on Linux.
-        if let Err(e) = fs::resolve(&i) {
+        if let Err(e) = process::executable(&i) {
             return Err((e, format!("{i}: guest errno {e}")));
         }
         let isme = image_header(&i).map_err(noexec)?.info.tp_mode == TpMode::Sme;
