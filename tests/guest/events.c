@@ -54,6 +54,38 @@ static void on_signal(int s) {
         caught++;
 }
 
+// timerfd_settime(2): sample the clock in the guest, not the timer model.
+// Bound the future wait so that using the wrong epoch fails without hanging.
+static int absolute_timer(clockid_t id) {
+    int fd = timerfd_create(id, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (fd < 0) return 0;
+    struct itimerspec it = {0};
+    uint64_t ticks;
+    int ok = clock_gettime(id, &it.it_value) == 0 &&
+             timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL) == 0 &&
+             read(fd, &ticks, sizeof ticks) == sizeof ticks && ticks == 1;
+    if (clock_gettime(id, &it.it_value)) ok = 0;
+    it.it_value.tv_nsec += 20000000;
+    if (it.it_value.tv_nsec >= 1000000000) {
+        it.it_value.tv_nsec -= 1000000000;
+        it.it_value.tv_sec++;
+    }
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    ok = ok && timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL) == 0 &&
+         poll(&p, 1, 2000) == 1 && read(fd, &ticks, sizeof ticks) == sizeof ticks && ticks == 1;
+    if (clock_gettime(id, &it.it_value)) ok = 0;
+    it.it_value.tv_nsec -= 50000000;
+    if (it.it_value.tv_nsec < 0) {
+        it.it_value.tv_nsec += 1000000000;
+        it.it_value.tv_sec--;
+    }
+    it.it_interval.tv_nsec = 10000000;
+    ok = ok && timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL) == 0 &&
+         read(fd, &ticks, sizeof ticks) == sizeof ticks && ticks >= 6;
+    close(fd);
+    return ok;
+}
+
 int main(void) {
     uint64_t v = 0;
     int e = eventfd(3, EFD_CLOEXEC);
@@ -98,6 +130,9 @@ int main(void) {
     if (read(nb, &v, 8) != 8) return 1;
     epoll_ctl(ep, EPOLL_CTL_DEL, inner, NULL);
     close(inner);
+
+    check("absolute CLOCK_MONOTONIC uses the guest clock", absolute_timer(CLOCK_MONOTONIC));
+    check("absolute CLOCK_BOOTTIME uses the guest clock", absolute_timer(CLOCK_BOOTTIME));
 
     int tf = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
     check("timerfd_create", tf >= 0);
