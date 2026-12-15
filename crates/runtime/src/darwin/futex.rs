@@ -153,14 +153,42 @@ pub(super) fn signalled(task: &Task) {
     }
 }
 
-/// Wakes one waiter on the word at `addr`, as a thread's exit does for its
-/// `clear_tid` word.
-pub(super) fn wake_one(addr: u64) {
-    if addr != 0 && addr.is_multiple_of(4) {
-        // SAFETY: the guest named this address for its thread id.
-        let word = unsafe { &*(addr as *const AtomicU32) };
-        TABLE.wake(word, 1);
+/// Runs `f` on the 32-bit futex word at guest address `addr`, or returns
+/// `None` when the guest maps no readable word there (or no writable one,
+/// when `write` is set). The address-space lock is held across the host
+/// check and the access, so a sibling thread's `munmap`, `mprotect` or
+/// `mremap` cannot remove or reprotect the page in between: the host
+/// access stays valid for as long as `f` runs. Callers must not hold a lock
+/// that any of those paths takes while calling this.
+fn with_word<R>(addr: u64, write: bool, f: impl FnOnce(&AtomicU32) -> R) -> Option<R> {
+    if addr == 0 || !addr.is_multiple_of(4) {
+        return None;
     }
+    let maps = super::vm::maps();
+    if !maps.covers(addr, 4) {
+        return None;
+    }
+    if guest::io_len(addr, 4, write) != Ok(4) {
+        return None;
+    }
+    // SAFETY: the address-space lock is held, so the guest's `munmap`,
+    // `mprotect` and `mremap` paths cannot unmap or reprotect this page
+    // before the access ends; the mapping covers the word and the host
+    // protection allows the access; and the address is 4-byte aligned, so
+    // it is a valid `AtomicU32`.
+    let word = unsafe { &*(addr as *const AtomicU32) };
+    Some(f(word))
+}
+
+/// Wakes one waiter on the word at `addr`, as a thread's exit does for its
+/// `clear_tid` word and the robust-list walk does for a woken lock. A word
+/// the guest protected or unmapped is not a futex word any more: waking it
+/// wakes nobody, as Linux's `futex_wake` does when `get_futex_key` fails
+/// with `EFAULT`.
+pub(super) fn wake_one(addr: u64) {
+    let _ = with_word(addr, false, |word| {
+        TABLE.wake(word, 1);
+    });
 }
 
 /// `set_robust_list(head, len)`, as `kernel/futex/syscalls.c` in Linux: a
@@ -218,18 +246,11 @@ impl robust::Memory for Memory {
     }
 
     fn compare_exchange(&mut self, addr: u64, old: u32, new: u32) -> Option<u32> {
-        if guest::io_len(addr, 4, true) != Ok(4) {
-            return None;
-        }
-        // SAFETY: an aligned word the host maps writable, which the exiting
-        // thread named as a lock; its other threads may unmap it meanwhile
-        // only as a guest race would on Linux too.
-        let word = unsafe { &*(addr as *const AtomicU32) };
-        Some(
+        with_word(addr, true, |word| {
             match word.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(v) | Err(v) => v,
-            },
-        )
+            }
+        })
     }
 
     fn wake(&mut self, addr: u64) {
