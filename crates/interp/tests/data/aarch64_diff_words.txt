@@ -3267,6 +3267,14 @@ d53b42a7 mrs x7, dit
 d51b42a1 msr dit, x1
 d51b42a8 msr dit, x8
 
+# [SSBS]
+d503403f msr ssbs, #0
+d503413f msr ssbs, #1
+d53b42c0 mrs x0, ssbs
+d53b42c7 mrs x7, ssbs
+d51b42c1 msr ssbs, x1
+d51b42c8 msr ssbs, x8
+
 # [USCAT]
 48dffc61 ldarh w1, [x3]
 88dffc61 ldar w1, [x3]

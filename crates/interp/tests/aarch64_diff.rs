@@ -160,6 +160,11 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         sysctls: &["hw.optional.arm.FEAT_DIT"],
     },
     ExtensionSpec {
+        name: "SSBS",
+        feature: Some(Features::SSBS),
+        sysctls: &["hw.optional.arm.FEAT_SSBS"],
+    },
+    ExtensionSpec {
         name: "USCAT",
         feature: Some(Features::USCAT),
         sysctls: &["hw.optional.arm.FEAT_LSE2"],
@@ -327,6 +332,9 @@ fn infer_group(asm: &str) -> &'static str {
     if matches!(mn, "msr" | "mrs") && ops.to_ascii_lowercase().contains("dit") {
         return "DIT";
     }
+    if matches!(mn, "msr" | "mrs") && ops.to_ascii_lowercase().contains("ssbs") {
+        return "SSBS";
+    }
     if mn.starts_with('f') && (ops.contains(".4h") || ops.contains(".8h") || ops.contains(".h[")) {
         return "ASIMDHP";
     }
@@ -445,6 +453,15 @@ fn classify(word: u32) -> (Class, u32) {
                     || matches!(word & 0xFFFF_FFE0, 0xD53B_42A0 | 0xD51B_42A0) =>
             {
                 (Class::Dit, word)
+            }
+            // MSR SSBS, #0/#1 and MSR SSBS, Xt only change PSTATE.SSBS. MRS Xt,
+            // SSBS stays out: the native thread's SSBS at entry is the host's,
+            // not the random state's.
+            0b110
+                if matches!(word, 0xD503_403F | 0xD503_413F)
+                    || word & 0xFFFF_FFE0 == 0xD51B_42C0 =>
+            {
+                (Class::Plain, word)
             }
             // DC CVAP (DPB) / DC CVADP (DPB2) with non-XZR address register.
             0b110

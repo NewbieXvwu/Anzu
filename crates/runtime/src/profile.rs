@@ -761,8 +761,9 @@ mod tests {
         assert_ne!(def.hwcap2() & HWCAP2_CSSC, 0);
         assert_ne!(def.hwcap2() & HWCAP2_HBC, 0);
         assert_ne!(def.hwcap2() & HWCAP2_WFXT, 0);
+        // The interpreter implements SSBS, so a host with it advertises it.
+        assert_ne!(def.hwcap() & HWCAP_SSBS, 0);
         // Host-only features absent from the interpreter stay off in default.
-        assert_eq!(def.hwcap() & HWCAP_SSBS, 0);
         assert_eq!(
             def.hwcap2() & (HWCAP2_EBF16 | HWCAP2_ECV | HWCAP2_AFP | HWCAP2_RPRES),
             0

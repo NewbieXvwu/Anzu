@@ -9,7 +9,7 @@
 //!
 //! Covers `KarpelesLab/nixvm` `CpuFeatures::INTERP` (revision
 //! `0d8142a7985750f0c95a5e6c56db06a7f640379f`) plus the Apple Silicon
-//! extensions implemented in Anzu (`CSSC`, `HBC`, `WFxT`).
+//! extensions implemented in Anzu (`CSSC`, `HBC`, `WFxT`, `SSBS`).
 
 /// Bitset of AArch64 user-space ISA extensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,7 +111,8 @@ pub const INTERP_FEATURES: Features = Features(
         | Features::BF16.bits()
         | Features::CSSC.bits()
         | Features::HBC.bits()
-        | Features::WFXT.bits(),
+        | Features::WFXT.bits()
+        | Features::SSBS.bits(),
 );
 
 /// Identification-register values corresponding to [`INTERP_FEATURES`].
