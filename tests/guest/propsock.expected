@@ -1,0 +1,5 @@
+peek one byte gives the first byte of the reply: ok
+peek four bytes gives the reply word: ok
+a second peek gives the same word: ok
+a normal read gets the reply word: ok
+the read after the reply is EOF: ok

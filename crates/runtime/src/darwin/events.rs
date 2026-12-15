@@ -190,7 +190,7 @@ pub(super) fn read(f: &File, buf: u64, len: u64) -> Option<i64> {
         Object::EventFd(e) => result(interruptible(|w| e.read(b, Some(w)))),
         Object::TimerFd(t) => result(interruptible(|w| t.read(b, Some(w)))),
         Object::Epoll(_) => -EINVAL,
-        Object::PropSock(p) => result(p.recv(b)),
+        Object::PropSock(p) => result(p.recv(b, false)),
         Object::Userfaultfd(u) => super::uffd::read(u, len),
     })
 }

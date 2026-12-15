@@ -1,0 +1,6 @@
+# Property contexts for the translated guest's static root. The runtime
+# builds /dev/__properties__ and the property service from this file and
+# system/build.prop, as init would; propsock tests the service's socket and
+# the property-service guest commands run against a full image root.
+ro.property_service.version u:object_r:property_service_version_prop:s0 exact int
+ro.build.version.sdk u:object_r:build_prop:s0 exact int
