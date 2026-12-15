@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anzu_abi::drm::{VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN};
 use anzu_abi::errno::{EINVAL, ENOENT};
@@ -23,8 +24,7 @@ static NEXT_FENCE_CONTEXT: AtomicU64 = AtomicU64::new(1);
 struct FenceWork {
     out_fence: Arc<Fence>,
     in_fence: Option<SyncFile>,
-    gpu_done: Arc<AtomicBool>,
-    gpu_error: Arc<AtomicI32>,
+    completion: Arc<Mutex<Option<i32>>>,
 }
 
 fn signal_out_fence(fence: &Fence, error: i32) -> bool {
@@ -37,13 +37,18 @@ fn signal_out_fence(fence: &Fence, error: i32) -> bool {
 
 impl FenceWork {
     fn complete(&self, error: i32) -> bool {
-        self.gpu_error.store(error, Ordering::Release);
-        let was_pending = !self.gpu_done.swap(true, Ordering::SeqCst);
+        {
+            let mut state = self.completion.lock().unwrap();
+            if state.is_some() {
+                return false;
+            }
+            *state = Some(error);
+        }
         let deps_done = self.in_fence.as_ref().is_none_or(|in_f| in_f.is_signaled());
         if deps_done {
             signal_out_fence(&self.out_fence, error);
         }
-        was_pending
+        true
     }
 }
 
@@ -421,15 +426,14 @@ impl Backend for FakeBackend {
         let ctx = NEXT_FENCE_CONTEXT.fetch_add(1, Ordering::Relaxed);
         let obj_name = format!("ctx{}-ring{}", params.ctx_id, params.ring_idx);
         let fence = Fence::new("virtio_gpu", obj_name, ctx, 1);
-        let gpu_done = Arc::new(AtomicBool::new(false));
-        let gpu_error = Arc::new(AtomicI32::new(0));
+        let completion = Arc::new(Mutex::new(None));
         if let Some(in_fence) = &params.in_fence {
             let out_c = Arc::clone(&fence);
-            let done_c = Arc::clone(&gpu_done);
-            let err_c = Arc::clone(&gpu_error);
+            let completion_c = Arc::clone(&completion);
             in_fence.on_signal(move || {
-                if done_c.load(Ordering::SeqCst) {
-                    signal_out_fence(&out_c, err_c.load(Ordering::Acquire));
+                let status = *completion_c.lock().unwrap();
+                if let Some(err) = status {
+                    signal_out_fence(&out_c, err);
                 }
             });
         }
@@ -438,8 +442,7 @@ impl Backend for FakeBackend {
         self.fence_works.push(FenceWork {
             out_fence: Arc::clone(&fence),
             in_fence: params.in_fence.clone(),
-            gpu_done,
-            gpu_error,
+            completion,
         });
         Ok(fence)
     }

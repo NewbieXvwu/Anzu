@@ -943,3 +943,119 @@ fn sync_file_info_consistent_when_signaled_during_copyout() {
     // After the call finishes, `f2` is indeed signalled.
     assert_eq!(merged.status(), 1);
 }
+
+#[test]
+fn fake_backend_ignores_duplicate_completion_while_in_fence_pending() {
+    use anzu_abi::errno::EIO;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Order 1: error then duplicate success while dependency A is pending -> EIO wins.
+    {
+        let mut file = DrmFile::new(FakeBackend::new());
+        let mut mem = TestMemory::new();
+
+        let fd_a = execbuffer(
+            &mut file,
+            &mut mem,
+            VIRTGPU_EXECBUF_FENCE_FD_OUT,
+            &[1],
+            &[],
+            -1,
+            0,
+        )
+        .unwrap();
+        let fd_b = execbuffer(
+            &mut file,
+            &mut mem,
+            VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT,
+            &[2],
+            &[],
+            fd_a,
+            0,
+        )
+        .unwrap();
+
+        let sync_a = mem.sync_file(fd_a).unwrap();
+        let sync_b = mem.sync_file(fd_b).unwrap();
+        let cb_count = Arc::new(AtomicUsize::new(0));
+        let cb_c = Arc::clone(&cb_count);
+        sync_b.fences()[0].on_signal(move || {
+            cb_c.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert!(file.with_backend_mut(|b| b.signal_fence_with_error(1, -(EIO as i32))));
+        assert!(!file.with_backend_mut(|b| b.signal_fence(1)));
+        assert_eq!(sync_b.status(), 0);
+        assert_eq!(cb_count.load(Ordering::SeqCst), 0);
+
+        assert!(file.with_backend_mut(|b| b.signal_fence(0)));
+        assert_eq!(sync_a.status(), 1);
+        assert_eq!(cb_count.load(Ordering::SeqCst), 1);
+
+        let info_buf = mem.alloc(80);
+        let mut info = [0u8; 56];
+        put_u32(&mut info, 40, 1);
+        put_u64(&mut info, 48, info_buf);
+        sync_b
+            .ioctl(SYNC_IOC_FILE_INFO, &mut info, &mut mem)
+            .unwrap();
+        assert_eq!(get_i32(&info, 32), -(EIO as i32));
+        let entry = mem.read_vec(info_buf, 80).unwrap();
+        assert_eq!(get_i32(&entry, 64), -(EIO as i32));
+    }
+
+    // Order 2: success then duplicate error while dependency A is pending -> success wins.
+    {
+        let mut file = DrmFile::new(FakeBackend::new());
+        let mut mem = TestMemory::new();
+
+        let fd_a = execbuffer(
+            &mut file,
+            &mut mem,
+            VIRTGPU_EXECBUF_FENCE_FD_OUT,
+            &[1],
+            &[],
+            -1,
+            0,
+        )
+        .unwrap();
+        let fd_b = execbuffer(
+            &mut file,
+            &mut mem,
+            VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT,
+            &[2],
+            &[],
+            fd_a,
+            0,
+        )
+        .unwrap();
+
+        let sync_a = mem.sync_file(fd_a).unwrap();
+        let sync_b = mem.sync_file(fd_b).unwrap();
+        let cb_count = Arc::new(AtomicUsize::new(0));
+        let cb_c = Arc::clone(&cb_count);
+        sync_b.fences()[0].on_signal(move || {
+            cb_c.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert!(file.with_backend_mut(|b| b.signal_fence(1)));
+        assert!(!file.with_backend_mut(|b| b.signal_fence_with_error(1, -(EIO as i32))));
+        assert_eq!(sync_b.status(), 0);
+        assert_eq!(cb_count.load(Ordering::SeqCst), 0);
+
+        assert!(file.with_backend_mut(|b| b.signal_fence(0)));
+        assert_eq!(sync_a.status(), 1);
+        assert_eq!(cb_count.load(Ordering::SeqCst), 1);
+
+        let info_buf = mem.alloc(80);
+        let mut info = [0u8; 56];
+        put_u32(&mut info, 40, 1);
+        put_u64(&mut info, 48, info_buf);
+        sync_b
+            .ioctl(SYNC_IOC_FILE_INFO, &mut info, &mut mem)
+            .unwrap();
+        assert_eq!(get_i32(&info, 32), 1);
+        let entry = mem.read_vec(info_buf, 80).unwrap();
+        assert_eq!(get_i32(&entry, 64), 1);
+    }
+}
