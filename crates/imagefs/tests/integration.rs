@@ -150,6 +150,12 @@ fn verify_common_image(fs: &dyn ImageFs, check_ext4_extra_xattrs: bool) {
     // 6. Error mapping to Linux errno values
     assert_eq!(fs.lookup("/does/not/exist"), Err(ENOENT));
     assert_eq!(fs.lookup("/hello.txt/child"), Err(ENOTDIR));
+    assert_eq!(fs.lookup("/hello.txt/."), Err(ENOTDIR));
+    assert_eq!(fs.lookup("/hello.txt/./."), Err(ENOTDIR));
+    assert_eq!(fs.lookup("/dir/."), Ok(dir_node));
+    assert_eq!(fs.lookup("/dir/./sub"), Ok(sub_node));
+    assert_eq!(fs.lookup("/."), Ok(root));
+    assert_eq!(fs.lookup("."), Ok(root));
     assert_eq!(fs.readdir("/hello.txt"), Err(ENOTDIR));
     assert_eq!(fs.readlink("/hello.txt"), Err(EINVAL));
     let mut tmp = [0u8; 8];
