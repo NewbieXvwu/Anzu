@@ -736,6 +736,7 @@ mod tests {
 
         // Process is reaped -> EPOLLHUP is also reported.
         rec.mark_reaped();
+        assert_eq!(Pidfd::open(rec.clone(), 0).err(), Some(ESRCH));
         assert_eq!(pfd.poll_events(), EPOLLIN | EPOLLRDNORM | EPOLLHUP);
         let n = ep.wait(&mut out, Some(Duration::ZERO), None).unwrap();
         assert_eq!(n, 1);
