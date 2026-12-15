@@ -175,8 +175,8 @@ impl Userfaultfd {
 
     /// Implements `read(2)` on a `userfaultfd` in SIGBUS mode.
     ///
-    /// Returns `EINVAL` if `buf.len() < UFFD_MSG_SIZE` (32 bytes), `EBADF` if
-    /// closed, `EAGAIN` if non-blocking, and otherwise blocks until interrupted
+    /// Returns EINVAL before UFFDIO_API or for a short buffer, EBADF if
+    /// closed, EAGAIN if non-blocking, and otherwise blocks until interrupted
     /// (`EINTR`) or closed (`EBADF`) because no events are ever queued.
     pub fn read(&self, buf: &mut [u8], waiter: Option<&Waiter>) -> Result<usize, i64> {
         if buf.len() < UFFD_MSG_SIZE {
@@ -188,6 +188,9 @@ impl Userfaultfd {
                 let st = self.state.lock().unwrap();
                 if st.closed {
                     return Err(EBADF);
+                }
+                if !st.initialized {
+                    return Err(EINVAL);
                 }
                 if st.nonblock {
                     return Err(EAGAIN);
@@ -241,9 +244,10 @@ impl Pollable for Userfaultfd {
     }
 
     fn poll_events(&self) -> u32 {
-        // Linux userfaultfd_poll returns EPOLLERR until the UFFDIO_API
-        // handshake completes; in SIGBUS mode no messages are queued afterwards.
-        if self.is_initialized() {
+        // Linux userfaultfd_poll requires both a completed handshake
+        // and O_NONBLOCK. In SIGBUS mode no messages are queued.
+        let st = self.state.lock().unwrap();
+        if !st.closed && st.initialized && st.nonblock {
             0
         } else {
             anzu_abi::uapi::EPOLLERR
@@ -1225,20 +1229,9 @@ mod tests {
         assert!(!u.is_initialized());
         assert_eq!(u.poll_events(), anzu_abi::uapi::EPOLLERR);
 
-        // Non-blocking read: too-small buffer -> EINVAL; full buffer -> EAGAIN.
+        // The API handshake precedes the empty-queue check.
         assert_eq!(u.read(&mut [0u8; 16], None), Err(EINVAL));
-        assert_eq!(u.read(&mut [0u8; UFFD_MSG_SIZE], None), Err(EAGAIN));
-
-        // Blocking read interrupted -> EINTR.
-        u.set_nonblock(false);
-        let waiter = Arc::new(Waiter::new());
-        let waiter_int = Arc::clone(&waiter);
-        let u_bg = Arc::clone(&u);
-        let t = thread::spawn(move || u_bg.read(&mut [0u8; UFFD_MSG_SIZE], Some(&waiter)));
-        thread::sleep(Duration::from_millis(15));
-        waiter_int.interrupt();
-        assert_eq!(t.join().unwrap(), Err(EINTR));
-        u.set_nonblock(true);
+        assert_eq!(u.read(&mut [0u8; UFFD_MSG_SIZE], None), Err(EINVAL));
 
         // Other ioctls before UFFDIO_API -> EINVAL.
         let reg = Registry::new();
@@ -1283,6 +1276,17 @@ mod tests {
         assert!(u.is_initialized());
         assert_eq!(u.poll_events(), 0);
         assert_eq!(u.read(&mut [0u8; UFFD_MSG_SIZE], None), Err(EAGAIN));
+
+        // Blocking read interrupted -> EINTR.
+        u.set_nonblock(false);
+        let waiter = Arc::new(Waiter::new());
+        let waiter_int = Arc::clone(&waiter);
+        let u_bg = Arc::clone(&u);
+        let t = thread::spawn(move || u_bg.read(&mut [0u8; UFFD_MSG_SIZE], Some(&waiter)));
+        thread::sleep(Duration::from_millis(15));
+        waiter_int.interrupt();
+        assert_eq!(t.join().unwrap(), Err(EINTR));
+        u.set_nonblock(true);
 
         // Second UFFDIO_API -> EINVAL.
         let mut second = uffdio_api {
