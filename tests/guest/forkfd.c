@@ -394,10 +394,20 @@ static int run_exec(char *self) {
     if (fd30 != 30 || fd_oclo < 0 || fd32 != 32 || fd33 != 33 || fd34 != 34 || fd35 != 35)
         return 1;
     if (syscall(SYS_close_range, 34U, 34U, CLOSE_RANGE_CLOEXEC) != 0) return 1;
+    // A pipe in the process table whose write end is closed only after the
+    // unshare: the old table still holds it, and execve must release that
+    // table so the reader sees EOF in the new program.
+    int oldpipe[2];
+    if (pipe2(oldpipe, O_NONBLOCK) != 0) return 1;
+    int fd48 = dup3(oldpipe[0], 48, 0), fd49 = dup3(oldpipe[1], 49, 0);
+    close(oldpipe[0]);
+    close(oldpipe[1]);
+    if (fd48 != 48 || fd49 != 49) return 1;
     // Unshare first, then close 35 only in this thread's private table:
     // execve must act on that table, so 35 is closed and 34 (CLOEXEC in
     // both tables) is closed too.
     if (syscall(SYS_close_range, 35U, 35U, CLOSE_RANGE_UNSHARE) != 0) return 1;
+    close(49);
 
     uintptr_t probe = 0x10010000000ULL;
     void *p = MAP_FAILED;
@@ -434,6 +444,9 @@ static int run_exec_child(const char *addr_str, const char *fd_str) {
     int c35 = fcntl(35, F_GETFD) == -1 && errno == EBADF;
     check("cloexec descriptors closed by execve", c31 && c32 && c33 && c34 && c35);
     close(30);
+    char c;
+    check("old descriptor table released by execve", read(48, &c, 1) == 0);
+    close(48);
 
     uintptr_t addr = (uintptr_t)strtoull(addr_str, NULL, 16);
     void *p = mmap((void *)addr, 16384, PROT_READ | PROT_WRITE,

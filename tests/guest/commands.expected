@@ -90,6 +90,7 @@ signal mask kept: ok
 $ /data/local/tmp/forkfd exec
 non-cloexec descriptor kept across execve: ok
 cloexec descriptors closed by execve: ok
+old descriptor table released by execve: ok
 clear_tid cleared by execve: ok
 $ /system/bin/sh -c '/system/bin/toybox grep -q "^Features" /proc/cpuinfo && echo cpuinfo-features'
 cpuinfo-features
