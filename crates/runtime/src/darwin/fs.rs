@@ -9,6 +9,7 @@
 //! system properties ([`super::props`]).
 
 use std::ffi::CString;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirEntryExt, FileTypeExt};
 use std::path::Path;
@@ -94,8 +95,9 @@ enum Target {
     Link(String),
     /// A synthetic directory.
     Dir,
-    /// A synthetic read-only file and what it holds.
+    /// Read-only text in procfs or selinuxfs.
     Text(Vec<u8>),
+    SelinuxText(Vec<u8>),
     /// A binder device file.
     Device,
     /// A file of `/dev/__properties__` ([`super::props`]), by name.
@@ -106,6 +108,23 @@ enum Target {
 const SELINUXFS: &str = "/sys/fs/selinux";
 /// `SELINUX_MAGIC`, selinuxfs's `f_type`.
 const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
+/// linux/magic.h: PROC_SUPER_MAGIC.
+const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+
+#[derive(Clone, Copy)]
+pub(super) enum TextFs {
+    Proc,
+    Selinux,
+}
+
+impl TextFs {
+    fn magic(self) -> u64 {
+        match self {
+            Self::Proc => PROC_SUPER_MAGIC,
+            Self::Selinux => SELINUX_MAGIC,
+        }
+    }
+}
 
 /// A permissive selinuxfs, enough for libselinux to see SELinux on and
 /// allow everything: `status` (`struct selinux_kernel_status`: version 1,
@@ -114,13 +133,13 @@ const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
 fn selinuxfs(rest: &str) -> Result<Target, i64> {
     match rest {
         "" => Ok(Target::Dir),
-        "/status" => Ok(Target::Text(
+        "/status" => Ok(Target::SelinuxText(
             [1u32, 0, 0, 0, 0]
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
                 .collect(),
         )),
-        "/enforce" | "/deny_unknown" => Ok(Target::Text(b"0".to_vec())),
+        "/enforce" | "/deny_unknown" => Ok(Target::SelinuxText(b"0".to_vec())),
         _ => Err(ENOENT),
     }
 }
@@ -379,7 +398,8 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::File(r)) => r,
             Ok(Target::Link(_)) => return -ELOOP,
             Ok(Target::Dir) => return -EACCES,
-            Ok(Target::Text(t)) => return open_text(&t, f),
+            Ok(Target::Text(t)) => return open_text(&t, f, TextFs::Proc),
+            Ok(Target::SelinuxText(t)) => return open_text(&t, f, TextFs::Selinux),
             Ok(Target::Device) => return super::binder::open(&path, f),
             Ok(Target::Prop(name)) => {
                 return super::props::open(name, f);
@@ -398,7 +418,7 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
 
 /// A synthetic file as an unlinked copy of its text, which can be read,
 /// seeked and mapped.
-fn open_text(text: &[u8], f: i32) -> i64 {
+fn open_text(text: &[u8], f: i32, text_fs: TextFs) -> i64 {
     if f & libc::O_ACCMODE != libc::O_RDONLY {
         return -EACCES;
     }
@@ -424,7 +444,10 @@ fn open_text(text: &[u8], f: i32) -> i64 {
         unsafe { libc::close(fd) };
         return -EIO;
     }
-    files::install_host(fd, None, f & libc::O_CLOEXEC != 0)
+    // SAFETY: mkstemp returned a fresh descriptor, owned here until install.
+    let mut file = files::File::new(unsafe { OwnedFd::from_raw_fd(fd) }, None);
+    file.text_fs = Some(text_fs);
+    files::install(file, f & libc::O_CLOEXEC != 0)
 }
 
 pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
@@ -523,6 +546,29 @@ fn linux_statx(s: &libc::stat, buf: u64) -> i64 {
     guest::output(buf, &b, 0)
 }
 
+// The unlinked host copy holds bytes only. Its permissions, size and
+// link count are not the guest's synthetic metadata.
+fn text_stat(s: &mut libc::stat) {
+    s.st_mode = libc::S_IFREG | 0o444;
+    s.st_nlink = 1;
+    s.st_size = 0;
+}
+
+pub(super) fn stat_file(file: &files::File, buf: u64, emit: fn(&libc::stat, u64) -> i64) -> i64 {
+    // SAFETY: a zeroed stat is a valid output buffer for both paths.
+    let mut s: libc::stat = unsafe { std::mem::zeroed() };
+    if file.text_fs.is_some() {
+        text_stat(&mut s);
+    } else {
+        // SAFETY: the file holds the descriptor and s is a valid out-buffer.
+        let r = ret(unsafe { libc::fstat(file.fd(), &mut s) }.into());
+        if r != 0 {
+            return r;
+        }
+    }
+    emit(&s, buf)
+}
+
 fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u64) -> i64) -> i64 {
     let path = match guest::path(path) {
         Ok(p) if p.is_empty() && flags & AT_EMPTY_PATH == 0 => return -ENOENT,
@@ -531,15 +577,14 @@ fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u6
         Ok(p) => p,
         Err(e) => return -e,
     };
+    // SAFETY: a zeroed stat is a valid output buffer.
     let mut s: libc::stat = unsafe { std::mem::zeroed() };
     if path.is_empty() {
         let file = match files::get(dirfd) {
             Ok(f) => f,
             Err(e) => return -e,
         };
-        // SAFETY: s is a valid out-buffer.
-        let r = ret(unsafe { libc::fstat(file.fd(), &mut s) }.into());
-        return if r == 0 { emit(&s, buf) } else { r };
+        return stat_file(&file, buf, emit);
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let r = with(|fs| match fs.target(dirfd, &path, follow) {
@@ -563,10 +608,8 @@ fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u6
             s.st_nlink = 2;
             0
         }
-        Ok(Target::Text(_)) => {
-            // As on Linux, a /proc file has size 0.
-            s.st_mode = libc::S_IFREG | 0o444;
-            s.st_nlink = 1;
+        Ok(Target::Text(_) | Target::SelinuxText(_)) => {
+            text_stat(&mut s);
             0
         }
         Ok(Target::Device) => {
@@ -606,9 +649,10 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     }
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
-        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) | Ok(Target::Prop(_)) => {
-            Err(EINVAL)
-        }
+        Ok(Target::Dir)
+        | Ok(Target::Text(_) | Target::SelinuxText(_))
+        | Ok(Target::Device)
+        | Ok(Target::Prop(_)) => Err(EINVAL),
         Ok(Target::File(r)) => std::fs::read_link(&r.host)
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(|e| {
@@ -753,7 +797,11 @@ pub fn fstatfs(fd: i32, buf: u64) -> i64 {
     // SAFETY: s is a valid out-buffer.
     let r = ret(unsafe { libc::fstatfs(file.fd(), &mut s) }.into());
     if r == 0 {
-        linux_statfs(&s, buf, EXT4_SUPER_MAGIC)
+        linux_statfs(
+            &s,
+            buf,
+            file.text_fs.map_or(EXT4_SUPER_MAGIC, TextFs::magic),
+        )
     } else {
         r
     }
@@ -764,9 +812,27 @@ pub fn statfs(path: u64, buf: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return -e,
     };
-    let host = match with(|fs| fs.target(AT_FDCWD, &path, true)) {
-        Ok(Target::File(r)) => r.host,
-        Ok(_) => with(|fs| fs.root.host_root().to_owned()),
+    let (host, magic) = match with(|fs| {
+        let target = fs.target(AT_FDCWD, &path, true)?;
+        let magic = match target {
+            Target::File(r) => return Ok((r.host, EXT4_SUPER_MAGIC)),
+            Target::Text(_) => TextFs::Proc.magic(),
+            Target::SelinuxText(_) => TextFs::Selinux.magic(),
+            Target::Dir => {
+                let g = crate::vfs::normalize(&fs.cwd, &path);
+                if g == SELINUXFS {
+                    SELINUX_MAGIC
+                } else if g.starts_with("/proc/") {
+                    PROC_SUPER_MAGIC
+                } else {
+                    EXT4_SUPER_MAGIC
+                }
+            }
+            _ => EXT4_SUPER_MAGIC,
+        };
+        Ok::<_, i64>((fs.root.host_root().to_owned(), magic))
+    }) {
+        Ok(pair) => pair,
         Err(e) => return -e,
     };
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
@@ -775,12 +841,6 @@ pub fn statfs(path: u64, buf: u64) -> i64 {
     if r != 0 {
         return r;
     }
-    let g = with(|fs| crate::vfs::normalize(&fs.cwd, &path));
-    let magic = if g == SELINUXFS || g.starts_with("/sys/fs/selinux/") {
-        SELINUX_MAGIC
-    } else {
-        EXT4_SUPER_MAGIC
-    };
     linux_statfs(&s, buf, magic)
 }
 

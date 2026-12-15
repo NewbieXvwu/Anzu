@@ -37,6 +37,8 @@ pub(super) struct File {
     /// The guest path it was opened at, for `*at` calls, `fchdir` and
     /// `/proc/self/fd`.
     pub path: Option<String>,
+    /// Guest identity of a synthetic text file, shared by all duplicates.
+    pub text_fs: Option<super::fs::TextFs>,
     /// A directory's entries and position, once `getdents64` reads it.
     pub dir: Mutex<Option<Dir>>,
     /// The binder process it opened, if it is a binder device file; that
@@ -65,6 +67,7 @@ impl File {
         Self {
             host,
             path,
+            text_fs: None,
             dir: Mutex::new(None),
             binder: None,
             object: None,

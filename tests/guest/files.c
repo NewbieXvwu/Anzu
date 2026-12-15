@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <linux/magic.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 static int failures;
@@ -28,6 +30,38 @@ static int reads_greeting(const char *path) {
     int ok = fgets(buf, sizeof buf, f) && strcmp(buf, "hello from the guest root\n") == 0;
     fclose(f);
     return ok;
+}
+
+static int same_metadata(const char *path, unsigned long magic) {
+    struct stat by_path, by_fd, by_dup, empty;
+    struct statfs fs, fd_fs, dup_fs;
+    if (stat(path, &by_path) || statfs(path, &fs)) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int other = dup(fd);
+    int ok = other >= 0 && !syscall(SYS_fstat, fd, &by_fd) && !fstatfs(fd, &fd_fs);
+    close(fd);
+    ok = ok && !fstat(other, &by_dup) && !fstatfs(other, &dup_fs) &&
+         !syscall(SYS_newfstatat, other, "", &empty, AT_EMPTY_PATH) &&
+         by_path.st_mode == by_fd.st_mode && by_path.st_size == by_fd.st_size &&
+         by_path.st_mode == by_dup.st_mode && by_path.st_size == by_dup.st_size &&
+         by_path.st_mode == empty.st_mode && by_path.st_size == empty.st_size &&
+         (!magic || (unsigned long)fs.f_type == magic) &&
+         fs.f_type == fd_fs.f_type && fs.f_type == dup_fs.f_type;
+    if (other >= 0) close(other);
+    return ok;
+}
+
+static void check_metadata(const char *regular) {
+    // qemu-user synthesizes /proc/cpuinfo in a temporary file on open.
+    // boot_id is synthetic in Anzu but remains a procfs file on Linux and qemu-user.
+    check("procfs metadata after dup",
+          same_metadata("/proc/sys/kernel/random/boot_id", PROC_SUPER_MAGIC));
+    const char *selinux = "/sys/fs/selinux/enforce";
+    struct stat st;
+    check("selinuxfs metadata when present", (stat(selinux, &st) && errno == ENOENT) ||
+          same_metadata(selinux, SELINUX_MAGIC));
+    check("ordinary file metadata after dup", same_metadata(regular, 0));
 }
 
 static int cmp(const void *a, const void *b) {
@@ -130,6 +164,7 @@ int main(void) {
     check("lstat sees the link", lstat("/etc/link-abs", &st) == 0 && S_ISLNK(st.st_mode));
     check("stat follows it", stat("/etc/link-abs", &st) == 0 && S_ISREG(st.st_mode));
 
+    check_metadata("/etc/greeting.txt");
     check("mkdir", mkdir("/scratch", 0755) == 0);
     fd = open("/scratch/a.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     check("create and write", fd >= 0 && write(fd, "abc", 3) == 3);

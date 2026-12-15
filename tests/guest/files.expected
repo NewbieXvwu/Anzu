@@ -16,6 +16,9 @@ file as directory gives ENOTDIR: ok
 link loop gives ELOOP: ok
 lstat sees the link: ok
 stat follows it: ok
+procfs metadata after dup: ok
+selinuxfs metadata when present: ok
+ordinary file metadata after dup: ok
 mkdir: ok
 create and write: ok
 rename: ok
