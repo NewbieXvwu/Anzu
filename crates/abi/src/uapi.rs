@@ -695,6 +695,7 @@ pub const SCHED_FLAG_ALL: u32 = 127;
 pub const SCHED_GETATTR_FLAG_DL_DYNAMIC: u32 = 1;
 pub const SCHED_ATTR_SIZE_VER0: u32 = 48;
 pub const SCHED_ATTR_SIZE_VER1: u32 = 56;
+pub const SCHED_OTHER: u32 = 0;
 pub const PIDFD_NONBLOCK: u32 = 2048;
 pub const PIDFD_THREAD: u32 = 128;
 pub const PIDFD_SIGNAL_THREAD: u32 = 1;
@@ -2667,6 +2668,18 @@ const _: () = {
         [::core::mem::offset_of!(sched_attr, sched_util_min) - 48usize];
     ["Offset of field: sched_attr::sched_util_max"]
         [::core::mem::offset_of!(sched_attr, sched_util_max) - 52usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sched_param {
+    pub sched_priority: ::core::ffi::c_int,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of sched_param"][::core::mem::size_of::<sched_param>() - 4usize];
+    ["Alignment of sched_param"][::core::mem::align_of::<sched_param>() - 4usize];
+    ["Offset of field: sched_param::sched_priority"]
+        [::core::mem::offset_of!(sched_param, sched_priority) - 0usize];
 };
 pub type in_addr_t = u32;
 #[repr(C)]
