@@ -4,13 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use anzu_abi::drm::{VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN};
 use anzu_abi::errno::{EINVAL, ENOENT};
 
 use crate::backend::{
     Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, ResourceCreateBlobParams,
     ResourceCreateParams, TransferParams,
 };
+use crate::capset::{CapsetId, CapsetList, CapsetPayload};
 
 #[derive(Debug)]
 struct FakeResource {
@@ -24,8 +24,7 @@ struct FakeResource {
 #[derive(Debug)]
 pub struct FakeBackend {
     features: BackendFeatures,
-    capsets: Vec<CapsetInfo>,
-    capset_data: BTreeMap<(u32, u32), Vec<u8>>,
+    capsets: CapsetList,
     created_contexts: Vec<ContextInitParams>,
     destroyed_contexts: Vec<u32>,
     created_resources: Vec<(u32, ResourceCreateParams)>,
@@ -51,13 +50,13 @@ impl Default for FakeBackend {
 
 impl FakeBackend {
     /// Creates a fake backend with Android virtio-gpu/gfxstream defaults:
-    /// 3D, blob resources, host-visible memory, context init, KMS, and two
-    /// capsets (`GFXSTREAM_VULKAN` and `CROSS_DOMAIN`).
+    /// 3D, blob resources, host-visible memory, context init, KMS, and the
+    /// Cuttlefish `gfxstream_guest_angle` typed capset list
+    /// (`GFXSTREAM_VULKAN`, `GFXSTREAM_COMPOSER`, and `CROSS_DOMAIN`).
     pub fn new() -> Self {
-        let mut backend = Self {
+        Self {
             features: BackendFeatures::default(),
-            capsets: Vec::new(),
-            capset_data: BTreeMap::new(),
+            capsets: CapsetList::gfxstream_guest_angle_default(),
             created_contexts: Vec::new(),
             destroyed_contexts: Vec::new(),
             created_resources: Vec::new(),
@@ -73,31 +72,13 @@ impl FakeBackend {
             fail_create_resource: None,
             fail_create_blob: None,
             fail_map_blob: None,
-        };
-        backend.add_capset(
-            CapsetInfo {
-                id: VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN,
-                max_version: 1,
-                max_size: 16,
-            },
-            0,
-            b"gfxstream-vk-v0!".to_vec(),
-        );
-        backend.set_capset_data(
-            VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN,
-            1,
-            b"gfxstream-vk-v1!".to_vec(),
-        );
-        backend.add_capset(
-            CapsetInfo {
-                id: VIRTGPU_DRM_CAPSET_CROSS_DOMAIN,
-                max_version: 0,
-                max_size: 8,
-            },
-            0,
-            b"crossdom".to_vec(),
-        );
-        backend
+        }
+    }
+
+    /// Replaces the advertised [`CapsetList`].
+    pub fn with_capsets(mut self, capsets: CapsetList) -> Self {
+        self.capsets = capsets;
+        self
     }
 
     /// Replaces the device feature flags.
@@ -115,20 +96,23 @@ impl FakeBackend {
     /// `capset_id_mask == 0`).
     pub fn without_capsets(mut self) -> Self {
         self.capsets.clear();
-        self.capset_data.clear();
         self
     }
 
-    /// Registers a capset and its payload for `version`.
-    pub fn add_capset(&mut self, info: CapsetInfo, version: u32, data: Vec<u8>) {
-        self.capsets.retain(|c| c.id != info.id);
-        self.capsets.push(info);
-        self.capset_data.insert((info.id, version), data);
+    /// Registers a typed capset in this backend'''s [`CapsetList`].
+    pub fn add_typed_capset(&mut self, id: CapsetId, max_version: u32, payload: CapsetPayload) {
+        self.capsets.insert_typed(id, max_version, payload);
     }
 
-    /// Sets the payload returned for an existing `(capset_id, version)`.
+    /// Registers a capset and its raw byte payload for `version`.
+    pub fn add_capset(&mut self, info: CapsetInfo, version: u32, data: Vec<u8>) {
+        self.capsets.insert_raw(info, version, data);
+    }
+
+    /// Sets the raw byte payload returned for an existing `(capset_id, version)`.
     pub fn set_capset_data(&mut self, capset_id: u32, version: u32, data: Vec<u8>) {
-        self.capset_data.insert((capset_id, version), data);
+        self.capsets
+            .set_version_payload(capset_id, version, CapsetPayload::Raw(data));
     }
 
     /// Forces `create_context` to fail with `errno`.
@@ -213,22 +197,18 @@ impl Backend for FakeBackend {
     }
 
     fn capsets(&self) -> &[CapsetInfo] {
-        &self.capsets
+        self.capsets.infos()
+    }
+
+    fn capset_id_mask(&self) -> u64 {
+        self.capsets.supported_id_mask()
     }
 
     fn get_capset(&self, capset_id: u32, version: u32) -> Result<Vec<u8>, i64> {
         if let Some(err) = self.fail_get_capset {
             return Err(err);
         }
-        if let Some(data) = self.capset_data.get(&(capset_id, version)) {
-            return Ok(data.clone());
-        }
-        let info = self
-            .capsets
-            .iter()
-            .find(|c| c.id == capset_id && version <= c.max_version)
-            .ok_or(EINVAL)?;
-        Ok(vec![0u8; info.max_size as usize])
+        self.capsets.get_bytes(capset_id, version)
     }
 
     fn create_context(&mut self, params: &ContextInitParams) -> Result<(), i64> {
