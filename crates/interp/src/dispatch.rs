@@ -321,6 +321,7 @@ where
     loop {
         let start_pc = cpu.inner.pc;
         if start_pc & 3 != 0 {
+            cpu.clear_exclusive();
             return Exit::Fault {
                 addr: start_pc,
                 write: false,
@@ -333,7 +334,10 @@ where
         if !hit {
             let block = match decode_block(start_pc, mem) {
                 Ok(b) => b,
-                Err(exit) => return exit,
+                Err(exit) => {
+                    cpu.clear_exclusive();
+                    return exit;
+                }
             };
             cache.insert(block);
         }
@@ -360,7 +364,11 @@ where
                     return Exit::Translated { pc: cpu.inner.pc };
                 }
             }
-            BlockOutcome::Exit(exit) => return exit,
+            BlockOutcome::Exit(exit) => {
+                // Cached instructions can bypass step_insn on faults.
+                cpu.clear_exclusive();
+                return exit;
+            }
         }
     }
 }
@@ -602,9 +610,9 @@ fn decode_branch_sys(pc: u64, instr: u32) -> (DecodedOp, bool) {
                 )
             }
         }
-        // B.cond (bit 4 = 1 is FEAT_HBC's BC.cond, not yet in the base set).
+        // B.cond (bit 4 = 0) and FEAT_HBC BC.cond (bit 4 = 1).
         0b010 => {
-            if (instr >> 24) & 3 != 0 || (instr >> 4) & 1 != 0 {
+            if (instr >> 24) & 3 != 0 {
                 (DecodedOp::Illegal(instr), true)
             } else {
                 let off = sign_extend(u64::from((instr >> 5) & 0x7ffff), 19) << 2;
@@ -644,17 +652,23 @@ fn decode_branch_sys(pc: u64, instr: u32) -> (DecodedOp, bool) {
                 (DecodedOp::Sys(instr), is_isb)
             }
             _ => {
-                if instr & 0xFE1F_FC1F != 0xD61F_0000 {
+                if (instr >> 16) & 0x1f != 0x1f {
                     (DecodedOp::Illegal(instr), true)
                 } else {
+                    let opc = (instr >> 21) & 0xf;
+                    let op3 = (instr >> 10) & 0x3f;
                     let rn = ((instr >> 5) & 0x1f) as u8;
-                    let op = match (instr >> 21) & 0xf {
-                        0b0000 => DecodedOp::Br { rn },
-                        0b0001 => DecodedOp::Blr {
-                            rn,
-                            next: pc.wrapping_add(4),
-                        },
-                        0b0010 => DecodedOp::Ret { rn },
+                    let op4 = instr & 0x1f;
+                    let next = pc.wrapping_add(4);
+                    let op = match (opc, op3, op4) {
+                        (0b0000, 0, 0)
+                        | (0b0000, 0b000010 | 0b000011, 31)
+                        | (0b1000, 0b000010 | 0b000011, _) => DecodedOp::Br { rn },
+                        (0b0001, 0, 0)
+                        | (0b0001, 0b000010 | 0b000011, 31)
+                        | (0b1001, 0b000010 | 0b000011, _) => DecodedOp::Blr { rn, next },
+                        (0b0010, 0, 0) => DecodedOp::Ret { rn },
+                        (0b0010, 0b000010 | 0b000011, 31) if rn == 31 => DecodedOp::Ret { rn: 30 },
                         _ => DecodedOp::Illegal(instr),
                     };
                     (op, true)

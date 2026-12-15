@@ -15,8 +15,16 @@ use std::fmt;
 /// `realtime.tv_sec: u32`, `realtime.tv_nsec: u32`).
 pub const LOG_HEADER_SIZE: usize = 11;
 
+/// Size in bytes of packed version-4 `struct logger_entry` in
+/// `liblog/include/log/log_read.h`.
+pub const LOGGER_ENTRY_HEADER_SIZE: usize = 28;
+
 /// Maximum payload length accepted by Android's logger (`LOGGER_ENTRY_MAX_PAYLOAD`).
 pub const LOGGER_ENTRY_MAX_PAYLOAD: usize = 4068;
+
+/// Maximum total size of a `logger_entry` datagram read from `/dev/socket/logdr`
+/// (`LOGGER_ENTRY_MAX_LEN` in `liblog/include/log/log_read.h`).
+pub const LOGGER_ENTRY_MAX_LEN: usize = 5 * 1024;
 
 /// Android log buffer identifier (`log_id_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -425,5 +433,69 @@ pub fn decode_datagram(bytes: &[u8]) -> Result<DecodedDatagram, DecodeError> {
         realtime,
         raw_payload: payload_slice.to_vec(),
         payload,
+    })
+}
+
+/// Decoded header and payload of a version-4 `struct logger_entry` packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggerEntryPacket {
+    pub pid: i32,
+    pub tid: u32,
+    pub realtime: LogTime,
+    pub log_id: u32,
+    pub uid: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Encodes a [`crate::LogEntry`] into a version-4 `struct logger_entry` record
+/// (`len: u16, hdr_size: u16 (28), pid: i32, tid: u32, sec: u32, nsec: u32,
+/// lid: u32, uid: u32`) followed by its raw payload bytes.
+///
+/// Payloads exceeding [`LOGGER_ENTRY_MAX_PAYLOAD`] are clamped so encoded
+/// records never exceed `LOGGER_ENTRY_HEADER_SIZE + LOGGER_ENTRY_MAX_PAYLOAD`.
+#[must_use]
+pub fn encode_logger_entry(entry: &crate::LogEntry) -> Vec<u8> {
+    let payload_len = entry.raw_payload.len().min(LOGGER_ENTRY_MAX_PAYLOAD);
+    let mut out = Vec::with_capacity(LOGGER_ENTRY_HEADER_SIZE + payload_len);
+    out.extend_from_slice(&(payload_len as u16).to_le_bytes());
+    out.extend_from_slice(&(LOGGER_ENTRY_HEADER_SIZE as u16).to_le_bytes());
+    out.extend_from_slice(&(entry.pid as i32).to_le_bytes());
+    out.extend_from_slice(&entry.tid.to_le_bytes());
+    out.extend_from_slice(&entry.realtime.sec.to_le_bytes());
+    out.extend_from_slice(&entry.realtime.nsec.to_le_bytes());
+    out.extend_from_slice(&u32::from(entry.log_id as u8).to_le_bytes());
+    out.extend_from_slice(&entry.uid.to_le_bytes());
+    out.extend_from_slice(&entry.raw_payload[..payload_len]);
+    out
+}
+
+/// Decodes a version-4 `struct logger_entry` wire packet, returning `None` if
+/// truncated, malformed, or larger than [`LOGGER_ENTRY_MAX_PAYLOAD`].
+#[must_use]
+pub fn decode_logger_entry(bytes: &[u8]) -> Option<LoggerEntryPacket> {
+    if bytes.len() < LOGGER_ENTRY_HEADER_SIZE {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let hdr_size = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    if hdr_size < LOGGER_ENTRY_HEADER_SIZE || len > LOGGER_ENTRY_MAX_PAYLOAD {
+        return None;
+    }
+    if bytes.len() < hdr_size + len {
+        return None;
+    }
+    let pid = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let tid = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let sec = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let nsec = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let log_id = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let uid = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    Some(LoggerEntryPacket {
+        pid,
+        tid,
+        realtime: LogTime { sec, nsec },
+        log_id,
+        uid,
+        payload: bytes[hdr_size..hdr_size + len].to_vec(),
     })
 }

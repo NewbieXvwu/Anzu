@@ -504,6 +504,43 @@ fn clock(id: u64) -> Option<libc::clockid_t> {
     })
 }
 
+/// Both Linux sleeps use one deadline. A masked signal or a fork wake
+/// must neither expose EINTR nor start the original interval over.
+fn sleep(id: u64, flags: u64, req: u64, rem: u64) -> i64 {
+    use std::time::Duration;
+
+    let clock = match id {
+        0 | 1 | 7 => clock(id).unwrap(),
+        4..=6 => return -EOPNOTSUPP,
+        _ => return -EINVAL,
+    };
+    let mut delay = match super::futex::timespec(req).and_then(|t| t.to_duration()) {
+        Ok(d) => d,
+        Err(e) => return -e,
+    };
+    let absolute = flags & 1 != 0;
+    if absolute {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock is supported and now is writable.
+        unsafe { libc::clock_gettime(clock, &mut now) };
+        delay = delay.saturating_sub(Duration::new(now.tv_sec as u64, now.tv_nsec as u32));
+    }
+    let Some(left) = super::signal::wait_for_signal(Some(delay)) else {
+        return 0;
+    };
+    if !absolute && rem != 0 {
+        // SAFETY: the guest supplied a writable arm64 timespec.
+        unsafe {
+            (rem as *mut [i64; 2])
+                .write_unaligned([left.as_secs() as i64, left.subsec_nanos().into()])
+        };
+    }
+    -EINTR
+}
+
 /// Writes a Linux arm64 `struct stat` (128 bytes) for a Darwin one.
 pub(super) fn linux_stat(s: &libc::stat, out: u64) -> i64 {
     let mut b = [0u8; 128];
@@ -649,6 +686,7 @@ pub fn dispatch(nr: u32, a: [u64; 6]) -> i64 {
                 | nr::EPOLL_PWAIT
                 | nr::PPOLL
                 | nr::FUTEX
+                | nr::WAITID
                 | nr::WAIT4
                 | nr::READ
                 | nr::NANOSLEEP
@@ -780,6 +818,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::KILL | nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => send(nr, a),
             nr::EXECVE => super::process::execve(a[0], a[1], a[2]),
             nr::EXECVEAT => super::process::execveat(a[0] as i32, a[1], a[2], a[3], a[4]),
+            nr::WAITID => super::process::waitid(a),
             nr::WAIT4 => super::process::wait4(a[0], a[1], a[2], a[3]),
             nr::UNAME => {
                 let u = crate::uname::utsname("localhost");
@@ -802,7 +841,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::GETTIMEOFDAY => {
                 ret(libc::gettimeofday(a[0] as *mut _, std::ptr::null_mut()).into())
             }
-            nr::NANOSLEEP => ret(libc::nanosleep(a[0] as *const _, a[1] as *mut _).into()),
+            nr::NANOSLEEP => sleep(1, 0, a[0], a[1]),
+            nr::CLOCK_NANOSLEEP => sleep(a[0], a[1], a[2], a[3]),
             nr::SCHED_YIELD => {
                 libc::sched_yield();
                 0

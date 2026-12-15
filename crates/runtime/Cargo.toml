@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 anzu-abi.workspace = true
 anzu-image.workspace = true
+anzu-interp.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 anzu-binder.workspace = true
