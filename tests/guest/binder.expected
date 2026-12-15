@@ -4,6 +4,8 @@ writable map refused: ok
 max threads: ok
 context manager: ok
 nothing to read: ok
+read interrupted: ok
+read interrupted under SA_RESTART: ok
 second process: ok
 one context manager: ok
 call waits for its reply: ok

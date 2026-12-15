@@ -493,8 +493,8 @@ impl Epoll {
     /// entries.
     ///
     /// Returns `EINVAL` if `events` is empty or exceeds Linux's `maxevents`
-    /// limit, `EINTR` if `waiter` is interrupted while waiting, or `Ok(n)`
-    /// with the number of delivered events (`0` on timeout).
+    /// limit, `EINTR` if `waiter` is interrupted while nothing is ready,
+    /// or `Ok(n)` with the number of delivered events (`0` on timeout).
     pub fn wait(
         &self,
         events: &mut [EpollEvent],
@@ -553,7 +553,11 @@ impl Epoll {
             self.waitq.unregister(wait_key);
 
             match res {
-                WaitResult::Interrupted => return Err(EINTR),
+                // Events win over a signal, as in Linux's ep_poll.
+                WaitResult::Interrupted => {
+                    let n = self.collect_ready(events)?;
+                    return if n > 0 { Ok(n) } else { Err(EINTR) };
+                }
                 WaitResult::TimedOut => return self.collect_ready(events),
                 WaitResult::Notified => {}
             }
@@ -1166,6 +1170,33 @@ mod tests {
         interrupter.interrupt();
 
         assert_eq!(handle.join().unwrap(), Err(EINTR));
+    }
+
+    #[test]
+    fn readiness_with_an_interrupt_is_reported() {
+        // Linux's ep_poll (fs/eventpoll.c) checks for events before
+        // signals: a wait that is interrupted when its set is ready
+        // returns the events.
+        let ep = Epoll::create1(0).unwrap();
+        let efd = Arc::new(EventFd::new(0, EFD_NONBLOCK).unwrap());
+        ep.ctl_add(3, &as_pollable(&efd), EpollEvent::new(EPOLLIN, 3))
+            .unwrap();
+        for round in 0..50 {
+            let waiter = Arc::new(Waiter::new());
+            let interrupter = waiter.interrupter();
+            let ep_t = Arc::clone(&ep);
+            let waiter_t = Arc::clone(&waiter);
+            let handle = thread::spawn(move || {
+                let mut out = [EpollEvent::default(); 4];
+                ep_t.pwait(&mut out, -1, Some(&waiter_t))
+            });
+            thread::sleep(Duration::from_millis(round % 5));
+            efd.write_u64(1, None).unwrap();
+            interrupter.interrupt();
+            assert_eq!(handle.join().unwrap(), Ok(1), "round {round}");
+            let mut b = [0; 8];
+            efd.read(&mut b, None).unwrap();
+        }
     }
 
     #[test]

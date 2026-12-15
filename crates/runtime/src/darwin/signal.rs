@@ -676,12 +676,16 @@ fn return_pc(frame: &Frame) -> u64 {
 
 /// Calls interrupted by a handler that never restart, whatever its flags.
 fn restartable(nr: u32) -> bool {
+    if nr == nr::IOCTL {
+        return !super::binder::interrupted();
+    }
     !matches!(
         nr,
         nr::RT_SIGSUSPEND
             | nr::PPOLL
             | nr::PSELECT6
             | nr::EPOLL_PWAIT
+            | nr::EPOLL_PWAIT2
             | nr::NANOSLEEP
             | nr::CLOCK_NANOSLEEP
             | nr::RT_SIGTIMEDWAIT
