@@ -14,6 +14,16 @@ getdents64 retry: ok
 getcwd output: ok
 fstatfs output: ok
 pipe2 output: ok
+newfstatat cwd empty: ok
+statx cwd empty: ok
+newfstatat fd empty: ok
+statx fd empty: ok
+newfstatat missing empty flag: ok
+statx missing empty flag: ok
+newfstatat bad flags: ok
+statx conflicting sync flags: ok
+newfstatat closed fd: ok
+statx closed fd: ok
 read unmapped: ok
 write unmapped: ok
 write protected: ok
