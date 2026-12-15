@@ -51,7 +51,7 @@ pub const NAME_MAX: usize = 255;
 pub const XATTR_NAME_MAX: usize = 255;
 pub const XATTR_SIZE_MAX: usize = 65_536;
 pub const XATTR_LIST_MAX: usize = 65_536;
-const SYMLINK_MAX_DEPTH: usize = 40;
+const MAX_SYMLINKS: usize = 40;
 
 /// `getdents64` `d_type` values.
 pub const DT_UNKNOWN: u8 = 0;
@@ -643,11 +643,8 @@ impl TmpfsInner {
         path: &str,
         follow_last: bool,
         creds: &Creds,
-        depth: usize,
+        remaining: &mut usize,
     ) -> Result<Ino, i64> {
-        if depth > SYMLINK_MAX_DEPTH {
-            return Err(ELOOP);
-        }
         if path.is_empty() {
             return Err(ENOENT);
         }
@@ -666,8 +663,10 @@ impl TmpfsInner {
             if let Kind::Symlink(ref target) = node.kind
                 && (!is_last || follow_last || trailing_slash)
             {
-                let target_clone = target.clone();
-                cur = self.resolve_path_inner(cur, &target_clone, true, creds, depth + 1)?;
+                // Linux counts followed links over the whole lookup, including
+                // completed sibling components as well as nested expansions.
+                *remaining = remaining.checked_sub(1).ok_or(ELOOP)?;
+                cur = self.resolve_path_inner(cur, target, true, creds, remaining)?;
                 continue;
             }
             cur = next;
@@ -876,10 +875,14 @@ impl Tmpfs {
         follow_last: bool,
         creds: &Creds,
     ) -> Result<Ino, i64> {
-        self.inner
-            .lock()
-            .unwrap()
-            .resolve_path_inner(start, path, follow_last, creds, 0)
+        let mut remaining = MAX_SYMLINKS;
+        self.inner.lock().unwrap().resolve_path_inner(
+            start,
+            path,
+            follow_last,
+            creds,
+            &mut remaining,
+        )
     }
 
     /// Checks `access(2)` permissions (`R_OK`, `W_OK`, `X_OK`) on `ino`.
