@@ -126,6 +126,8 @@ pub struct IdRegs {
     pub id_aa64isar1_el1: u64,
     /// `ID_AA64ISAR2_EL1` (`WFxT=2`, `BC/HBC=1`, `CSSC=1`).
     pub id_aa64isar2_el1: u64,
+    /// `ID_AA64MMFR0_EL1` (`TGran4=0xf`, `TGran64=0xf`).
+    pub id_aa64mmfr0_el1: u64,
     /// `ID_AA64MMFR2_EL1` (`AT=1`, LSE2 unaligned atomicity).
     pub id_aa64mmfr2_el1: u64,
 }
@@ -137,6 +139,7 @@ pub const INTERP_ID_REGS: IdRegs = IdRegs {
     id_aa64isar0_el1: 0x0021_1001_1021_2120,
     id_aa64isar1_el1: 0x0010_1011_0021_1002,
     id_aa64isar2_el1: 0x0010_0000_0010_0002,
+    id_aa64mmfr0_el1: 0xFF00_0000,
     id_aa64mmfr2_el1: 1 << 32,
 };
 

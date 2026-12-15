@@ -106,8 +106,9 @@ pub(crate) struct Aarch64Interp {
     pub(crate) sp: u64,
     pub(crate) pc: u64,
     pub(crate) tpidr: u64,
-    /// Backing state for `CNTVCT_EL0`: incremented on every read so guest spin
-    /// loops waiting for the counter to advance always terminate.
+    /// The deterministic counter behind `CNTVCT_EL0` when the handler supplies
+    /// no `CounterSource`: incremented on every read so guest spin loops
+    /// waiting for the counter to advance always terminate.
     pub(crate) cntvct: u64,
     /// `FPCR` (rounding mode, `FZ`, `DN`, `AHP`, `FZ16`) and `FPSR` (cumulative
     /// exception flags and `QC`).
