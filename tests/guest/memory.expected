@@ -1,3 +1,5 @@
+discard below SP: ok
+protect below SP: ok
 MADV_DONTNEED: ok
 emptied pages read as zero: ok
 pages around them keep their data: ok
