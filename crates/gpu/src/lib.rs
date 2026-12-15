@@ -10,11 +10,12 @@ pub mod fake;
 pub mod file;
 pub mod gem;
 pub mod mem;
+pub mod sync;
 
 pub use backend::{
-    Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, MAX_CAPSET_ID,
-    MAX_DEBUG_NAME_LEN, MAX_RINGS, ResourceCreateBlobParams, ResourceCreateParams, TransferBox,
-    TransferParams,
+    Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, ExecBufferParams,
+    MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN, MAX_RINGS, ResourceCreateBlobParams, ResourceCreateParams,
+    TransferBox, TransferParams,
 };
 pub use fake::FakeBackend;
 pub use file::{
@@ -23,6 +24,7 @@ pub use file::{
 };
 pub use gem::{DmaBuf, GemObject, GemTable, ResourceKind};
 pub use mem::{NoMemory, TestMemory, UserMemory};
+pub use sync::{Fence, SYNC_POLLIN, SyncFile};
 
 #[cfg(test)]
 mod layout_tests {
@@ -31,9 +33,11 @@ mod layout_tests {
     use anzu_abi::drm::{
         drm_gem_close, drm_get_cap, drm_mode_create_dumb, drm_mode_destroy_dumb, drm_mode_map_dumb,
         drm_prime_handle, drm_version, drm_virtgpu_3d_box, drm_virtgpu_3d_transfer_from_host,
-        drm_virtgpu_3d_transfer_to_host, drm_virtgpu_context_init, drm_virtgpu_context_set_param,
-        drm_virtgpu_get_caps, drm_virtgpu_getparam, drm_virtgpu_map, drm_virtgpu_resource_create,
-        drm_virtgpu_resource_create_blob, drm_virtgpu_resource_info,
+        drm_virtgpu_3d_transfer_to_host, drm_virtgpu_3d_wait, drm_virtgpu_context_init,
+        drm_virtgpu_context_set_param, drm_virtgpu_execbuffer, drm_virtgpu_get_caps,
+        drm_virtgpu_getparam, drm_virtgpu_map, drm_virtgpu_resource_create,
+        drm_virtgpu_resource_create_blob, drm_virtgpu_resource_info, sync_fence_info,
+        sync_file_info, sync_merge_data, sync_set_deadline,
     };
 
     #[test]
@@ -126,5 +130,46 @@ mod layout_tests {
         assert_eq!(offset_of!(drm_prime_handle, handle), 0);
         assert_eq!(offset_of!(drm_prime_handle, flags), 4);
         assert_eq!(offset_of!(drm_prime_handle, fd), 8);
+
+        assert_eq!(size_of::<drm_virtgpu_execbuffer>(), 64);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, flags), 0);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, size), 4);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, command), 8);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, bo_handles), 16);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, num_bo_handles), 24);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, fence_fd), 28);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, ring_idx), 32);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, num_in_syncobjs), 40);
+        assert_eq!(offset_of!(drm_virtgpu_execbuffer, num_out_syncobjs), 44);
+
+        assert_eq!(size_of::<drm_virtgpu_3d_wait>(), 8);
+        assert_eq!(offset_of!(drm_virtgpu_3d_wait, handle), 0);
+        assert_eq!(offset_of!(drm_virtgpu_3d_wait, flags), 4);
+
+        assert_eq!(size_of::<sync_merge_data>(), 48);
+        assert_eq!(offset_of!(sync_merge_data, name), 0);
+        assert_eq!(offset_of!(sync_merge_data, fd2), 32);
+        assert_eq!(offset_of!(sync_merge_data, fence), 36);
+        assert_eq!(offset_of!(sync_merge_data, flags), 40);
+        assert_eq!(offset_of!(sync_merge_data, pad), 44);
+
+        assert_eq!(size_of::<sync_file_info>(), 56);
+        assert_eq!(offset_of!(sync_file_info, name), 0);
+        assert_eq!(offset_of!(sync_file_info, status), 32);
+        assert_eq!(offset_of!(sync_file_info, flags), 36);
+        assert_eq!(offset_of!(sync_file_info, num_fences), 40);
+        assert_eq!(offset_of!(sync_file_info, pad), 44);
+        assert_eq!(offset_of!(sync_file_info, sync_fence_info), 48);
+
+        assert_eq!(size_of::<sync_fence_info>(), 80);
+        assert_eq!(offset_of!(sync_fence_info, obj_name), 0);
+        assert_eq!(offset_of!(sync_fence_info, driver_name), 32);
+        assert_eq!(offset_of!(sync_fence_info, status), 64);
+        assert_eq!(offset_of!(sync_fence_info, flags), 68);
+        assert_eq!(offset_of!(sync_fence_info, timestamp_ns), 72);
+
+        assert_eq!(size_of::<sync_set_deadline>(), 16);
+        assert_eq!(offset_of!(sync_set_deadline, deadline_ns), 0);
+        assert_eq!(offset_of!(sync_set_deadline, pad), 8);
     }
 }

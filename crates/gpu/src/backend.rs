@@ -7,6 +7,10 @@
 //! capability sets, and manages renderer contexts, resources, blob mappings,
 //! and host transfers.
 
+use std::sync::Arc;
+
+use crate::sync::{Fence, SyncFile};
+
 /// Maximum valid virtio-gpu capset identifier (`MAX_CAPSET_ID` in
 /// `drivers/gpu/drm/virtio/virtgpu_drv.h`).
 pub const MAX_CAPSET_ID: u32 = 63;
@@ -175,6 +179,26 @@ pub struct TransferParams {
     pub layer_stride: u32,
 }
 
+/// Parameters for `DRM_IOCTL_VIRTGPU_EXECBUFFER` (`virtio_gpu_execbuffer_ioctl`
+/// in `drivers/gpu/drm/virtio/virtgpu_ioctl.c`).
+#[derive(Clone, Debug)]
+pub struct ExecBufferParams {
+    /// Context ID owning the submission.
+    pub ctx_id: u32,
+    /// Validated `VIRTGPU_EXECBUF_*` flags.
+    pub flags: u32,
+    /// Fence ring index (`0` unless `VIRTGPU_EXECBUF_RING_IDX` is set).
+    pub ring_idx: u32,
+    /// Command buffer bytes copied from guest memory.
+    pub command: Vec<u8>,
+    /// Backend resource IDs resolved from the guest `bo_handles` array.
+    pub bo_resource_ids: Vec<u32>,
+    /// Optional input `sync_file` imported when `VIRTGPU_EXECBUF_FENCE_FD_IN` is set.
+    pub in_fence: Option<SyncFile>,
+    /// Whether the caller requested an output fence fd (`VIRTGPU_EXECBUF_FENCE_FD_OUT`).
+    pub wants_out_fence: bool,
+}
+
 /// Host-visible mapping returned by [`Backend::map_blob`] for the runtime to
 /// hand to `mmap` (since guest addresses are host addresses in Anzu).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +275,10 @@ pub trait Backend: Send {
 
     /// Transfers data from the host resource into guest backing storage.
     fn transfer_from_host(&mut self, params: &TransferParams) -> Result<(), i64>;
+
+    /// Submits a 3D command buffer (`DRM_IOCTL_VIRTGPU_EXECBUFFER`) and returns
+    /// the [`Fence`] that signals when the submission completes.
+    fn execbuffer(&mut self, params: &ExecBufferParams) -> Result<Arc<Fence>, i64>;
 
     /// Destroys a backend resource once its last GEM handle and last
     /// [`crate::DmaBuf`] are gone.
