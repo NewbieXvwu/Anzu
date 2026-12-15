@@ -206,3 +206,7 @@ fn lse2_alignment_and_access_direction() {
         assert_eq!(cpu.x()[2], 42);
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[path = "exclusives/mixed.rs"]
+mod mixed;
