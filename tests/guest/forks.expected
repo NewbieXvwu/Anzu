@@ -1,0 +1,14 @@
+nested parent, status and memory: ok
+worker fork child is leader: ok
+vfork failed exec: ok
+missing parent: ok
+empty path: ok
+directory: ok
+not executable: ok
+not a directory: ok
+link cycle: ok
+missing interpreter: ok
+distinct unreaped children: ok
+reap second first: ok
+wait any remaining child: ok
+no children left: ok
