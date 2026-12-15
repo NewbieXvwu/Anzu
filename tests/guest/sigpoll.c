@@ -214,10 +214,11 @@ static void test_wait(enum call c, int use_pipe, int with_mask) {
 }
 
 // Readiness and a signal at once: the descriptor turns readable just
-// before SIGUSR1, which only the call's mask lets through. Whatever the
-// call returns, the readiness is not lost: the next call reports it. The
-// signal is not lost either: it is delivered by the time the old mask is
-// back.
+// before SIGUSR1, which only the call's mask lets through. Whenever the
+// signal is pending the descriptor is ready, and the readiness wins: Linux
+// checks for events before signals (ep_poll in fs/eventpoll.c, do_poll
+// and do_select in fs/select.c). The signal is not lost either: it is
+// delivered by the time the old mask is back.
 static void test_ready(enum call c) {
     int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     int ep = epoll_on(efd);
@@ -230,11 +231,10 @@ static void test_ready(enum call c) {
         long r = wait_call(c, ep, efd, -1, &during);
         int err = errno;
         if (r == -1) {
-            ok &= err == EINTR;
-            ok &= wait_call(c, ep, efd, 1000, &during) == 1;
-        } else {
-            ok &= r == 1;
+            fprintf(stderr, "%s: EINTR with readiness, round %d\n", call_names[c], i);
+            ok &= err == EINTR && wait_call(c, ep, efd, 1000, &during) == 1;
         }
+        ok &= r == 1;
         stop(sender);
         // A signal still pending arrives with the old mask.
         set_mask(old);
