@@ -24,7 +24,9 @@ use crate::vfs::{Resolved, Root};
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
+const AT_NO_AUTOMOUNT: u64 = 0x800;
 const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_STAT_FLAGS: u64 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
 
 /// A directory's entries, read once, and the position in them.
 pub(super) struct Dir {
@@ -443,13 +445,15 @@ pub fn pipe2(fds: u64, flags: u64) -> i64 {
 }
 
 pub fn newfstatat(dirfd: i32, path: u64, buf: u64, flags: u64) -> i64 {
+    if flags & !AT_STAT_FLAGS != 0 {
+        return -EINVAL;
+    }
     stat_at(dirfd, path, buf, flags, linux_stat)
 }
 
 pub fn statx(dirfd: i32, path: u64, flags: u64, mask: u64, buf: u64) -> i64 {
     const AT_STATX_SYNC_TYPE: u64 = 0x6000;
-    const AT_NO_AUTOMOUNT: u64 = 0x800;
-    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE) != 0
+    if flags & !(AT_STAT_FLAGS | AT_STATX_SYNC_TYPE) != 0
         || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
         || mask & 0x80000000 != 0
     {
@@ -490,11 +494,14 @@ fn linux_statx(s: &libc::stat, buf: u64) -> i64 {
 
 fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u64) -> i64) -> i64 {
     let path = match guest::path(path) {
+        Ok(p) if p.is_empty() && flags & AT_EMPTY_PATH == 0 => return -ENOENT,
+        // AT_FDCWD names the guest working directory, not a table entry.
+        Ok(p) if p.is_empty() && dirfd == AT_FDCWD => ".".to_owned(),
         Ok(p) => p,
         Err(e) => return -e,
     };
     let mut s: libc::stat = unsafe { std::mem::zeroed() };
-    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    if path.is_empty() {
         let file = match files::get(dirfd) {
             Ok(f) => f,
             Err(e) => return -e,
