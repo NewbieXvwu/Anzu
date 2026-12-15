@@ -92,54 +92,58 @@ impl File {
     }
 }
 
-/// The descriptor table a thread shares with the threads that have the
-/// same one: a task's private table once it has unshared it with
-/// `CLOSE_RANGE_UNSHARE`, or the process's table.
+/// The descriptor table a thread owns or shares via `CLONE_FILES` with
+/// sibling threads. Only live [`Task`](super::task::Task)s (and brief hand-offs
+/// during thread/process creation) hold strong references to it, so a table
+/// drops its files as soon as the last task using it unshares or exits.
 pub(super) type Shared = Arc<Mutex<FdTable<Arc<File>>>>;
 
-/// The calling thread's descriptor table: its private one when
-/// `CLOSE_RANGE_UNSHARE` gave it one, the process's table otherwise.
+/// The calling thread's descriptor table, or the process's initial table
+/// during early startup before `task::init()`.
 fn with<R>(f: impl FnOnce(&mut FdTable<Arc<File>>) -> R) -> R {
-    let private =
-        super::task::current().and_then(|task| task.private_files.lock().unwrap().clone());
-    if let Some(table) = private {
-        return f(&mut table.lock().unwrap());
-    }
-    f(&mut super::task::process().files.lock().unwrap())
+    let table = super::task::current()
+        .and_then(|task| task.files.lock().unwrap().clone())
+        .or_else(|| super::task::process().init_files.lock().unwrap().clone())
+        .expect("live task or process has a descriptor table");
+    f(&mut table.lock().unwrap())
 }
 
-/// The descriptor table a child of `parent` starts with: the calling
-/// thread's table when it is the forking thread of `parent` and has
-/// unshared one, else `parent`'s. `fork(2)` gives the child a copy of the
-/// calling thread's table, not of the process's.
+/// The descriptor table a child of `parent` starts with: a clone of the
+/// calling thread's table, as `fork(2)` copies the forking thread's `files`.
 pub(super) fn fork_table(parent: &Arc<super::task::Process>) -> FdTable<Arc<File>> {
     if let Some(task) = super::task::current()
         && Arc::ptr_eq(&task.process, parent)
+        && let Some(table) = task.files.lock().unwrap().clone()
     {
-        let private = task.private_files.lock().unwrap().clone();
-        if let Some(table) = private {
-            return table.lock().unwrap().clone();
-        }
+        return table.lock().unwrap().clone();
     }
-    parent.files.lock().unwrap().clone()
+    parent
+        .init_files
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|t| t.lock().unwrap().clone())
+        .unwrap_or_default()
 }
 
 /// Gives the calling thread a private copy of its descriptor table, for
-/// `CLOSE_RANGE_UNSHARE`. A table that no other thread shares is already
-/// private: Linux's `unshare_fd()` copies only when the table is shared.
+/// `CLOSE_RANGE_UNSHARE`. When no other thread holds a reference to the table
+/// (`Arc::strong_count == 1`), it is already private and left in place,
+/// matching Linux's `unshare_fd()` (`fs/file.c`).
 fn unshare_table() {
     let task = super::task::this();
-    let mut slot = task.private_files.lock().unwrap();
-    let Some(table) = slot.as_ref() else {
-        let copy = super::task::process().files.lock().unwrap().clone();
-        *slot = Some(Arc::new(Mutex::new(copy)));
-        return;
+    let old = {
+        let mut slot = task.files.lock().unwrap();
+        let Some(table) = slot.as_ref() else {
+            return;
+        };
+        if Arc::strong_count(table) == 1 {
+            return;
+        }
+        let copy = table.lock().unwrap().clone();
+        slot.replace(Arc::new(Mutex::new(copy)))
     };
-    if Arc::strong_count(table) == 1 {
-        return;
-    }
-    let copy = table.lock().unwrap().clone();
-    *slot = Some(Arc::new(Mutex::new(copy)));
+    drop(old);
 }
 
 fn set_host_cloexec(fd: RawFd, on: bool) {
@@ -160,7 +164,7 @@ pub fn init() -> Result<(), String> {
                 .map_err(|e| format!("errno {e}"))?;
         }
     }
-    *super::task::process().files.lock().unwrap() = t;
+    *super::task::process().init_files.lock().unwrap() = Some(Arc::new(Mutex::new(t)));
     Ok(())
 }
 
@@ -282,12 +286,6 @@ pub fn exec() {
     // Dropped after the lock, as in `close`.
     let closed = with(|t| t.exec());
     drop(closed);
-    // When `with` used the calling thread's private table, the other
-    // threads are already gone: the process's old table has no user left,
-    // so it releases its descriptors now instead of at process exit.
-    if super::task::current().is_some_and(|t| t.private_files.lock().unwrap().is_some()) {
-        super::task::process().release_files();
-    }
 }
 
 #[path = "../guest.rs"]

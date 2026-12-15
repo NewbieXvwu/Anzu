@@ -51,7 +51,9 @@ pub(super) struct Process {
     stopper: AtomicUsize,
     /// Counts stops, so that a thread tells this stop from the last.
     stop_gen: AtomicU64,
-    pub files: Mutex<FdTable<Arc<super::files::File>>>,
+    /// Initial descriptor table handed to the process's first [`Task`], then
+    /// cleared so [`Process`] never keeps an unshared table alive on its own.
+    pub init_files: Mutex<Option<super::files::Shared>>,
     pub creds: Mutex<Creds>,
     pub attrs: Mutex<ProcessAttrs>,
     pub fs: Mutex<Option<super::fs::Fs>>,
@@ -90,7 +92,7 @@ impl Process {
             execing: AtomicBool::new(false),
             stopper: AtomicUsize::new(0),
             stop_gen: AtomicU64::new(0),
-            files: Mutex::new(FdTable::default()),
+            init_files: Mutex::new(Some(Arc::new(Mutex::new(FdTable::default())))),
             creds: Mutex::new(Creds::new(0, 0)),
             attrs: Mutex::new(ProcessAttrs::new()),
             fs: Mutex::new(None),
@@ -113,7 +115,7 @@ impl Process {
         p.ppid.store(parent.pid(), Ordering::Relaxed);
         *p.parent.lock().unwrap() = Arc::downgrade(parent);
         let files = super::files::fork_table(parent);
-        *p.files.lock().unwrap() = files;
+        *p.init_files.lock().unwrap() = Some(Arc::new(Mutex::new(files)));
         *p.creds.lock().unwrap() = parent.creds.lock().unwrap().clone();
         *p.attrs.lock().unwrap() = parent.attrs.lock().unwrap().fork_clone();
         *p.fs.lock().unwrap() = parent.fs.lock().unwrap().clone();
@@ -195,10 +197,19 @@ impl Process {
         self.report(status);
     }
 
-    /// Closes every descriptor, as an ending process does before its
-    /// parent hears of it.
+    /// Takes ownership of the process's initial descriptor table for its first
+    /// thread so [`Process`] holds no extra strong reference to it.
+    pub fn take_init_files(&self) -> super::files::Shared {
+        self.init_files
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| Arc::new(Mutex::new(FdTable::default())))
+    }
+
+    /// Drops any unclaimed initial descriptor table, if no thread took it.
     pub fn release_files(&self) {
-        let old = std::mem::take(&mut *self.files.lock().unwrap());
+        let old = self.init_files.lock().unwrap().take();
         drop(old);
     }
 
@@ -307,10 +318,10 @@ pub(super) struct Task {
     pub binder: super::binder::Waiting,
     /// The process the thread belongs to.
     pub process: Arc<Process>,
-    /// The descriptor table the thread shares with the threads it has
-    /// `CLONE_FILES` with, once it has a private one; `None` means the
-    /// process's table in [`Process::files`].
-    pub private_files: Mutex<Option<super::files::Shared>>,
+    /// The descriptor table this thread currently uses, shared via [`Arc`]
+    /// with any sibling threads that have not unshared it (`CLOSE_RANGE_UNSHARE`).
+    /// Cleared when the thread exits so a table lives only while tasks use it.
+    pub files: Mutex<Option<super::files::Shared>>,
     /// Set when another thread's `execve` ends this one: it exits at its
     /// next system-call return, or at once if it runs guest code.
     pub zap: AtomicBool,
@@ -319,7 +330,7 @@ pub(super) struct Task {
 }
 
 impl Task {
-    fn new(tid: i32, process: Arc<Process>) -> Task {
+    fn new(tid: i32, process: Arc<Process>, files: super::files::Shared) -> Task {
         Task {
             in_host: AtomicU32::new(1),
             tid: AtomicI32::new(tid),
@@ -331,7 +342,7 @@ impl Task {
             futex: Default::default(),
             binder: Default::default(),
             process,
-            private_files: Mutex::new(None),
+            files: Mutex::new(Some(files)),
             zap: AtomicBool::new(false),
             parked: AtomicU64::new(0),
         }
@@ -339,6 +350,12 @@ impl Task {
 
     pub fn tid(&self) -> i32 {
         self.tid.load(Ordering::Relaxed)
+    }
+
+    /// Releases this thread's reference to its descriptor table outside the lock.
+    pub fn release_files(&self) {
+        let old = self.files.lock().unwrap().take();
+        drop(old);
     }
 }
 
@@ -375,7 +392,8 @@ pub(super) fn init() -> Result<(), String> {
     ANZU_TASK_KEY.store(key, Ordering::SeqCst);
     process();
     let first = FIRST.get().expect("created above").clone();
-    let task = install(Task::new(first.pid(), first))?;
+    let files = first.take_init_files();
+    let task = install(Task::new(first.pid(), first, files))?;
     if direct(key) != task.cast() {
         return Err("this host's thread-specific data layout is not the expected one".into());
     }
@@ -433,15 +451,15 @@ pub(super) fn not_started() {
 }
 
 /// The descriptor table a new thread or program of `process` inherits
-/// from the calling thread: its private table when the caller is a thread
-/// of `process` that has unshared one (`CLONE_FILES`), else `None`, which
-/// means the process's table.
-pub(super) fn inherited_files(process: &Arc<Process>) -> Option<super::files::Shared> {
-    let task = current()?;
-    if !Arc::ptr_eq(&task.process, process) {
-        return None;
+/// from the calling thread (`CLONE_FILES`).
+pub(super) fn inherited_files(process: &Arc<Process>) -> super::files::Shared {
+    if let Some(task) = current()
+        && Arc::ptr_eq(&task.process, process)
+        && let Some(table) = task.files.lock().unwrap().clone()
+    {
+        return table;
     }
-    task.private_files.lock().unwrap().clone()
+    process.take_init_files()
 }
 
 /// Gives the calling host thread, a new guest thread, its task, sharing
@@ -450,11 +468,10 @@ pub(super) fn start(
     tid: i32,
     clear_tid: u64,
     process: Arc<Process>,
-    files: Option<super::files::Shared>,
+    files: super::files::Shared,
 ) -> Result<(), String> {
     let p = process.clone();
-    let mut task = Task::new(tid, process);
-    task.private_files = Mutex::new(files);
+    let task = Task::new(tid, process, files);
     task.clear_tid.store(clear_tid, Ordering::Relaxed);
     let r = install(task);
     // A thread that starts while an execve ends the others goes too.
@@ -480,7 +497,8 @@ pub(super) fn install_forked(
     exit_stack: u64,
     clear_tid: u64,
 ) -> Result<*mut Task, String> {
-    let mut task = Task::new(tid, process);
+    let files = process.take_init_files();
+    let mut task = Task::new(tid, process, files);
     task.exit_stack = exit_stack;
     task.clear_tid.store(clear_tid, Ordering::Relaxed);
     install(task)
@@ -673,6 +691,10 @@ pub(super) fn exit(status: i32) {
     // Its clear_tid word is guest memory, which a stop keeps unchanged.
     wait_while_stopped(t);
     super::futex::release_robust(t);
+    // Drop this thread's reference to its descriptor table before clearing
+    // `clear_tid` and waking `pthread_join`, matching Linux `do_exit()`
+    // (`exit_files` before `exit_mm` / `mm_release`).
+    t.release_files();
     let clear = t.clear_tid.load(Ordering::Relaxed);
     if clear != 0 {
         // SAFETY: the guest gave this address for the thread id.

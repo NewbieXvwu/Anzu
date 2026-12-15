@@ -135,6 +135,63 @@ static int child_timerfd(void) {
     return 0;
 }
 
+static int child_unshare_sole_writer_eof(void) {
+    int pfd[2];
+    if (pipe2(pfd, O_NONBLOCK) != 0) return 1;
+    int w = dup3(pfd[1], 60, 0);
+    close(pfd[1]);
+    if (w != 60) {
+        close(pfd[0]);
+        return 1;
+    }
+    if (syscall(SYS_close_range, 60U, 60U, CLOSE_RANGE_UNSHARE) != 0) {
+        close(pfd[0]);
+        return 1;
+    }
+    char c = 0;
+    ssize_t n = read(pfd[0], &c, 1);
+    close(pfd[0]);
+    return n == 0 ? 0 : 1;
+}
+
+static atomic_int g_orig_ready, g_orig_exit;
+
+static void *thread_keep_orig_table(void *arg) {
+    (void)arg;
+    atomic_store(&g_orig_ready, 1);
+    while (!atomic_load(&g_orig_exit)) pause_ms(1);
+    return NULL;
+}
+
+static int child_last_sibling_leaves_orig_table(void) {
+    int pfd[2];
+    if (pipe2(pfd, O_NONBLOCK) != 0) return 1;
+    int w = dup3(pfd[1], 61, 0);
+    close(pfd[1]);
+    if (w != 61) {
+        close(pfd[0]);
+        return 1;
+    }
+    atomic_store(&g_orig_ready, 0);
+    atomic_store(&g_orig_exit, 0);
+    pthread_t sib;
+    if (pthread_create(&sib, NULL, thread_keep_orig_table, NULL) != 0) {
+        close(pfd[0]);
+        close(61);
+        return 1;
+    }
+    while (!atomic_load(&g_orig_ready)) pause_ms(1);
+    int unshared = syscall(SYS_close_range, 61U, 61U, CLOSE_RANGE_UNSHARE) == 0 && fd_closed(61);
+    char c = 0;
+    errno = 0;
+    int alive_while_sib = read(pfd[0], &c, 1) == -1 && errno == EAGAIN;
+    atomic_store(&g_orig_exit, 1);
+    pthread_join(sib, NULL);
+    ssize_t eof_after_sib = read(pfd[0], &c, 1);
+    close(pfd[0]);
+    return (unshared && alive_while_sib && eof_after_sib == 0) ? 0 : 1;
+}
+
 static int child_noop(void) { return 0; }
 
 // Threads share a descriptor table until one unshares it with
@@ -304,6 +361,11 @@ static void test_main(void) {
     close(57);
     close(58);
     close(59);
+
+    check("close_range CLOSE_RANGE_UNSHARE single-thread releases sole pipe writer",
+          run_fork_wait(child_unshare_sole_writer_eof));
+    check("close_range CLOSE_RANGE_UNSHARE releases original table when last sibling exits",
+          run_fork_wait(child_last_sibling_leaves_orig_table));
 
     // 3. epoll across fork: shared instance, shared open file descriptions.
     g_ep = epoll_create1(EPOLL_CLOEXEC);
