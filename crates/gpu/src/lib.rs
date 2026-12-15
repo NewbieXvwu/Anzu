@@ -12,16 +12,17 @@ pub mod gem;
 pub mod mem;
 
 pub use backend::{
-    Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, MAX_CAPSET_ID,
-    MAX_DEBUG_NAME_LEN, MAX_RINGS, ResourceCreateBlobParams, ResourceCreateParams, TransferBox,
-    TransferParams,
+    Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, MAX_BLOB_CMD_SIZE,
+    MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN, MAX_RESOURCE_LAST_LEVEL, MAX_RESOURCE_SAMPLES,
+    MAX_RESOURCE_SIZE, MAX_RESOURCE_TARGET, MAX_RINGS, ResourceCreateBlobParams,
+    ResourceCreateParams, TransferBox, TransferParams, VIRTGPU_RESOURCE_FLAG_Y_0_TOP,
 };
 pub use fake::FakeBackend;
 pub use file::{
     DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL,
     DrmDevice, DrmFile,
 };
-pub use gem::{DmaBuf, GemObject, GemTable, ResourceKind};
+pub use gem::{DmaBuf, GemObject, GemTable, ResourceGeometry, ResourceKind};
 pub use mem::{NoMemory, TestMemory, UserMemory};
 
 #[cfg(test)]

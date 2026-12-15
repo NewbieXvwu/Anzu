@@ -26,6 +26,20 @@ pub(crate) trait ResourceOwner: Send + Sync {
     fn release_resource(&self, resource_id: u32);
 }
 
+/// Dimensions and mip metadata of a classic or dumb resource used to
+/// validate `TRANSFER_TO_HOST` and `TRANSFER_FROM_HOST` boxes against resource
+/// bounds (`drivers/gpu/drm/virtio/virtgpu_ioctl.c`, virtio-gpu spec).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceGeometry {
+    pub target: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub stride: u32,
+}
+
 /// Kind of backing memory a [`GemObject`] represents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
@@ -52,6 +66,8 @@ pub struct GemObject {
     pub mmap_offset: u64,
     /// Resource kind and blob metadata.
     pub kind: ResourceKind,
+    /// Geometry for classic/dumb resources (`None` for untyped blob resources).
+    pub geometry: Option<ResourceGeometry>,
     owner: Option<Arc<dyn ResourceOwner>>,
 }
 
@@ -94,6 +110,7 @@ impl GemObject {
             size,
             mmap_offset: u64::from(resource_id) << 32,
             kind: ResourceKind::Classic,
+            geometry: None,
             owner: None,
         }
     }
@@ -103,6 +120,7 @@ impl GemObject {
         size: u64,
         mmap_offset: u64,
         kind: ResourceKind,
+        geometry: Option<ResourceGeometry>,
         owner: Arc<dyn ResourceOwner>,
     ) -> Self {
         Self {
@@ -110,6 +128,7 @@ impl GemObject {
             size,
             mmap_offset,
             kind,
+            geometry,
             owner: Some(owner),
         }
     }
@@ -127,6 +146,28 @@ impl GemObject {
                 ..
             }
         )
+    }
+
+    /// Returns whether this object is a VRAM-only host3d blob
+    /// (`VIRTGPU_BLOB_MEM_HOST3D`) with no guest backing storage
+    /// (`virtio_gpu_is_vram` in `drivers/gpu/drm/virtio/virtgpu_drv.h`).
+    pub fn is_vram_blob(&self) -> bool {
+        matches!(
+            self.kind,
+            ResourceKind::Blob {
+                blob_mem: VIRTGPU_BLOB_MEM_HOST3D,
+                ..
+            }
+        )
+    }
+
+    /// Returns whether this object has both guest backing storage and a host
+    /// resource so `TRANSFER_TO_HOST` / `TRANSFER_FROM_HOST` are valid.
+    ///
+    /// Both `VIRTGPU_BLOB_MEM_GUEST` (no host resource) and
+    /// `VIRTGPU_BLOB_MEM_HOST3D` (no guest storage) are rejected.
+    pub fn supports_transfer(&self) -> bool {
+        !self.is_guest_only_blob() && !self.is_vram_blob()
     }
 
     /// Returns whether this object has host3d blob storage
