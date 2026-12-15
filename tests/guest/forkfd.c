@@ -135,6 +135,11 @@ static int child_timerfd(void) {
     return 0;
 }
 
+// The next two checks observe the original descriptor table being released
+// through a pipe reaching EOF. qemu-user keeps an extra host thread on the
+// descriptor table, so CLOSE_RANGE_UNSHARE always copies there; both checks
+// run on the real-kernel arm64 job (tests/guest/run.sh, GUEST_TESTS in
+// .github/workflows/guest.yml).
 static int child_unshare_sole_writer_eof(void) {
     int pfd[2];
     if (pipe2(pfd, O_NONBLOCK) != 0) return 1;
@@ -163,14 +168,18 @@ static void *thread_keep_orig_table(void *arg) {
     return NULL;
 }
 
-static int child_last_sibling_leaves_orig_table(void) {
+// Runs in the main process: a fork child on Anzu runs on its parent's host
+// thread and cannot start threads before execve (clone returns EAGAIN),
+// while Linux allows it. The main process is where both kernels can show
+// the original table stays alive until the last task using it leaves.
+static int last_sibling_leaves_orig_table(void) {
     int pfd[2];
-    if (pipe2(pfd, O_NONBLOCK) != 0) return 1;
+    if (pipe2(pfd, O_NONBLOCK) != 0) return 0;
     int w = dup3(pfd[1], 61, 0);
     close(pfd[1]);
     if (w != 61) {
         close(pfd[0]);
-        return 1;
+        return 0;
     }
     atomic_store(&g_orig_ready, 0);
     atomic_store(&g_orig_exit, 0);
@@ -178,7 +187,7 @@ static int child_last_sibling_leaves_orig_table(void) {
     if (pthread_create(&sib, NULL, thread_keep_orig_table, NULL) != 0) {
         close(pfd[0]);
         close(61);
-        return 1;
+        return 0;
     }
     while (!atomic_load(&g_orig_ready)) pause_ms(1);
     int unshared = syscall(SYS_close_range, 61U, 61U, CLOSE_RANGE_UNSHARE) == 0 && fd_closed(61);
@@ -189,7 +198,7 @@ static int child_last_sibling_leaves_orig_table(void) {
     pthread_join(sib, NULL);
     ssize_t eof_after_sib = read(pfd[0], &c, 1);
     close(pfd[0]);
-    return (unshared && alive_while_sib && eof_after_sib == 0) ? 0 : 1;
+    return unshared && alive_while_sib && eof_after_sib == 0;
 }
 
 static int child_noop(void) { return 0; }
@@ -365,7 +374,7 @@ static void test_main(void) {
     check("close_range CLOSE_RANGE_UNSHARE single-thread releases sole pipe writer",
           run_fork_wait(child_unshare_sole_writer_eof));
     check("close_range CLOSE_RANGE_UNSHARE releases original table when last sibling exits",
-          run_fork_wait(child_last_sibling_leaves_orig_table));
+          last_sibling_leaves_orig_table());
 
     // 3. epoll across fork: shared instance, shared open file descriptions.
     g_ep = epoll_create1(EPOLL_CLOEXEC);
