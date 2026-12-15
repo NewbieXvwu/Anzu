@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <linux/magic.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,7 +53,10 @@ static int same_metadata(const char *path, unsigned long magic) {
 }
 
 static void check_metadata(const char *regular) {
-    check("procfs metadata after dup", same_metadata("/proc/cpuinfo", PROC_SUPER_MAGIC));
+    // qemu-user synthesizes /proc/cpuinfo in a temporary file on open.
+    // boot_id is synthetic in Anzu but remains a procfs file on Linux and qemu-user.
+    check("procfs metadata after dup",
+          same_metadata("/proc/sys/kernel/random/boot_id", PROC_SUPER_MAGIC));
     const char *selinux = "/sys/fs/selinux/enforce";
     struct stat st;
     check("selinuxfs metadata when present", (stat(selinux, &st) && errno == ENOENT) ||
@@ -62,6 +66,51 @@ static void check_metadata(const char *regular) {
 
 static int cmp(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int proc_link(const char *path, const char *want) {
+    struct stat st;
+    char link[80];
+    ssize_t n = readlink(path, link, sizeof link);
+    return n == (ssize_t)strlen(want) && !memcmp(link, want, n) &&
+           !lstat(path, &st) && S_ISLNK(st.st_mode) &&
+           !stat(path, &st) && S_ISDIR(st.st_mode);
+}
+
+static int proc_aliases(void) {
+    char want[80], path[100];
+    int pid = getpid();
+    long tid = syscall(SYS_gettid);
+    snprintf(want, sizeof want, "%d", pid);
+    if (!proc_link("/proc/self", want)) return 0;
+    snprintf(want, sizeof want, "%d/task/%ld", pid, tid);
+    if (!proc_link("/proc/thread-self", want)) return 0;
+    snprintf(path, sizeof path, "/proc/%s/comm", want);
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) return 0;
+    if (stat("/proc/thread-self/comm", &st) || !S_ISREG(st.st_mode)) return 0;
+    FILE *f = fopen("/proc/thread-self/stat", "r");
+    if (!f) return 0;
+    long reported = 0;
+    int ok = fscanf(f, "%ld", &reported) == 1 && reported == tid;
+    fclose(f);
+    return ok;
+}
+
+static void *proc_worker(void *arg) {
+    *(int *)arg = proc_aliases();
+    return NULL;
+}
+
+static void check_proc(void) {
+    check("proc aliases", proc_aliases());
+    pthread_t worker;
+    int ok = 0;
+    check("proc aliases in worker", !pthread_create(&worker, NULL, proc_worker, &ok) &&
+          !pthread_join(worker, NULL) && ok);
+    struct stat st;
+    check("invalid proc tasks", stat("/proc/self/task/na/comm", &st) == -1 &&
+          errno == ENOENT && stat("/proc/self/task/0/comm", &st) == -1 && errno == ENOENT);
 }
 
 int main(void) {
@@ -165,5 +214,6 @@ int main(void) {
     int out = dup(1);
     check("standard output survives being closed", close(1) == 0 && dup2(out, 1) == 1);
     close(out);
+    check_proc();
     return failures;
 }

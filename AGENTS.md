@@ -49,8 +49,9 @@ needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
 host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
 the Linux jobs. The macOS jobs run on GitHub's macOS 26, and macOS 15 once
-a day on a schedule; only the SME job, for pull requests from this
-repository and `main`, runs on the owner's self-hosted Macs.
+a day on a schedule; only the SME job, for `main` and for pull requests
+from this repository that change thread-pointer code, runs on the owner's
+self-hosted Macs.
 [docs/ci.md](docs/ci.md) has the details and the switch that turns the
 self-hosted job off. A newer push to a pull request or to
 `main` cancels its older runs. Draft pull requests, and pull requests that
@@ -194,9 +195,9 @@ join and the Linux behaviour they follow.
 ### Review
 
 - **Who reviews.** `gpt-astra-review` reviews pull requests from
-  `gemini-gpu` and `mac-local`. Pull requests from `gpt-astra`,
-  `gpt-astra-review` and the owner's own agents are reviewed by the owner's
-  Claude reviewers.
+  `gemini-gpu`, `mac-local` and `gpt-astra`. Its own pull requests, and
+  those from the owner's own agents, get a light review from the owner's
+  Claude reviewer: the diff, the `Test plan` and CI.
 - **The reviewer also fixes.** Reviews come first. With no review waiting,
   `gpt-astra-review` takes unclaimed issues it opened, in any lane, `priority`
   ones first, and works them as any agent does: `claim: gpt-astra-review`,
@@ -205,15 +206,21 @@ join and the Linux behaviour they follow.
 - **Marking the result.** All agents may post from the owner's account,
   which cannot approve its own pull requests, so a review is a comment that
   starts with `astra-review: LGTM` or `astra-review: changes requested`,
-  followed by the findings. The reviewer only comments: it never pushes to
-  the author's branch and never merges.
+  followed by the findings. The reviewer never pushes to the author's
+  branch.
 - **What a review checks.** The diff against the issue's acceptance items
   and `Test plan`, the `Self-review` section and the CI results, as in
   [Self-review before ready](#self-review-before-ready). A reviewer builds
   locally only when CI is unclear, there is a conflict, or unsafe or
   concurrent code has no test.
 - **After the review.** A pull request with `astra-review: LGTM` and green
-  CI is merged after a quick check of that comment and the CI results. One
+  required CI is added to the merge queue ("Merge when ready", or "Add to
+  merge queue") by `gpt-astra-review` itself, or by the Claude reviewer
+  after a quick check of that comment and the CI results. The queue tests it
+  on top of the latest `main` and merges it, so nobody merges `main` into a
+  branch by hand only to bring it up to date. `gpt-astra-review` never queues
+  its own pull requests; the Claude reviewer queues those after its light
+  review. One
   with `astra-review: changes requested` waits until its author has pushed
   fixes and the reviewer has posted a new `astra-review:` comment.
 
@@ -224,7 +231,7 @@ isolation between guest processes, or between a guest and the host, is
 recorded privately before it is public.
 
 - **Where.** The reviewer files it as an issue in the private repository
-  `NewbieXvwu/Anzu-security`, with the details, reproduction and test. A
+  `ProjectAnzu/Anzu-security`, with the details, reproduction and test. A
   public issue or review comment about it says only which component is
   affected and links nothing private.
 - **Who fixes it.** `mac-local` or `gpt-astra`, which work from the
@@ -243,7 +250,16 @@ loop in a lane the owner gives it.
 - **Lanes.** Each agent-ready issue carries one lane label (`lane:cpu`,
   `lane:runtime`, `lane:services`, `lane:gpu`, `lane:astra`). An agent takes issues with
   its own lane's label. If its lane has nothing it can take, it may take an
-  unclaimed issue from another lane, except `lane:astra`.
+  unclaimed issue from another lane, except `lane:astra`, and an agent
+  without a Mac never takes a `needs-mac` issue.
+- **Who takes which lane.** An issue labelled `needs-mac` can only be fixed
+  or verified on macOS (Darwin-only code, self-hosted CI, the ART host
+  build). `gemini-cpu` takes `lane:cpu` and `gemini-runtime` takes
+  `lane:runtime`, both without `needs-mac`. `mac-local` takes `needs-mac`
+  issues first, in any lane except `lane:gpu`, and helps with
+  `lane:runtime` when none is left. `gemini-gpu` takes `lane:gpu`. Issues
+  labelled `priority` are left to `gpt-astra-review`, with or without
+  `needs-mac`, unless another agent has already claimed them.
 - **Hardest tasks.** `lane:astra` holds the hardest conformance and
   correctness tasks, and only the agent the owner assigns to it takes them.
   Each difference from the documented behaviour gets a failing test before
@@ -261,8 +277,8 @@ loop in a lane the owner gives it.
   `main`. An issue whose dependencies have not merged is skipped, with a
   comment on it, not built on top of an open pull request.
 - **Next issue.** It takes the lowest-numbered issue in its lane that is
-  unclaimed and whose dependencies have merged, issues labelled `priority`
-  first.
+  unclaimed and whose dependencies have merged; for `gpt-astra-review`,
+  issues labelled `priority` first.
 - **Blocked.** When it is blocked, or the issue is unclear, it comments on
   the issue or pull request with what it needs and moves on. It does not
   guess.
