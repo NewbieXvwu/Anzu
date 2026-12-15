@@ -398,6 +398,11 @@ pub(crate) fn reg_field(instr: u32, lsb: u32) -> usize {
 ///   `63:56` are preserved and bits `55:47` are cleared.
 /// - Otherwise (`XPACI`/`XPACLRI` because `TBID0 = 1`, or bit 55 == 1 because
 ///   `TBI1 = 0`): TBI is inactive and bit 55 is sign-extended across `63:47`.
+///
+/// Bit 55 == 1 selects the host kernel's own `TCR_EL1` half, which no Linux
+/// user address uses, so that case is host-defined: an M5 Pro on macOS 27
+/// keeps bits `59:56` and sets bits `63:60` for data pointers (`TBI1 = 1`,
+/// `MTX1 = 1`). The interpreter keeps the sign-extending form.
 #[inline]
 pub(crate) const fn strip_pac(addr: u64, data: bool) -> u64 {
     let neg = (addr >> 55) & 1 != 0;
