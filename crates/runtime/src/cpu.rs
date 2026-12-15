@@ -1480,11 +1480,17 @@ mod tests {
                 assert_eq!(ufield(pfr1, 4) >= 2, h1 & HWCAP_SSBS != 0);
                 assert_eq!(ufield(isar2, 0) >= 2, h2 & HWCAP2_WFXT != 0);
                 assert_eq!(ufield(isar2, 4) >= 1, h2 & HWCAP2_RPRES != 0);
-                assert_eq!(ufield(isar2, 44) >= 1, h2 & HWCAP2_HBC != 0);
+                // BC/HBC is ID_AA64ISAR2_EL1[23:20], matching main (#204).
+                assert_eq!(ufield(isar2, 20) >= 1, h2 & HWCAP2_HBC != 0);
                 assert_eq!(ufield(isar2, 52) >= 1, h2 & HWCAP2_CSSC != 0);
                 assert_eq!(ufield(mmfr0, 60) >= 1, h2 & HWCAP2_ECV != 0);
                 assert_eq!(ufield(mmfr1, 44) >= 1, h2 & HWCAP2_AFP != 0);
                 assert_eq!(ufield(mmfr2, 32) >= 1, h1 & HWCAP_USCAT != 0);
+
+                // Bits 47:44 (PCDPHINT) must not advertise HWCAP2_HBC.
+                let mut pcdphint = *regs;
+                pcdphint.id_aa64isar2_el1 = 1 << 44;
+                assert_eq!(derive_hwcaps(&pcdphint).1 & HWCAP2_HBC, 0);
 
                 if *profile == Profile::Conservative {
                     assert_eq!(pfr0, 0x11);
