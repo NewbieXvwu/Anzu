@@ -210,3 +210,54 @@ fn lse2_alignment_and_access_direction() {
 #[cfg(target_arch = "aarch64")]
 #[path = "exclusives/mixed.rs"]
 mod mixed;
+
+// A native write can invalidate an exclusive reservation without changing
+// the value returned by the final comparison. Use a joined writer so the
+// entire write sequence is strictly between the two interpreter steps.
+#[test]
+fn native_store_invalidates_interpreted_reservation() {
+    let mut mismatches = Vec::new();
+    for pair in [false, true] {
+        for stores in [&[][..], &[8], &[7], &[8, 7]] {
+            let mut cell = 7u128;
+            let ptr = std::ptr::addr_of_mut!(cell) as u64;
+            let mut cpu = Interpreter::new(0, 0);
+            cpu.x_mut()[10] = ptr;
+            // SAFETY: 16-byte aligned live storage. The worker is joined
+            // before the interpreter accesses the object again.
+            let mut mem = unsafe { HostMemory::new() };
+            let (load, store, status) = if pair {
+                (0xc87f_8d42, 0xc826_9544, 6) // ldaxp x2,x3 / stlxp w6,x4,x5
+            } else {
+                (LDXR, STXR, 3)
+            };
+            assert_eq!(step(&mut cpu, &mut mem, load), None);
+            if !stores.is_empty() {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        for &value in stores {
+                            // SAFETY: aligned low half, no concurrent access.
+                            unsafe { AtomicU64::from_ptr(ptr as *mut u64) }
+                                .store(value, Ordering::SeqCst);
+                        }
+                    });
+                });
+            }
+            cpu.x_mut()[if pair { 4 } else { 2 }] = 9;
+            cpu.x_mut()[5] = 42;
+            assert_eq!(step(&mut cpu, &mut mem, store), None);
+            let wanted = if stores.is_empty() {
+                if pair { (42u128 << 64) | 9 } else { 9 }
+            } else {
+                u128::from(*stores.last().unwrap())
+            };
+            if (cpu.x()[status], cell) != (u64::from(!stores.is_empty()), wanted) {
+                mismatches.push((pair, stores, cpu.x()[status], cell));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "(pair, stores, status, result) {mismatches:?}"
+    );
+}
