@@ -94,6 +94,21 @@ impl ErofsImage {
         }
     }
 
+    // Regular files have no directory-path entry. Check their inode type
+    // before consulting the cache so they report ENOTDIR, not ENOENT.
+    fn directory_path(&self, ino: u64) -> Result<String> {
+        let inode = self.get_inode(ino)?;
+        if !inode.is_dir() {
+            return Err(ENOTDIR);
+        }
+        self.dir_paths
+            .lock()
+            .unwrap()
+            .get(&ino)
+            .cloned()
+            .ok_or(ENOENT)
+    }
+
     fn read_dir_path(&self, path: &str) -> Result<Vec<(DirEntry, Inode)>> {
         match &self.inner {
             ErofsInner::Mmap(fs) => collect_dir(fs, path),
@@ -204,13 +219,7 @@ impl ImageFs for ErofsImage {
         if name.is_empty() || name.contains('/') || name.as_bytes().contains(&0) {
             return Err(EINVAL);
         }
-        let dir_path = self
-            .dir_paths
-            .lock()
-            .unwrap()
-            .get(&dir_ino)
-            .cloned()
-            .ok_or(ENOENT)?;
+        let dir_path = self.directory_path(dir_ino)?;
         let entries = self.read_dir_path(&dir_path)?;
         for (entry, inode) in entries {
             if entry.name == name.as_bytes() {
@@ -289,17 +298,7 @@ impl ImageFs for ErofsImage {
     }
 
     fn readdir_inode(&self, ino: u64) -> Result<Vec<DirEntry>> {
-        let inode = self.get_inode(ino)?;
-        if !inode.is_dir() {
-            return Err(ENOTDIR);
-        }
-        let path = self
-            .dir_paths
-            .lock()
-            .unwrap()
-            .get(&ino)
-            .cloned()
-            .ok_or(ENOENT)?;
+        let path = self.directory_path(ino)?;
         self.readdir(&path)
     }
 
