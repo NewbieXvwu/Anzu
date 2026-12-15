@@ -50,11 +50,11 @@ static void exec_checks(char *bad) {
     check("execve path", FAULT(execve(bad, good, good + 1)));
     check("execve argv array", FAULT(execve(script, (char **)bad, good + 1)));
     check("execve argv string", FAULT(execve(script, bad_string, good + 1)));
-    // A string running into the unmapped page without a NUL.
+    // A string running into the inaccessible page without a NUL.
     memset(bad - 4, 'x', 4);
     char *split_string[] = {"faultargs", bad - 4, NULL};
     check("execve argv split string", FAULT(execve(script, split_string, good + 1)));
-    // An array whose terminating NULL would be on the unmapped page.
+    // An array whose terminating NULL would be on the inaccessible page.
     char **split_array = (char **)(bad - 2 * sizeof(char *));
     split_array[0] = "faultargs";
     split_array[1] = "more";
@@ -81,7 +81,9 @@ static void exec_checks(char *bad) {
 int main(void) {
     const size_t page = 16384;
     char *p = mmap(NULL, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED || munmap(p + page, page)) return 2;
+    // An inaccessible page rather than an unmapped one, which later mappings
+    // (a thread's stack, or the runtime's own memory) could reuse.
+    if (p == MAP_FAILED || mprotect(p + page, page, PROT_NONE)) return 2;
     char *bad = p + page;
     exec_checks(bad);
     return failures != 0;
