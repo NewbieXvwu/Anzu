@@ -81,7 +81,14 @@ jobs:
             echo sme= >> "$GITHUB_OUTPUT"
           elif [ "$SAME_REPO" = true ]; then
             echo mac=macos-26 >> "$GITHUB_OUTPUT"
-            echo "sme=$own" >> "$GITHUB_OUTPUT"
+            # Pull requests run guest / sme only when they touch code that
+            # handles the thread pointer; main runs it on every push.
+            sme_paths='^(crates/(translate|interp|elf)/|crates/runtime/src/(cpu\.rs|darwin/(entry|signal|mod|fork|task|translated)\.rs)|tests/guest/|\.github/workflows/(ci|guest)\.yml$)'
+            if grep -E "$sme_paths" "$RUNNER_TEMP/changed" >/dev/null; then
+              echo "sme=$own" >> "$GITHUB_OUTPUT"
+            else
+              echo sme= >> "$GITHUB_OUTPUT"
+            fi
           else
             echo mac=macos-26 >> "$GITHUB_OUTPUT"
             echo sme= >> "$GITHUB_OUTPUT"
@@ -109,6 +116,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
       - run: cargo test -p anzu-interp --test exclusives
+      # Interpreted CNTVCT_EL0/CNTFRQ_EL0 reads agree with native ones.
+      - run: "cargo test -p anzu-runtime --lib interp::"
 
   guest:
     needs: [changes, rust, interp-arm64]

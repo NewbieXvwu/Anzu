@@ -175,8 +175,8 @@ impl Userfaultfd {
 
     /// Implements `read(2)` on a `userfaultfd` in SIGBUS mode.
     ///
-    /// Returns `EINVAL` if `buf.len() < UFFD_MSG_SIZE` (32 bytes), `EBADF` if
-    /// closed, `EAGAIN` if non-blocking, and otherwise blocks until interrupted
+    /// Returns EINVAL before UFFDIO_API or for a short buffer, EBADF if
+    /// closed, EAGAIN if non-blocking, and otherwise blocks until interrupted
     /// (`EINTR`) or closed (`EBADF`) because no events are ever queued.
     pub fn read(&self, buf: &mut [u8], waiter: Option<&Waiter>) -> Result<usize, i64> {
         if buf.len() < UFFD_MSG_SIZE {
@@ -188,6 +188,9 @@ impl Userfaultfd {
                 let st = self.state.lock().unwrap();
                 if st.closed {
                     return Err(EBADF);
+                }
+                if !st.initialized {
+                    return Err(EINVAL);
                 }
                 if st.nonblock {
                     return Err(EAGAIN);
@@ -241,9 +244,10 @@ impl Pollable for Userfaultfd {
     }
 
     fn poll_events(&self) -> u32 {
-        // Linux userfaultfd_poll returns EPOLLERR until the UFFDIO_API
-        // handshake completes; in SIGBUS mode no messages are queued afterwards.
-        if self.is_initialized() {
+        // Linux userfaultfd_poll requires both a completed handshake
+        // and O_NONBLOCK. In SIGBUS mode no messages are queued.
+        let st = self.state.lock().unwrap();
+        if !st.closed && st.initialized && st.nonblock {
             0
         } else {
             anzu_abi::uapi::EPOLLERR
@@ -800,6 +804,38 @@ impl Registry {
         }
     }
 
+    // Linux fs/userfaultfd.c reports a positive short count and EAGAIN
+    // whenever some pages were installed. The backend errno is visible
+    // only if it stopped before the first page completed.
+    fn install_pages(
+        &self,
+        claim: Claim,
+        count: &mut i64,
+        mut install: impl FnMut(u64, u64) -> Result<(), i64>,
+    ) -> Result<(), i64> {
+        let ps = claim.page_size();
+        let requested = claim.requested_len();
+        let mut done = 0;
+        for dst in claim.pages() {
+            if let Err(e) = install(dst, ps) {
+                if done == 0 {
+                    self.finish(claim, 0);
+                    *count = -e;
+                    return Err(e);
+                }
+                break;
+            }
+            done += ps;
+        }
+        self.finish(claim, done);
+        *count = done as i64;
+        if done < requested {
+            Err(EAGAIN)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Full `UFFDIO_COPY` ioctl logic driven by a caller-supplied per-page copy
     /// callback `copy_page(dst_page, src_addr, page_size)`.
     ///
@@ -807,8 +843,8 @@ impl Registry {
     ///   accepts `0` and `UFFDIO_COPY_MODE_DONTWAKE`.
     /// - Sets `req.copy` to `-errno` on a zero-byte error (`EINVAL`, `ENOENT`,
     ///   `EEXIST`, or a callback error on page 0), to the partial byte count
-    ///   with `Err(EAGAIN)` when stopping at a present/installing/unregistered
-    ///   page, and to `req.len` with `Ok(())` when all pages succeed.
+    ///   with `Err(EAGAIN)` on any short installation, and to
+    ///   `req.len` with `Ok(())` when all pages succeed.
     pub fn ioctl_copy(
         &self,
         uffd: &Userfaultfd,
@@ -849,21 +885,9 @@ impl Registry {
             }
         };
 
-        let ps = claim.page_size();
-        let partial = claim.is_partial();
-        let mut done = 0u64;
-        for dst_page in claim.pages() {
-            let src_addr = req.src + done;
-            if let Err(e) = copy_page(dst_page, src_addr, ps) {
-                self.finish(claim, done);
-                req.copy = if done > 0 { done as i64 } else { -e };
-                return Err(e);
-            }
-            done += ps;
-        }
-        self.finish(claim, done);
-        req.copy = done as i64;
-        if partial { Err(EAGAIN) } else { Ok(()) }
+        self.install_pages(claim, &mut req.copy, |dst, ps| {
+            copy_page(dst, req.src + (dst - req.dst), ps)
+        })
     }
 
     /// Full `UFFDIO_ZEROPAGE` ioctl logic driven by a caller-supplied per-page
@@ -877,7 +901,7 @@ impl Registry {
         &self,
         uffd: &Userfaultfd,
         req: &mut uffdio_zeropage,
-        mut zero_page: impl FnMut(u64, u64) -> Result<(), i64>,
+        zero_page: impl FnMut(u64, u64) -> Result<(), i64>,
     ) -> Result<(), i64> {
         // Pre-API, unknown-mode, and range/alignment errors leave req.zeropage untouched.
         if !uffd.is_initialized() {
@@ -902,20 +926,7 @@ impl Registry {
             }
         };
 
-        let ps = claim.page_size();
-        let partial = claim.is_partial();
-        let mut done = 0u64;
-        for dst_page in claim.pages() {
-            if let Err(e) = zero_page(dst_page, ps) {
-                self.finish(claim, done);
-                req.zeropage = if done > 0 { done as i64 } else { -e };
-                return Err(e);
-            }
-            done += ps;
-        }
-        self.finish(claim, done);
-        req.zeropage = done as i64;
-        if partial { Err(EAGAIN) } else { Ok(()) }
+        self.install_pages(claim, &mut req.zeropage, zero_page)
     }
 
     /// Marks every registered page overlapping `[start, start + len)` as
@@ -1225,20 +1236,9 @@ mod tests {
         assert!(!u.is_initialized());
         assert_eq!(u.poll_events(), anzu_abi::uapi::EPOLLERR);
 
-        // Non-blocking read: too-small buffer -> EINVAL; full buffer -> EAGAIN.
+        // The API handshake precedes the empty-queue check.
         assert_eq!(u.read(&mut [0u8; 16], None), Err(EINVAL));
-        assert_eq!(u.read(&mut [0u8; UFFD_MSG_SIZE], None), Err(EAGAIN));
-
-        // Blocking read interrupted -> EINTR.
-        u.set_nonblock(false);
-        let waiter = Arc::new(Waiter::new());
-        let waiter_int = Arc::clone(&waiter);
-        let u_bg = Arc::clone(&u);
-        let t = thread::spawn(move || u_bg.read(&mut [0u8; UFFD_MSG_SIZE], Some(&waiter)));
-        thread::sleep(Duration::from_millis(15));
-        waiter_int.interrupt();
-        assert_eq!(t.join().unwrap(), Err(EINTR));
-        u.set_nonblock(true);
+        assert_eq!(u.read(&mut [0u8; UFFD_MSG_SIZE], None), Err(EINVAL));
 
         // Other ioctls before UFFDIO_API -> EINVAL.
         let reg = Registry::new();
@@ -1283,6 +1283,17 @@ mod tests {
         assert!(u.is_initialized());
         assert_eq!(u.poll_events(), 0);
         assert_eq!(u.read(&mut [0u8; UFFD_MSG_SIZE], None), Err(EAGAIN));
+
+        // Blocking read interrupted -> EINTR.
+        u.set_nonblock(false);
+        let waiter = Arc::new(Waiter::new());
+        let waiter_int = Arc::clone(&waiter);
+        let u_bg = Arc::clone(&u);
+        let t = thread::spawn(move || u_bg.read(&mut [0u8; UFFD_MSG_SIZE], Some(&waiter)));
+        thread::sleep(Duration::from_millis(15));
+        waiter_int.interrupt();
+        assert_eq!(t.join().unwrap(), Err(EINTR));
+        u.set_nonblock(true);
 
         // Second UFFDIO_API -> EINVAL.
         let mut second = uffdio_api {
@@ -1485,7 +1496,7 @@ mod tests {
                 n += 1;
                 if n == 2 { Err(EFAULT) } else { Ok(()) }
             }),
-            Err(EFAULT)
+            Err(EAGAIN)
         );
         assert_eq!(c_fault.copy, P as i64);
         assert_eq!(reg.state(base), Page::Present);
