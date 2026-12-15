@@ -26,6 +26,8 @@ mkdir -p "$out"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/forkfd.c" -o "$out/forkfd"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
+    "$here/robust.c" -o "$out/robust"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/signals.c" -o "$out/signals"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld "$here/sigwait.c" -o "$out/sigwait"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
@@ -55,4 +57,4 @@ mkdir -p "$out"
     "$here/exec.c" -o "$out/exec"
 "$cc" --target=aarch64-linux-android35 -O2 -Wall -Werror -Wl,-z,max-page-size=16384 \
     "$here/binderndk.c" -o "$out/binderndk"
-echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/forkfd $out/signals $out/binder $out/threads $out/pthreads $out/creds $out/events $out/memory $out/faults $out/efault $out/uffd $out/sysregs $out/dynamic $out/exec $out/binderndk"
+echo "built $out/hello $out/hello-pie $out/bionic $out/files $out/forkfd $out/robust $out/signals $out/binder $out/threads $out/pthreads $out/creds $out/events $out/memory $out/faults $out/efault $out/uffd $out/sysregs $out/dynamic $out/exec $out/binderndk"

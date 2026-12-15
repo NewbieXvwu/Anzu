@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Descriptor tables, open file descriptions, close-on-exec, close_range,
-// epoll, eventfd, timerfd, set_robust_list and CLONE_CHILD_CLEARTID across
-// fork and execve.
+// epoll, eventfd, timerfd and CLONE_CHILD_CLEARTID across fork and execve.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -128,20 +126,6 @@ static int child_timerfd(void) {
     return 0;
 }
 
-static struct robust_list_head g_parent_rl;
-static struct robust_list_head g_child_rl;
-
-static int child_robust(void) {
-    void *head = (void *)0xdeadbeef;
-    size_t len = 0;
-    if (syscall(SYS_get_robust_list, 0, &head, &len) != 0) return 1;
-    if (head != NULL || len != sizeof(struct robust_list_head)) return 1;
-    if (syscall(SYS_set_robust_list, &g_child_rl, sizeof(g_child_rl)) != 0) return 1;
-    if (syscall(SYS_get_robust_list, 0, &head, &len) != 0) return 1;
-    if (head != &g_child_rl || len != sizeof(g_child_rl)) return 1;
-    return 0;
-}
-
 static int child_noop(void) { return 0; }
 
 static void test_main(void) {
@@ -247,24 +231,8 @@ static void test_main(void) {
           child_tfd_ok && armed_ok && read(g_tfd, &exp, 8) == 8 && exp >= 1);
     close(g_tfd);
 
-    // 5. set_robust_list and CLONE_CHILD_CLEARTID across fork.
-    errno = 0;
-    check("set_robust_list wrong size gives EINVAL",
-          syscall(SYS_set_robust_list, &g_parent_rl, 12) == -1 && errno == EINVAL);
-    void *head = (void *)0xdeadbeef;
-    size_t len = 0;
-    check("set_robust_list and get_robust_list",
-          syscall(SYS_set_robust_list, &g_parent_rl, sizeof(g_parent_rl)) == 0 &&
-              syscall(SYS_get_robust_list, 0, &head, &len) == 0 &&
-              head == &g_parent_rl && len == sizeof(g_parent_rl));
-    errno = 0;
-    check("get_robust_list unknown pid gives ESRCH",
-          syscall(SYS_get_robust_list, -1, &head, &len) == -1 && errno == ESRCH);
-    check("robust_list not inherited across fork",
-          run_fork_wait(child_robust) &&
-              syscall(SYS_get_robust_list, 0, &head, &len) == 0 &&
-              head == &g_parent_rl);
-
+    // 5. CLONE_CHILD_CLEARTID across fork (set_robust_list is in robust.c,
+    // since qemu-user does not emulate it).
     int *shared_tid = mmap(NULL, 16384, PROT_READ | PROT_WRITE,
                            MAP_SHARED | MAP_ANON, -1, 0);
     if (shared_tid == MAP_FAILED) {
@@ -307,7 +275,6 @@ static int run_exec(char *self) {
         return 1;
     if (syscall(SYS_close_range, 34U, 34U, CLOSE_RANGE_CLOEXEC) != 0) return 1;
     if (syscall(SYS_close_range, 35U, 35U, 0U) != 0) return 1;
-    if (syscall(SYS_set_robust_list, &g_parent_rl, sizeof(g_parent_rl)) != 0) return 1;
 
     uintptr_t probe = 0x10010000000ULL;
     void *p = MAP_FAILED;
@@ -344,12 +311,6 @@ static int run_exec_child(const char *addr_str, const char *fd_str) {
     int c35 = fcntl(35, F_GETFD) == -1 && errno == EBADF;
     check("cloexec descriptors closed by execve", c31 && c32 && c33 && c34 && c35);
     close(30);
-
-    void *head = (void *)0xdeadbeef;
-    size_t len = 0;
-    check("robust_list cleared by execve",
-          syscall(SYS_get_robust_list, 0, &head, &len) == 0 &&
-              head == NULL && len == sizeof(struct robust_list_head));
 
     uintptr_t addr = (uintptr_t)strtoull(addr_str, NULL, 16);
     void *p = mmap((void *)addr, 16384, PROT_READ | PROT_WRITE,

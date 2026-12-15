@@ -11,7 +11,7 @@ anzu=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 dir=$(cd "$2" && pwd)
 root=$(cd "$3" && pwd)
 shift 3
-cp "$dir/dynamic" "$dir/exec" "$dir/binderndk" "$dir/sigwait" "$dir/forkfd" "$dir/binder" "$root/data/local/tmp/"
+cp "$dir/dynamic" "$dir/exec" "$dir/binderndk" "$dir/sigwait" "$dir/forkfd" "$dir/binder" "$dir/robust" "$root/data/local/tmp/"
 out=$dir/translated
 rm -rf "$out"
 "$anzu" translate "$@" --tree "$root" -o "$out"
@@ -22,7 +22,7 @@ printf '#!/bin/sh\np=$1; shift; ANZU_STRACE=1 exec "%s" run --root "%s" --transl
     "$anzu" "$root" "$out" > "$runner"
 chmod +x "$runner"
 status=0
-GUEST_TESTS="dynamic:5 sigwait:0" "$here/run.sh" "$dir" "$runner" || status=1
+GUEST_TESTS="dynamic:5 sigwait:0 robust:0" "$here/run.sh" "$dir" "$runner" || status=1
 printf '#!/bin/sh\nANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" "$@"\n' \
     "$anzu" "$root" "$out" > "$runner"
 "$here/commands.sh" "$dir" "$runner" || status=1
