@@ -141,7 +141,7 @@ fn relay(fd: RawFd) {
 /// read, if it is in one, because a signal it may take has arrived, or
 /// another thread's `execve` or fork. Async-signal-safe.
 pub(super) fn signalled(task: &Task) {
-    if task.futex.active.load(Ordering::SeqCst) || task.binder.active() {
+    if task.binder.signal() || task.futex.active.load(Ordering::SeqCst) {
         let tid = task.tid();
         // SAFETY: a write of 4 bytes to a non-blocking pipe.
         unsafe { libc::write(RELAY.load(Ordering::Relaxed), (&raw const tid).cast(), 4) };

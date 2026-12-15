@@ -96,19 +96,28 @@ pub(super) fn wake_pollers() {
 pub(super) struct Waiting {
     /// Set during the call; the signal handler reads it.
     active: AtomicBool,
-    at: std::sync::Mutex<Option<(usize, Thread)>>,
+    signalled: AtomicBool,
+    at: Mutex<Option<(usize, anzu_binder::device::ReadCall)>>,
 }
 
 impl Waiting {
-    pub fn active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
+    // Runs in the interrupted task on its own host thread.
+    pub fn signal(&self) -> bool {
+        if !self.active.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.signalled.store(true, Ordering::SeqCst);
+        true
     }
 }
 
 /// Ends `t`'s blocking binder read, if it is in a binder call.
 pub(super) fn interrupt(t: &task::Task) {
-    if let Some((device, thread)) = *t.binder.at.lock().unwrap() {
-        devices()[device].interrupt(thread);
+    let at = t.binder.at.lock().unwrap();
+    if let Some((device, call)) = at.as_ref()
+        && t.binder.signalled.swap(false, Ordering::SeqCst)
+    {
+        devices()[*device].interrupt(call);
     }
 }
 
@@ -166,15 +175,26 @@ pub(super) fn ioctl(file: &File, request: u64, arg: u64) -> Option<i64> {
         proc,
         tid: super::syscall::gettid(),
     };
-    let t = task::this();
-    *t.binder.at.lock().unwrap() = Some((device, thread));
-    t.binder.active.store(true, Ordering::SeqCst);
-    // What came before the call began would find no wait to end.
-    if signal::deliverable_pending() || task::interrupted() {
-        devices()[device].interrupt(thread);
+    let dev = &devices()[device];
+    let run = || dev.ioctl(thread, &mut Memory, request as u32, arg, nonblock);
+    if nonblock || request as u32 != anzu_abi::uapi::BINDER_WRITE_READ {
+        return Some(run().unwrap_or_else(|e| -e.errno()));
     }
-    let r = devices()[device].ioctl(thread, &mut Memory, request as u32, arg, nonblock);
+    let call = match dev.register_read(thread) {
+        Ok(call) => call,
+        Err(e) => return Some(-e.errno()),
+    };
+    let t = task::this();
+    *t.binder.at.lock().unwrap() = Some((device, call.clone()));
+    t.binder.active.store(true, Ordering::SeqCst);
+    if signal::deliverable_pending() || task::interrupted() {
+        dev.interrupt(&call);
+    }
+    let r = run();
     t.binder.active.store(false, Ordering::SeqCst);
+    let mut at = t.binder.at.lock().unwrap();
+    *at = None;
+    t.binder.signalled.store(false, Ordering::SeqCst);
     Some(r.unwrap_or_else(|e| -e.errno()))
 }
 
