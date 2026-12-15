@@ -121,6 +121,10 @@ impl ControllerSet {
         (self.0 & (Controller::Memory.bit() | Controller::Io.bit())) != 0
     }
 
+    fn threaded_only(self) -> Self {
+        self.without(Controller::Memory).without(Controller::Io)
+    }
+
     /// Formats the set in Linux `cgroup.controllers` / `cgroup.subtree_control`
     /// syntax (space-separated with trailing `\n`, or empty string if empty).
     pub fn format_line(self) -> String {
@@ -738,6 +742,7 @@ impl CgroupFs {
                     node.threads.remove(&tid);
                 }
             }
+            refresh_domain(&mut st, &rec.cgroup_path);
         }
     }
 
@@ -871,6 +876,7 @@ impl CgroupFs {
         if let Some(parent) = st.nodes.get_mut(&parent_path) {
             parent.children.remove(&norm);
         }
+        refresh_domain(&mut st, &parent_path);
         // Drop any PSI triggers bound to the removed group.
         st.triggers.retain(|_, t| t.spec().path != norm);
         Ok(())
@@ -1017,7 +1023,7 @@ impl CgroupFs {
                 | "memory.current" => return Err(EACCES),
 
                 "cgroup.procs" => {
-                    let pid = parse_pid(value, caller_pid)?;
+                    let tid = parse_pid(value, caller_pid)?;
                     let node = st.nodes.get(&norm).unwrap();
                     if matches!(
                         node.cgroup_type,
@@ -1025,19 +1031,21 @@ impl CgroupFs {
                     ) {
                         return Err(EOPNOTSUPP);
                     }
-                    // No-internal-process rule: non-root domain with active
-                    // subtree_control cannot directly hold processes.
-                    if !node.is_root() && !node.subtree_control.is_empty() {
+                    // Threaded controllers may coexist with direct tasks
+                    // when this group can serve as the thread root.
+                    if !node.subtree_control.is_empty()
+                        && !can_host_threads(&st, node, node.subtree_control)
+                    {
                         return Err(EBUSY);
                     }
-                    ensure_process(&mut st, pid);
-                    let old_path = st.procs.get(&pid).unwrap().cgroup_path.clone();
-                    if old_path != norm {
+                    // Any member TID selects the entire thread group. A write
+                    // to its current domain can still gather scattered threads.
+                    let pid = process_for_tid(&mut st, tid);
+                    let record = st.procs.get(&pid).unwrap();
+                    let old_path = record.cgroup_path.clone();
+                    if old_path != norm || record.threads.values().any(|p| p != &norm) {
                         // Remove process and all its threads from old locations.
-                        let tids: Vec<(u32, String)> = st
-                            .procs
-                            .get(&pid)
-                            .unwrap()
+                        let tids: Vec<(u32, String)> = record
                             .threads
                             .iter()
                             .map(|(&t, p)| (t, p.clone()))
@@ -1061,7 +1069,9 @@ impl CgroupFs {
                         for (tid, _) in &tids {
                             rec.threads.insert(*tid, norm.clone());
                         }
-                        move_event = Some((pid, old_path, norm.clone()));
+                        if old_path != norm {
+                            move_event = Some((pid, old_path, norm.clone()));
+                        }
                     }
                 }
 
@@ -1077,12 +1087,7 @@ impl CgroupFs {
                     {
                         return Err(EBUSY);
                     }
-                    let pid = if let Some(&p) = st.tid_to_pid.get(&tid) {
-                        p
-                    } else {
-                        ensure_process(&mut st, tid);
-                        tid
-                    };
+                    let pid = process_for_tid(&mut st, tid);
                     let proc_domain = st.procs.get(&pid).unwrap().cgroup_path.clone();
                     let target_domain = domain_root_of(&st, &norm);
                     if target_domain != proc_domain {
@@ -1141,9 +1146,13 @@ impl CgroupFs {
                     st.nodes.get_mut(&norm).unwrap().self_frozen = desired;
                     let new_effective = desired || parent_frozen;
                     if new_effective != old_effective {
-                        propagate_freeze(&mut st, &norm, new_effective);
-                        let pids = collect_subtree_pids(&st, &norm);
-                        freeze_events.push((norm.clone(), new_effective, pids));
+                        let mut changed = BTreeSet::new();
+                        propagate_freeze(&mut st, &norm, parent_frozen, &mut changed);
+                        freeze_events.push((
+                            norm.clone(),
+                            new_effective,
+                            changed.into_iter().collect(),
+                        ));
                     }
                 }
 
@@ -1237,6 +1246,10 @@ impl CgroupFs {
 
                 _ => return Err(ENOENT),
             }
+            if let Some((_, old, new)) = &move_event {
+                refresh_domain(&mut st, old);
+                refresh_domain(&mut st, new);
+            }
         }
 
         if let Some((pid, old_path, new_path)) = move_event {
@@ -1314,9 +1327,11 @@ impl CgroupFs {
         let (v2_path, v1_lines) = {
             let st = self.state.lock().unwrap();
             let v2 = st
-                .procs
+                .tid_to_pid
                 .get(&pid)
-                .map(|r| r.cgroup_path.clone())
+                .and_then(|leader| st.procs.get(leader))
+                .and_then(|record| record.threads.get(&pid))
+                .cloned()
                 .unwrap_or_else(|| "/".to_string());
             let v1: Vec<(u32, String, Arc<CgroupV1Tree>)> = st
                 .v1_trees
@@ -1773,6 +1788,15 @@ fn is_file_in_node(node: &CgroupNode, name: &str) -> bool {
     node_files(node).iter().any(|&(n, _)| n == name)
 }
 
+fn process_for_tid(st: &mut CgroupState, tid: u32) -> u32 {
+    if let Some(&pid) = st.tid_to_pid.get(&tid) {
+        return pid;
+    }
+    // Preserve the existing lazy registration of unknown process IDs.
+    ensure_process(st, tid);
+    tid
+}
+
 fn ensure_process(st: &mut CgroupState, pid: u32) {
     if st.procs.contains_key(&pid) {
         return;
@@ -1898,7 +1922,6 @@ fn apply_subtree_control(st: &mut CgroupState, path: &str, raw: &str) -> Result<
     let node = st.nodes.get(path).ok_or(ENOENT)?;
     let mut next = node.subtree_control;
     let available = node.controllers;
-    let is_root = node.is_root();
     let ctype = node.cgroup_type;
     let has_procs = !node.procs.is_empty();
     let children: Vec<String> = node.children.iter().cloned().collect();
@@ -1927,10 +1950,7 @@ fn apply_subtree_control(st: &mut CgroupState, path: &str, raw: &str) -> Result<
         }
     }
 
-    // No-internal-process rule: a non-root domain cgroup with direct processes
-    // cannot enable controllers in `subtree_control` (except threaded
-    // controllers in a `domain threaded` cgroup).
-    if !is_root && has_procs && ctype == CgroupType::Domain && !next.is_empty() {
+    if has_procs && !next.is_empty() && !can_host_threads(st, node, next) {
         return Err(EBUSY);
     }
 
@@ -1946,9 +1966,56 @@ fn apply_subtree_control(st: &mut CgroupState, path: &str, raw: &str) -> Result<
     st.nodes.get_mut(path).unwrap().subtree_control = next;
     for child_path in children {
         let child = st.nodes.get_mut(&child_path).unwrap();
-        child.controllers = next;
+        child.controllers = if child.cgroup_type == CgroupType::Threaded {
+            next.threaded_only()
+        } else {
+            next
+        };
     }
+    refresh_domain(st, path);
     Ok(())
+}
+
+// The hierarchy root may mix threaded children and populated domains.
+// Elsewhere a domain must have neither active domain controllers nor
+// populated domain children to become a thread root.
+fn can_host_threads(st: &CgroupState, node: &CgroupNode, controls: ControllerSet) -> bool {
+    node.is_root()
+        || (!controls.has_domain_controllers()
+            && node.children.iter().all(|child| {
+                st.nodes[child].cgroup_type == CgroupType::Threaded || !is_populated(st, child)
+            }))
+}
+
+// Only explicit threaded membership is permanent. The domain type and
+// validity of its descendants follow the current topology and occupancy.
+fn refresh_domain(st: &mut CgroupState, path: &str) {
+    let node = &st.nodes[path];
+    let Some(parent) = &node.parent else {
+        return;
+    };
+    if node.cgroup_type == CgroupType::Threaded {
+        return;
+    }
+    let next = if st.nodes[parent].cgroup_type != CgroupType::Domain {
+        CgroupType::DomainInvalid
+    } else if (!node.procs.is_empty() && !node.subtree_control.threaded_only().is_empty())
+        || node
+            .children
+            .iter()
+            .any(|c| st.nodes[c].cgroup_type == CgroupType::Threaded)
+    {
+        CgroupType::DomainThreaded
+    } else {
+        CgroupType::Domain
+    };
+    if next != node.cgroup_type {
+        let children = node.children.clone();
+        st.nodes.get_mut(path).unwrap().cgroup_type = next;
+        for child in children {
+            refresh_domain(st, &child);
+        }
+    }
 }
 
 fn enable_threaded(st: &mut CgroupState, path: &str) -> Result<(), i64> {
@@ -1957,41 +2024,24 @@ fn enable_threaded(st: &mut CgroupState, path: &str) -> Result<(), i64> {
         return Ok(());
     }
     let parent_path = node.parent.clone().ok_or(EOPNOTSUPP)?;
-    // Linux forbids making direct children of the root cgroup threaded.
-    if parent_path == "/" {
+    if is_populated(st, path) || node.subtree_control.has_domain_controllers() {
         return Err(EOPNOTSUPP);
     }
-    if !node.children.is_empty()
-        || !node.procs.is_empty()
-        || node.subtree_control.has_domain_controllers()
+    let domain = &st.nodes[&domain_root_of(st, &parent_path)];
+    if domain.cgroup_type == CgroupType::DomainInvalid
+        || !can_host_threads(st, domain, domain.subtree_control)
     {
         return Err(EOPNOTSUPP);
     }
-    let parent = st.nodes.get(&parent_path).unwrap();
-    if parent.subtree_control.has_domain_controllers() {
-        return Err(EOPNOTSUPP);
+
+    let children = node.children.clone();
+    let node = st.nodes.get_mut(path).unwrap();
+    node.cgroup_type = CgroupType::Threaded;
+    node.controllers = node.controllers.threaded_only();
+    refresh_domain(st, &parent_path);
+    for child in children {
+        refresh_domain(st, &child);
     }
-    if parent.cgroup_type == CgroupType::Domain {
-        // Parent becomes `domain threaded`; any sibling `domain` children
-        // without processes become `domain invalid`.
-        let siblings: Vec<String> = parent
-            .children
-            .iter()
-            .filter(|c| c.as_str() != path)
-            .cloned()
-            .collect();
-        for sib in &siblings {
-            let snode = st.nodes.get(sib).unwrap();
-            if !snode.procs.is_empty() || !snode.children.is_empty() {
-                return Err(EOPNOTSUPP);
-            }
-        }
-        st.nodes.get_mut(&parent_path).unwrap().cgroup_type = CgroupType::DomainThreaded;
-        for sib in siblings {
-            st.nodes.get_mut(&sib).unwrap().cgroup_type = CgroupType::DomainInvalid;
-        }
-    }
-    st.nodes.get_mut(path).unwrap().cgroup_type = CgroupType::Threaded;
     Ok(())
 }
 
@@ -2030,15 +2080,26 @@ fn is_populated(st: &CgroupState, path: &str) -> bool {
     node.children.iter().any(|c| is_populated(st, c))
 }
 
-fn propagate_freeze(st: &mut CgroupState, path: &str, ancestor_frozen: bool) {
+fn propagate_freeze(
+    st: &mut CgroupState,
+    path: &str,
+    ancestor_frozen: bool,
+    changed: &mut BTreeSet<u32>,
+) {
     let (children, effective) = {
         let node = st.nodes.get_mut(path).unwrap();
         let eff = node.self_frozen || ancestor_frozen;
+        // An independent freeze keeps the entire branch unchanged; descendants
+        // see the same parent state and must not receive a spurious callback.
+        if eff == node.effective_frozen {
+            return;
+        }
+        changed.extend(node.procs.iter().copied());
         node.effective_frozen = eff;
         (node.children.iter().cloned().collect::<Vec<_>>(), eff)
     };
     for child in children {
-        propagate_freeze(st, &child, effective);
+        propagate_freeze(st, &child, effective, changed);
     }
 }
 
@@ -2224,28 +2285,30 @@ mod tests {
             "populated 1\nfrozen 0\n"
         );
 
-        // Enabling subtree_control on non-root populated `/svc` -> EBUSY.
+        // Domain controllers and direct tasks still exclude each other.
         assert_eq!(
-            fs.write_file("/svc", "cgroup.subtree_control", "+cpu", None),
+            fs.write_file("/svc", "cgroup.subtree_control", "+memory", None),
             Err(EBUSY)
         );
-
-        // Move pid 10 back to root, enable subtree_control on `/svc`, then moving
-        // pid 10 back into `/svc` fails with EBUSY.
         fs.write_file("/", "cgroup.procs", "0", Some(10)).unwrap();
-        fs.write_file("/svc", "cgroup.subtree_control", "+cpu", None)
+        fs.write_file("/svc", "cgroup.subtree_control", "+memory", None)
             .unwrap();
         assert_eq!(
             fs.write_file("/svc", "cgroup.procs", "10", None),
             Err(EBUSY)
         );
-
-        // Threaded mode: direct child of root cannot be threaded (`EOPNOTSUPP`),
-        // but a grandchild can.
         assert_eq!(
             fs.write_file("/svc", "cgroup.type", "threaded", None),
             Err(EOPNOTSUPP)
         );
+        fs.write_file("/svc", "cgroup.subtree_control", "-memory +cpu", None)
+            .unwrap();
+
+        // Root can host a threaded child alongside an ordinary domain.
+        fs.mkdir("/root-worker").unwrap();
+        fs.write_file("/root-worker", "cgroup.type", "threaded", None)
+            .unwrap();
+        assert_eq!(fs.read_file("/svc", "cgroup.type").unwrap(), "domain\n");
         fs.mkdir("/svc/t1").unwrap();
         fs.mkdir("/svc/t2").unwrap();
         fs.write_file("/svc/t1", "cgroup.type", "threaded", None)

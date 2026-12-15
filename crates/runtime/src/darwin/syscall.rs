@@ -882,7 +882,9 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
             nr::FUTEX => super::futex::syscall(a),
             nr::MEMBARRIER => super::membarrier::syscall(a[0], a[1], a[2]),
-            nr::SCHED_GETSCHEDULER => 0, // SCHED_OTHER
+            nr::SCHED_GETSCHEDULER => super::sched::sched_getscheduler(a[0]),
+            nr::SCHED_GETPARAM => super::sched::sched_getparam(a[0], a[1]),
+            nr::GETPRIORITY => super::sched::getpriority(a[0], a[1]),
             nr::SCHED_GETAFFINITY => sched_getaffinity(a[1], a[2]),
             nr::GETRLIMIT => prlimit(0, a[0], 0, a[1]),
             nr::SETRLIMIT => prlimit(0, a[0], a[1], 0),

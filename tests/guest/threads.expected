@@ -11,6 +11,17 @@ read in the thread: ok
 tkill to itself: ok
 second pipe: ok
 second thread: ok
+getpriority of the caller: ok
+getpriority of its own id: ok
+getpriority of another thread: ok
+getpriority of a missing thread: ok
+sched_getparam of the caller: ok
+sched_getparam of its own id: ok
+sched_getparam of another thread: ok
+sched_getparam of a missing thread: ok
+sched_getparam without a param: ok
+sched_getscheduler of another thread: ok
+sched_getscheduler of a missing thread: ok
 tgkill to a blocked thread: ok
 its call is interrupted: ok
 third thread: ok
