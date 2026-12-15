@@ -352,7 +352,11 @@ fn write_unnamed_unix(src: u64, src_len: u64) -> Result<(), i64> {
     if (room as i32) < 0 {
         return Err(EINVAL);
     }
-    if room >= 2 && guest::write(src, &(AF_UNIX as u16).to_ne_bytes()) != 2 {
+    // Like Linux's `move_addr_to_user`: copy as much of the source address as
+    // fits and still report the full unnamed address length.
+    let family = (AF_UNIX as u16).to_ne_bytes();
+    let n = (room as usize).min(family.len());
+    if guest::write(src, &family[..n]) != n {
         return Err(EFAULT);
     }
     if guest::write(src_len, &2u32.to_ne_bytes()) != 4 {
@@ -522,7 +526,12 @@ fn sendmsg_sock(p: &PropSock, msg_addr: u64) -> i64 {
             return -EFAULT;
         }
     }
-    if hdr.msg_control != 0 && hdr.msg_controllen > 0 {
+    if hdr.msg_controllen > 0 {
+        // Linux copies `msg_controllen` bytes whenever the length is nonzero,
+        // so a NULL pointer is an invalid destination, not "no control data".
+        if hdr.msg_control == 0 {
+            return -EFAULT;
+        }
         if hdr.msg_controllen as usize > MAX_CMSG_LEN {
             return -ENOBUFS;
         }
@@ -560,8 +569,9 @@ fn recvmsg_sock(p: &PropSock, msg_addr: u64) -> i64 {
         Err(e) => return -e,
     };
     if hdr.msg_name != 0 {
-        if hdr.msg_namelen >= 2 && guest::write(hdr.msg_name, &(AF_UNIX as u16).to_ne_bytes()) != 2
-        {
+        let family = (AF_UNIX as u16).to_ne_bytes();
+        let n = (hdr.msg_namelen as usize).min(family.len());
+        if guest::write(hdr.msg_name, &family[..n]) != n {
             return -EFAULT;
         }
         if guest::write(msg_addr + 8, &2u32.to_ne_bytes()) != 4 {
