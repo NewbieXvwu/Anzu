@@ -50,6 +50,8 @@ TYPES = """
     ashmem_pin sched_attr sched_param rlimit rlimit64
     sockaddr_in sockaddr_in6 sockaddr_nl nlmsghdr nlmsgerr nlattr ifinfomsg ifaddrmsg
     rtmsg rtattr ifa_cacheinfo termios termios2 winsize mount_attr net_device_flags
+    rtgenmsg rta_cacheinfo rtattr_type_t rt_scope_t rt_class_t rtnetlink_groups
+    rtnl_link_stats rtnl_link_stats64
 """.split()
 
 VARS = """
@@ -63,7 +65,7 @@ VARS = """
     PR_.* HWCAP2?_.* IOPRIO_.* SCHED_.* RLIMIT_.* PIDFD_.*
     AF_(INET|INET6|NETLINK) PF_(INET|INET6|NETLINK) IPPROTO_.* INADDR_.*
     NETLINK_.* NLM_F_.* NLMSG_.* NLA_.* RTM_.* RTA_.* RTN_.* RTPROT_.* RT_SCOPE_.* RTNLGRP_.*
-    IFLA_.* IFA_.* IFA_F_.* IFF_.* IFNAMSIZ ARPHRD_.*
+    IFLA_.* IFA_.* IFA_F_.* IFF_.* IFNAMSIZ ARPHRD_.* IF_OPER_.* IF_LINK_MODE_.* RTMGRP_.* IFAPROT_.*
     P_(ALL|PID|PGID|PIDFD) W(NOHANG|UNTRACED|STOPPED|EXITED|CONTINUED|NOWAIT|NOTHREAD|ALL|CLONE)
     MS_.* MNT_.* MOUNT_ATTR_.* MOVE_MOUNT_.* OPEN_TREE_.* FSMOUNT_.* FSOPEN_.*
     (TMPFS|PROC_SUPER|SYSFS|CGROUP_SUPER|CGROUP2_SUPER|EXT4_SUPER|EROFS_SUPER|DEVPTS_SUPER|SELINUX|BINDERFS_SUPER|FUSE_SUPER|TRACEFS|DEBUGFS|BPF_FS|OVERLAYFS_SUPER)_MAGIC(_V1)?
@@ -344,6 +346,8 @@ def generate(ref, work, cache_dir=None):
         TYPES,
         VARS,
         extra_args=("--allowlist-file", ".*/asm-generic/termbits(-common)?\\.h"),
+        # RTNLGRP_DECnet_* and RTMGRP_DECnet_* keep the headers' spelling.
+        allows="non_camel_case_types, non_upper_case_globals, clippy::missing_safety_doc",
     )
     drm_rs = run_bindgen(
         ref,
