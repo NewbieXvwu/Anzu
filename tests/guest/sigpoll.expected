@@ -1,0 +1,49 @@
+no SA_RESTART
+epoll_pwait on an eventfd: ok
+epoll_pwait on an eventfd with a mask: ok
+epoll_pwait keeps readiness that comes with a signal: ok
+epoll_pwait2 on an eventfd: ok
+epoll_pwait2 on an eventfd with a mask: ok
+epoll_pwait2 keeps readiness that comes with a signal: ok
+ppoll on an eventfd: ok
+ppoll on an eventfd with a mask: ok
+ppoll on a pipe: ok
+ppoll on a pipe with a mask: ok
+ppoll keeps readiness that comes with a signal: ok
+pselect6 on an eventfd: ok
+pselect6 on an eventfd with a mask: ok
+pselect6 on a pipe: ok
+pselect6 on a pipe with a mask: ok
+pselect6 keeps readiness that comes with a signal: ok
+pipe read: ok
+eventfd read: ok
+timerfd read: ok
+pipe write: ok
+pipe write partial: ok
+SA_RESTART
+epoll_pwait on an eventfd: ok
+epoll_pwait on an eventfd with a mask: ok
+epoll_pwait keeps readiness that comes with a signal: ok
+epoll_pwait2 on an eventfd: ok
+epoll_pwait2 on an eventfd with a mask: ok
+epoll_pwait2 keeps readiness that comes with a signal: ok
+ppoll on an eventfd: ok
+ppoll on an eventfd with a mask: ok
+ppoll on a pipe: ok
+ppoll on a pipe with a mask: ok
+ppoll keeps readiness that comes with a signal: ok
+pselect6 on an eventfd: ok
+pselect6 on an eventfd with a mask: ok
+pselect6 on a pipe: ok
+pselect6 on a pipe with a mask: ok
+pselect6 keeps readiness that comes with a signal: ok
+pipe read: ok
+eventfd read: ok
+timerfd read: ok
+pipe write: ok
+pipe write partial: ok
+timeouts
+epoll_pwait timeout holds across forks: ok
+epoll_pwait2 timeout holds across forks: ok
+ppoll timeout holds across forks: ok
+pselect6 timeout holds across forks: ok
