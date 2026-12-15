@@ -559,7 +559,8 @@ impl FutexTable {
     /// Wakes up to `max_wake` waiters on `word` and requeues up to `max_requeue`
     /// remaining waiters from `word` to `word2`.
     ///
-    /// Matches Linux `FUTEX_REQUEUE`: returns only the number of waiters woken.
+    /// Matches Linux `FUTEX_REQUEUE`: returns the number of waiters woken plus
+    /// the number moved (`kernel/futex/requeue.c:597-680`).
     pub fn requeue(
         &self,
         word: &AtomicU32,
@@ -569,10 +570,10 @@ impl FutexTable {
     ) -> usize {
         let addr1 = (word as *const AtomicU32).addr();
         let addr2 = (word2 as *const AtomicU32).addr();
-        let (woken, _requeued) = self
+        let (woken, requeued) = self
             .requeue_addrs(addr1, max_wake, max_requeue, addr2, None)
             .unwrap();
-        woken
+        woken + requeued
     }
 
     /// Checks `*word == expected`; if equal, wakes up to `max_wake` waiters on
@@ -835,9 +836,10 @@ impl FutexTable {
                 if (val as i32) < 0 || (val2 as i32) < 0 {
                     return Err(EINVAL);
                 }
-                let (woken, _) =
+                // Linux futex_requeue() returns woken plus moved waiters.
+                let (woken, requeued) =
                     self.requeue_addrs(uaddr, val as usize, val2 as usize, uaddr2, None)?;
-                Ok(woken)
+                Ok(woken + requeued)
             }
             FUTEX_CMP_REQUEUE => {
                 Self::validate_addr(uaddr)?;
@@ -1173,8 +1175,8 @@ mod tests {
         assert_eq!(table.queued_on(&src), 1);
         assert_eq!(table.queued_on(&dst), 2);
 
-        // Plain requeue moves the last waiter from src to dst without waking any, returning 0 (woken only).
-        assert_eq!(table.requeue(&src, 0, 5, &dst), 0);
+        // Plain requeue moves the last waiter from src to dst without waking any, returning 1 (0 woken + 1 moved).
+        assert_eq!(table.requeue(&src, 0, 5, &dst), 1);
         assert_eq!(table.queued_on(&src), 0);
         assert_eq!(table.queued_on(&dst), 3);
 
@@ -1190,6 +1192,148 @@ mod tests {
         assert_eq!(table.queued_waiters(), 0);
     }
 
+    /// Queues three waiters on `src`, runs a requeue with `(wake, 2)` through
+    /// the selected API, checks the returned count and remaining queues, then
+    /// drains both queues and joins the waiters.
+    fn run_requeue_case(raw: bool, cmp: bool, wake: usize, expected: usize) {
+        let table = Arc::new(FutexTable::new());
+        let src = Arc::new(AtomicU32::new(10));
+        let dst = Arc::new(AtomicU32::new(20));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let t = Arc::clone(&table);
+                let s = Arc::clone(&src);
+                thread::spawn(move || t.wait(&s, 10, None, None))
+            })
+            .collect();
+        wait_until_queued(&table, &src, 3);
+
+        let src_addr = (Arc::as_ptr(&src) as *const AtomicU32).addr();
+        let dst_addr = (Arc::as_ptr(&dst) as *const AtomicU32).addr();
+        let result = if raw {
+            let op = if cmp {
+                FUTEX_CMP_REQUEUE
+            } else {
+                FUTEX_REQUEUE
+            };
+            // SAFETY: both words are live, aligned `AtomicU32`s.
+            unsafe {
+                table.futex(
+                    src_addr,
+                    op,
+                    wake as u32,
+                    FutexArg4::Count(2),
+                    dst_addr,
+                    10,
+                    None,
+                )
+            }
+        } else if cmp {
+            table.cmp_requeue(&src, wake, 2, &dst, 10)
+        } else {
+            Ok(table.requeue(&src, wake, 2, &dst))
+        };
+
+        let label = format!("wake={wake} cmp={cmp} raw={raw}");
+        assert_eq!(result, Ok(expected), "{label}");
+        assert_eq!(table.queued_on(&src), 3 - expected, "{label}");
+        assert_eq!(table.queued_on(&dst), 2, "{label}");
+
+        // Drain both queues so the waiter threads exit.
+        table.wake(&src, usize::MAX);
+        table.wake(&dst, usize::MAX);
+        for h in handles {
+            assert_eq!(h.join().unwrap(), Ok(()), "{label}");
+        }
+        assert_eq!(table.queued_waiters(), 0, "{label}");
+    }
+
+    // Linux `futex_requeue()` returns woken plus moved waiters: `task_count`
+    // advances for both (`if (++task_count <= nr_wake)` wakes, otherwise
+    // requeues) and the return is `ret ? ret : task_count`
+    // (kernel/futex/requeue.c:597-680, v6.12).
+    #[test]
+    fn requeue_helper_wake_zero_moves_two() {
+        // Three waiters, wake none and move two -> 2; one waiter remains on src.
+        run_requeue_case(false, false, 0, 2);
+        run_requeue_case(false, true, 0, 2);
+    }
+
+    #[test]
+    fn requeue_helper_wake_one_moves_two() {
+        // Three waiters, wake one and move two -> 3; src is empty.
+        run_requeue_case(false, false, 1, 3);
+        run_requeue_case(false, true, 1, 3);
+    }
+
+    #[test]
+    fn requeue_raw_wake_zero_moves_two() {
+        // Three waiters, wake none and move two through futex(2) -> 2.
+        run_requeue_case(true, false, 0, 2);
+        run_requeue_case(true, true, 0, 2);
+    }
+
+    #[test]
+    fn requeue_raw_wake_one_moves_two() {
+        // Three waiters, wake one and move two through futex(2) -> 3.
+        run_requeue_case(true, false, 1, 3);
+        run_requeue_case(true, true, 1, 3);
+    }
+
+    #[test]
+    fn cmp_requeue_mismatch_leaves_waiters_queued() {
+        // A value mismatch returns EAGAIN before any waiter is woken or moved
+        // (kernel/futex/requeue.c:453-475, v6.12). Queue three waiters, fail
+        // the comparison through each dispatch, and check that nothing moved;
+        // the matching call then wakes one and moves two (1 + 2 = 3).
+        for raw in [false, true] {
+            let table = Arc::new(FutexTable::new());
+            let src = Arc::new(AtomicU32::new(10));
+            let dst = Arc::new(AtomicU32::new(20));
+            let handles: Vec<_> = (0..3)
+                .map(|_| {
+                    let t = Arc::clone(&table);
+                    let s = Arc::clone(&src);
+                    thread::spawn(move || t.wait(&s, 10, None, None))
+                })
+                .collect();
+            wait_until_queued(&table, &src, 3);
+
+            let call = |expected: u32| {
+                if raw {
+                    // SAFETY: both words are live, aligned `AtomicU32`s.
+                    unsafe {
+                        table.futex(
+                            (Arc::as_ptr(&src) as *const AtomicU32).addr(),
+                            FUTEX_CMP_REQUEUE,
+                            1,
+                            FutexArg4::Count(2),
+                            (Arc::as_ptr(&dst) as *const AtomicU32).addr(),
+                            expected,
+                            None,
+                        )
+                    }
+                } else {
+                    table.cmp_requeue(&src, 1, 2, &dst, expected)
+                }
+            };
+
+            assert_eq!(call(999), Err(EAGAIN), "raw={raw}");
+            assert_eq!(table.queued_on(&src), 3, "raw={raw}");
+            assert_eq!(table.queued_on(&dst), 0, "raw={raw}");
+
+            assert_eq!(call(10), Ok(3), "raw={raw}");
+            assert_eq!(table.queued_on(&src), 0, "raw={raw}");
+            assert_eq!(table.queued_on(&dst), 2, "raw={raw}");
+
+            table.wake(&dst, usize::MAX);
+            for h in handles {
+                assert_eq!(h.join().unwrap(), Ok(()), "raw={raw}");
+            }
+            assert_eq!(table.queued_waiters(), 0, "raw={raw}");
+        }
+    }
+
     #[test]
     fn requeue_preserves_bitset() {
         let table = Arc::new(FutexTable::new());
@@ -1201,7 +1345,7 @@ mod tests {
         let h = thread::spawn(move || t.wait_bitset(&s, 0, None, 0b1000, None));
 
         wait_until_queued(&table, &src, 1);
-        assert_eq!(table.requeue(&src, 0, 1, &dst), 0);
+        assert_eq!(table.requeue(&src, 0, 1, &dst), 1);
         assert_eq!(table.queued_on(&src), 0);
         assert_eq!(table.queued_on(&dst), 1);
 
@@ -1406,7 +1550,7 @@ mod tests {
         };
 
         wait_until_queued(&table, &src, 1);
-        assert_eq!(table.requeue(&src, 0, 1, &dst), 0);
+        assert_eq!(table.requeue(&src, 0, 1, &dst), 1);
         assert_eq!(table.queued_on(&dst), 1);
 
         // Interrupt directly through the handle (without calling table.interrupt)
