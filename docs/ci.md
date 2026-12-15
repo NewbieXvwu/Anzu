@@ -13,12 +13,17 @@ which needs FEAT_SME, which GitHub's runners lack.
 
 | Run | macOS jobs | `guest / sme` |
 | --- | --- | --- |
-| Push to `main`, pull request from a branch of this repository | GitHub's `macos-26` | self-hosted |
+| Push to `main` | GitHub's `macos-26` | self-hosted |
+| Pull request from a branch of this repository | GitHub's `macos-26` | self-hosted if it changes thread-pointer code, otherwise skipped |
 | Pull request from a fork | GitHub's `macos-26` | skipped |
 | Daily schedule | GitHub's `macos-15` | skipped |
 | Manual run | the runner chosen in the form | skipped |
 
-The self-hosted runners never run code from a fork's pull request. The
+Thread-pointer code is `crates/translate`, `crates/interp`, `crates/elf`,
+the Darwin entry, signal, fork, task and translated-code modules,
+`crates/runtime/src/cpu.rs`, `tests/guest/` and the `ci` and `guest`
+workflows; the pattern is in `ci.yml`. The self-hosted runners never run
+code from a fork's pull request. The
 `Interpreter Diff` workflow runs on GitHub's `macos-15` and `macos-26`.
 
 Setting the repository variable `ANZU_MAC_RUNNER` to `github` (Settings →
