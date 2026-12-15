@@ -5,3 +5,4 @@
 /system/bin/sh -c 'PATH=/system/bin; setprop ro.anzu.once 1; setprop ro.anzu.once 2 2>/dev/null; echo "status $?"; getprop ro.anzu.once'
 /system/bin/sh -c 'PATH=/system/bin; servicemanager & sleep 2; getprop servicemanager.ready; service list; kill $!; wait $!; echo "servicemanager $?"'
 /system/bin/sh -c 'PATH=/system/bin; servicemanager & sm=$!; sleep 2; /data/local/tmp/binderndk serve anzu.echo & sleep 1; /data/local/tmp/binderndk call anzu.echo hello; service list; kill $!; wait $!; echo "server $?"; kill $sm; wait $sm; echo "servicemanager $?"'
+/data/local/tmp/binder exec

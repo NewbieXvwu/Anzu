@@ -785,6 +785,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EPOLL_PWAIT => super::events::epoll_pwait(a),
             nr::PPOLL => super::events::ppoll(a),
             nr::CLOSE => files::close(a[0] as i32),
+            nr::CLOSE_RANGE => files::close_range(a[0] as u32, a[1] as u32, a[2] as u32),
             nr::FSTAT => on_fd(a[0], |fd| {
                 let mut s: libc::stat = std::mem::zeroed();
                 let r = ret(libc::fstat(fd, &mut s).into());
@@ -881,6 +882,8 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::BRK => 0,
             nr::FCNTL => fcntl(a[0] as i32, a[1], a[2]),
             nr::FUTEX => super::futex::syscall(a),
+            nr::SET_ROBUST_LIST => super::futex::set_robust_list(a[0], a[1]),
+            nr::GET_ROBUST_LIST => super::futex::get_robust_list(a[0] as i32, a[1], a[2]),
             nr::SCHED_GETSCHEDULER => super::sched::sched_getscheduler(a[0]),
             nr::SCHED_GETPARAM => super::sched::sched_getparam(a[0], a[1]),
             nr::GETPRIORITY => super::sched::getpriority(a[0], a[1]),

@@ -13,5 +13,10 @@ security context: ok
 descriptor: ok
 reply sent: ok
 reply arrives: ok
+open unmapped binder for fork: ok
+fork child cannot map parent's binder: ok
+fork child calls as the binder's opener: ok
+fork child calls through its own binder: ok
+parent receives fork child's call: ok
 unknown ioctl: ok
 close: ok

@@ -132,6 +132,33 @@ impl<F: Clone> FdTable<F> {
         gone
     }
 
+    /// `close_range` over `first..=last`, which may run past the table: with
+    /// `cloexec`, marks the open descriptors close-on-exec and returns
+    /// nothing; otherwise closes them and returns their files. Gaps are
+    /// skipped, as `__close_range()` in Linux's `fs/file.c` does.
+    pub fn close_range(&mut self, first: u32, last: u32, cloexec: bool) -> Vec<F> {
+        let mut gone = Vec::new();
+        let end = (last as usize).saturating_add(1).min(self.slots.len());
+        for slot in self
+            .slots
+            .get_mut(first as usize..end)
+            .into_iter()
+            .flatten()
+        {
+            if cloexec {
+                if let Some(s) = slot {
+                    s.cloexec = true;
+                }
+            } else {
+                gone.extend(slot.take().map(|s| s.file));
+            }
+        }
+        while let Some(None) = self.slots.last() {
+            self.slots.pop();
+        }
+        gone
+    }
+
     /// The open descriptors and their files, lowest first.
     pub fn iter(&self) -> impl Iterator<Item = (i32, &F)> {
         self.slots
@@ -149,6 +176,25 @@ impl<F: Clone> FdTable<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_range_skips_gaps() {
+        let mut t = FdTable::new(64);
+        for c in ['a', 'b', 'c', 'd', 'e'] {
+            t.insert(c, false).unwrap();
+        }
+        t.remove(2);
+        assert_eq!(t.close_range(1, 3, true), Vec::<char>::new());
+        assert_eq!(
+            (t.cloexec(0), t.cloexec(1), t.cloexec(2), t.cloexec(3)),
+            (Some(false), Some(true), None, Some(true))
+        );
+        assert_eq!(t.close_range(1, 3, false), vec!['b', 'd']);
+        assert_eq!(t.iter().map(|(fd, _)| fd).collect::<Vec<_>>(), [0, 4]);
+        assert_eq!(t.close_range(4, u32::MAX, false), vec!['e']);
+        assert_eq!(t.close_range(9, 20, false), Vec::<char>::new());
+        assert_eq!(t.insert('f', false), Ok(1));
+    }
 
     #[test]
     fn lowest_free_first() {

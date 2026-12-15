@@ -23,3 +23,8 @@ Found 2 services:
 1	manager: [android.os.IServiceManager]
 server 143
 servicemanager 143
+$ /data/local/tmp/binder exec
+non-cloexec binder kept across execve: ok
+kept binder version: ok
+O_CLOEXEC binder closed by execve: ok
+reopen binder after execve: ok

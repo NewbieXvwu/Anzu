@@ -9,9 +9,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define AREA (128 * 1024)
@@ -81,7 +83,46 @@ static int open_binder(void) {
     return area == MAP_FAILED ? -1 : fd;
 }
 
-int main(void) {
+static int run_exec(char *self) {
+    int keep = open("/dev/binder", O_RDWR);
+    if (keep < 0) return 1;
+    if (dup2(keep, 20) != 20) return 1;
+    close(keep);
+    int clo = open("/dev/binder", O_RDWR | O_CLOEXEC);
+    int setfd = open("/dev/binder", O_RDWR);
+    if (clo < 0 || setfd < 0 || dup2(setfd, 21) != 21) return 1;
+    close(setfd);
+    if (fcntl(21, F_SETFD, FD_CLOEXEC) != 0) return 1;
+    char clo_buf[16];
+    snprintf(clo_buf, sizeof clo_buf, "%d", clo);
+    char *argv[] = {self, "exec-child", clo_buf, NULL};
+    char *envp[] = {NULL};
+    execve(self, argv, envp);
+    return 1;
+}
+
+static int run_exec_child(const char *clo_str) {
+    check("non-cloexec binder kept across execve", fcntl(20, F_GETFD) == 0);
+    struct binder_version v = {0};
+    check("kept binder version",
+          ioctl(20, BINDER_VERSION, &v) == 0 && v.protocol_version == BINDER_CURRENT_PROTOCOL_VERSION);
+    int clo = atoi(clo_str);
+    errno = 0;
+    int c1 = fcntl(clo, F_GETFD) == -1 && errno == EBADF;
+    errno = 0;
+    int c2 = fcntl(21, F_GETFD) == -1 && errno == EBADF;
+    check("O_CLOEXEC binder closed by execve", c1 && c2);
+    close(20);
+    int reopened = open_binder();
+    check("reopen binder after execve", reopened >= 0);
+    if (reopened >= 0) close(reopened);
+    return failures ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 2 && strcmp(argv[1], "exec") == 0) return run_exec(argv[0]);
+    if (argc == 3 && strcmp(argv[1], "exec-child") == 0) return run_exec_child(argv[2]);
     int sm = open_binder();
     check("open and map", sm >= 0);
     if (sm < 0) return 1;
@@ -184,6 +225,48 @@ int main(void) {
     release.buffer = g.tr.data.ptr.buffer;
     if (talk(sm, &release, sizeof release, NULL)) return 1;
 
+    // A fork child shares the parent's binder descriptors but is not the
+    // process that opened them: it cannot map one (binder_mmap() in
+    // drivers/android/binder.c compares the opener with current's group
+    // leader), yet its calls go out as the opener's, as binder_ioctl() does
+    // no such check: through the context manager's own descriptor, a call to
+    // handle 0 fails as one from the manager's process (binder_transaction()).
+    // A descriptor it opens itself is its own.
+    int unmapped = open("/dev/binder", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    check("open unmapped binder for fork", unmapped >= 0);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int bits = 0;
+        errno = 0;
+        int unmapped_refused = mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, unmapped, 0) ==
+                                   MAP_FAILED && errno == EINVAL;
+        errno = 0;
+        int mapped_refused =
+            mmap(NULL, AREA, PROT_READ, MAP_PRIVATE, sm, 0) == MAP_FAILED && errno == EINVAL;
+        if (unmapped_refused && mapped_refused) bits |= 1;
+        call.tr = (struct binder_transaction_data){.code = 42, .flags = TF_ONE_WAY};
+        struct got cg;
+        if (talk(sm, &call, sizeof call, &cg) == 0 && cg.n == 2 && cg.cmds[0] == BR_NOOP &&
+            cg.cmds[1] == BR_FAILED_REPLY)
+            bits |= 2;
+        int own = open_binder();
+        call.tr.code = 43;
+        if (own >= 0 && talk(own, &call, sizeof call, &cg) == 0 && cg.n == 2 &&
+            cg.cmds[0] == BR_NOOP && cg.cmds[1] == BR_TRANSACTION_COMPLETE)
+            bits |= 4;
+        _exit(bits);
+    }
+    int st = 0;
+    int bits = pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : 0;
+    check("fork child cannot map parent's binder", bits & 1);
+    check("fork child calls as the binder's opener", bits & 2);
+    check("fork child calls through its own binder", bits & 4);
+    check("parent receives fork child's call",
+          talk(sm, NULL, 0, &g) == 0 && has(&g, BR_TRANSACTION_SEC_CTX) && g.tr.code == 43);
+    release.buffer = g.tr.data.ptr.buffer;
+    if (talk(sm, &release, sizeof release, NULL)) return 1;
+    close(unmapped);
     check("unknown ioctl", ioctl(sm, _IO('b', 99)) < 0 && errno == EINVAL);
     check("close", close(client) == 0 && close(sm) == 0);
     return failures;

@@ -1,0 +1,9 @@
+set_robust_list wrong size gives EINVAL: ok
+set_robust_list and get_robust_list: ok
+get_robust_list by own tid: ok
+get_robust_list unknown pid gives ESRCH: ok
+robust_list not inherited across fork: ok
+exit marks held robust lock owner died: ok
+exit marks pending robust lock owner died: ok
+exit leaves other owner's robust lock: ok
+robust_list cleared by execve: ok

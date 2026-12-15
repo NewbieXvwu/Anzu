@@ -380,10 +380,13 @@ fn take() -> (Arc<Process>, Box<Borrow>) {
 /// Ends the calling fork child with Linux wait status `status` and resumes
 /// its parent. Runs on the host stack with every host signal blocked.
 pub(super) fn child_ends(status: i32) -> ! {
-    let tid = task::this().tid();
+    let t = task::this();
+    super::futex::release_robust(t);
+    let tid = t.tid();
     let (child, b) = take();
     child.remove_thread(tid);
     unmap_own(&child, &b.inherited);
+    t.release_files();
     child.release_files();
     finish(b, child, Some(status))
 }
@@ -400,7 +403,9 @@ pub(super) fn child_execs(program: String, argv: Vec<CString>, envp: Vec<CString
     super::ids::with(|c| c.exec());
     super::fs::set_exe(program.clone());
     child.remove_thread(tid);
-    match signal::spawn_program(child.clone(), b.pid, program, argv, envp, mask) {
+    let spawned = signal::spawn_program(child.clone(), b.pid, program, argv, envp, mask);
+    t.release_files();
+    match spawned {
         Ok(()) => finish(b, child, None),
         Err(_) => {
             eprintln!("anzu: execve: no host thread for process {}", b.pid);
@@ -455,7 +460,8 @@ fn finish(b: Box<Borrow>, child: Arc<Process>, status: Option<i32>) -> ! {
             );
         }
         for (start, r) in b.inherited.iter() {
-            libc::mprotect(start as *mut _, (r.end - start) as usize, r.prot as i32);
+            let prot = super::binder::host_prot(r).unwrap_or(r.prot as i32);
+            libc::mprotect(start as *mut _, (r.end - start) as usize, prot);
         }
         // The copies put back are new memory, which the views do not
         // show, and the parent's missing pages fault again.

@@ -1,0 +1,27 @@
+open greeting: ok
+pipes for fork: ok
+child shared offset and flags: ok
+parent sees child read offset: ok
+parent FD_CLOEXEC unaffected by child: ok
+parent shares O_NONBLOCK status flag: ok
+parent write pipe still open after child close: ok
+close_range inverted range gives EINVAL: ok
+close_range bad flags gives EINVAL: ok
+setup descriptors for close_range: ok
+close_range CLOSE_RANGE_CLOEXEC: ok
+close_range closes open fds with gaps: ok
+close_range ~0U with CLOSE_RANGE_UNSHARE: ok
+close_range CLOSE_RANGE_UNSHARE across fork: ok
+setup descriptors for per-thread close_range: ok
+close_range CLOSE_RANGE_UNSHARE is per-thread: ok
+close_range CLOSE_RANGE_UNSHARE with CLOEXEC stays on the caller's table: ok
+close_range CLOSE_RANGE_UNSHARE single-thread releases sole pipe writer: ok
+close_range CLOSE_RANGE_UNSHARE releases original table when last sibling exits: ok
+epoll setup: ok
+child writes eventfd and keeps shared epoll entry alive after child close: ok
+parent sees child event through shared epoll: ok
+parent eventfd write reaches child epoll waiter: ok
+eventfd counter shared across fork: ok
+timerfd armed: ok
+timerfd timer shared across fork: ok
+clear_tid not inherited across fork: ok
