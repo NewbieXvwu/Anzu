@@ -989,6 +989,18 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             bytes[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
         }
     }
+    // PT_LOAD owns only its declared file interval. The page prefix
+    // can alias another load whose instructions have since been patched.
+    let mut elf_out = data.to_vec();
+    for (l, bytes) in &guest_loads {
+        if l.filesz != 0 {
+            let start = l.offset as usize;
+            let prefix = (l.offset - page_down(l.offset)) as usize;
+            elf_out[start..start + l.filesz as usize].copy_from_slice(&bytes[prefix..]);
+        }
+    }
+    // Take the mapped prefix from the completed file even when the loads
+    // appear in a different virtual-address order.
     let mut segments = Vec::new();
     for (i, (l, bytes)) in guest_loads.iter().enumerate() {
         let vmaddr = page_down(l.vaddr) - elf_base + GUEST_OFFSET;
@@ -997,13 +1009,13 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
             vmaddr,
             vmsize: page_up(l.vaddr + l.memsz) - page_down(l.vaddr),
             prot: vm_prot(l.flags),
-            data: bytes.clone(),
+            data: if bytes.is_empty() {
+                Vec::new()
+            } else {
+                let start = page_down(l.offset) as usize;
+                elf_out[start..start + bytes.len()].to_vec()
+            },
         });
-    }
-    let mut elf_out = data.to_vec();
-    for (l, bytes) in &guest_loads {
-        let start = page_down(l.offset) as usize;
-        elf_out[start..start + bytes.len()].copy_from_slice(bytes);
     }
     let raw_phdr = |i: usize| &data[old_phoff + i * PHENT..old_phoff + (i + 1) * PHENT];
     let new_phdr_entry = Phdr {
@@ -1158,6 +1170,59 @@ pub fn translate(data: &[u8], tp_mode: TpMode) -> Result<Translation, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_page_prefix_preserves_code_and_rw_relocations() {
+        for offset in [0x200, PAGE + 0x200] {
+            let mut f = exec_with_code(&CODE);
+            f[56] = 3;
+            let mut headers = Vec::new();
+            let rw = BASE + PAGE + 0x200;
+            for (kind, size) in [(elf::PT_LOAD, 96), (elf::PT_DYNAMIC, 64)] {
+                Phdr {
+                    p_type: kind.0,
+                    p_flags: elf::PF_R.0 | elf::PF_W.0,
+                    p_offset: offset,
+                    p_vaddr: rw,
+                    p_filesz: size,
+                    p_memsz: size,
+                    p_align: PAGE,
+                }
+                .write(&mut headers);
+            }
+            f[120..232].copy_from_slice(&headers);
+            f.resize(offset as usize, 0);
+            for word in [
+                elf::DT_RELA.0 as u64,
+                rw + 64,
+                elf::DT_RELASZ.0 as u64,
+                24,
+                elf::DT_RELAENT.0 as u64,
+                24,
+                0,
+                0,
+                rw + 88,
+                elf::R_AARCH64_RELATIVE.0 as u64,
+                BASE + CODE_AT,
+                0x12345678,
+            ] {
+                f.extend_from_slice(&word.to_le_bytes());
+            }
+            let t = translate(&f, TpMode::Stub).unwrap();
+            let image = anzu_image::read(&t.image).unwrap();
+            let code = image.bytes_at(&t.image, BASE + CODE_AT, 20).unwrap();
+            assert_ne!(&code[4..8], &CODE[1].to_le_bytes());
+            assert_eq!(&t.elf[0x100..0x114], code);
+            let original = &f[offset as usize..];
+            assert_eq!(&t.elf[offset as usize..][..96], original);
+            assert_eq!(image.bytes_at(&t.image, rw, 96).unwrap(), original);
+            if offset < PAGE {
+                assert_eq!(
+                    image.bytes_at(&t.image, BASE + PAGE + CODE_AT, 20).unwrap(),
+                    code
+                );
+            }
+        }
+    }
 
     const BASE: u64 = 0x60_0000_0000;
     const CODE_AT: u64 = 0x100;
