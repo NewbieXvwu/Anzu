@@ -49,8 +49,9 @@ needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
 host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
 the Linux jobs. The macOS jobs run on GitHub's macOS 26, and macOS 15 once
-a day on a schedule; only the SME job, for pull requests from this
-repository and `main`, runs on the owner's self-hosted Macs.
+a day on a schedule; only the SME job, for `main` and for pull requests
+from this repository that change thread-pointer code, runs on the owner's
+self-hosted Macs.
 [docs/ci.md](docs/ci.md) has the details and the switch that turns the
 self-hosted job off. A newer push to a pull request or to
 `main` cancels its older runs. Draft pull requests, and pull requests that
