@@ -9,7 +9,7 @@
 //!
 //! Covers `KarpelesLab/nixvm` `CpuFeatures::INTERP` (revision
 //! `0d8142a7985750f0c95a5e6c56db06a7f640379f`) plus the Apple Silicon
-//! extensions implemented in Anzu (`CSSC`, `HBC`, `WFxT`, `ECV`).
+//! extensions implemented in Anzu (`CSSC`, `HBC`, `WFxT`, `SSBS`, `ECV`).
 
 /// Bitset of AArch64 user-space ISA extensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +51,10 @@ impl Features {
     pub const WFXT: Self = Self(1 << 31);
     /// `FEAT_ECV` as EL0 sees it: `CNTVCTSS_EL0` (Linux `HWCAP2_ECV`).
     pub const ECV: Self = Self(1 << 32);
+
+    /// `FEAT_SSBS2`: `PSTATE.SSBS` with `MSR SSBS, #imm` and the `SSBS`
+    /// register (Linux `HWCAP_SSBS`).
+    pub const SSBS: Self = Self(1 << 33);
 
     /// Raw bitmask representation.
     #[must_use]
@@ -111,7 +115,8 @@ pub const INTERP_FEATURES: Features = Features(
         | Features::CSSC.bits()
         | Features::HBC.bits()
         | Features::WFXT.bits()
-        | Features::ECV.bits(),
+        | Features::ECV.bits()
+        | Features::SSBS.bits(),
 );
 
 /// Identification-register values corresponding to [`INTERP_FEATURES`].
@@ -121,6 +126,8 @@ pub struct IdRegs {
     pub midr_el1: u64,
     /// `ID_AA64PFR0_EL1` (`EL0=1`, `EL1=1`, `FP=1`, `AdvSIMD=1`, `DIT=1`).
     pub id_aa64pfr0_el1: u64,
+    /// `ID_AA64PFR1_EL1` (`SSBS=2`).
+    pub id_aa64pfr1_el1: u64,
     /// `ID_AA64ISAR0_EL1` (`AES=2`, `SHA1=1`, `SHA2=2`, `CRC32=1`, `Atomic=2`,
     /// `RDM=1`, `SHA3=1`, `DP=1`, `FHM=1`, `TS=2`).
     pub id_aa64isar0_el1: u64,
@@ -139,6 +146,7 @@ pub struct IdRegs {
 pub const INTERP_ID_REGS: IdRegs = IdRegs {
     midr_el1: 0x410F_D0C0,
     id_aa64pfr0_el1: 0x0001_0000_0011_0011,
+    id_aa64pfr1_el1: 0x20,
     id_aa64isar0_el1: 0x0021_1001_1021_2120,
     id_aa64isar1_el1: 0x0010_1011_0021_1002,
     id_aa64isar2_el1: 0x0010_0000_0010_0002,

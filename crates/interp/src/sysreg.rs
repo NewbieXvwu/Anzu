@@ -3,17 +3,22 @@
 //! Callback interface for system registers not owned by the interpreter.
 //!
 //! The interpreter owns thread-local architectural state that instructions
-//! directly mutate (`NZCV`, `DIT`, `FPCR`, `FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`,
-//! `DCZID_EL0`). Every other `MRS`/`MSR` (such as `CTR_EL0`, `MIDR_EL1`,
-//! `MPIDR_EL1`, `REVIDR_EL1`, `ID_AA64*`, `TPIDR2_EL0`, `SVCR`, and `TCO`) is
-//! delegated to [`SysRegHandler`] so the runtime controls the guest's CPU model
-//! and hidden-extension behaviour.
+//! directly mutate (`NZCV`, `DIT`, `SSBS`, `FPCR`, `FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`,
+//! `DCZID_EL0`), reads `CNTFRQ_EL0`, `CNTVCT_EL0` and `CNTVCTSS_EL0` from the handler's
+//! [`CounterSource`], and delegates every other `MRS`/`MSR` (such as
+//! `CTR_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1`, `ID_AA64*`, `TPIDR2_EL0`,
+//! `SVCR`, and `TCO`) to [`SysRegHandler`] so the runtime controls the guest's CPU
+//! model and hidden-extension behaviour.
 //!
 //! The Generic Timer's virtual counter (`CNTFRQ_EL0`, `CNTVCT_EL0` and, with
 //! `FEAT_ECV`, `CNTVCTSS_EL0`; Arm ARM D12) comes from the [`CounterSource`]
 //! that [`SysRegHandler::counter`] supplies. Without one the interpreter keeps
 //! a deterministic counter: a nominal 1 GHz frequency and a count that
 //! advances by one per read.
+//!
+//! `MSR SSBS, #imm` and `MRS`/`MSR` of `SSBS` follow the handler's
+//! `ID_AA64PFR1_EL1.SSBS`: 1 enables the immediate form, 2 also the register
+//! forms, and 0 leaves all three UNDEFINED.
 
 use crate::features::{DEFAULT_CTR_EL0, INTERP_ID_REGS, IdRegs};
 
@@ -144,6 +149,7 @@ impl DefaultSysRegs {
             MPIDR_EL1 => Some(1 << 31),
             REVIDR_EL1 => Some(0),
             ID_AA64PFR0_EL1 => Some(self.id_regs.id_aa64pfr0_el1),
+            ID_AA64PFR1_EL1 => Some(self.id_regs.id_aa64pfr1_el1),
             ID_AA64ISAR0_EL1 => Some(self.id_regs.id_aa64isar0_el1),
             ID_AA64ISAR1_EL1 => Some(self.id_regs.id_aa64isar1_el1),
             ID_AA64ISAR2_EL1 => Some(self.id_regs.id_aa64isar2_el1),

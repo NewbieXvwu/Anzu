@@ -107,7 +107,7 @@ arm64 (not arm64e) processes, so `pacia` leaves its operand unchanged.
 | Host | System | Differs from the tables |
 | --- | --- | --- |
 | Apple M1, virtual (CI runners) | macOS 15, 26, 27 | `TCO` faults; no BTI, BF16, I8MM |
-| Apple M5 Pro | macOS 27.2 | `TCO` works; SME2p1 (512-bit streaming vectors), MTE, CSSC, HBC, WFxT present |
+| Apple M5 Pro | macOS 27.2 | `TCO` works; SME2p1 (512-bit streaming vectors), MTE, CSSC, HBC, WFxT present; no SSBS (`hw.optional.arm.FEAT_SSBS` is 0, `msr ssbs` and `mrs` of `SSBS` fault) |
 
 On both, the ID registers, `CTR_EL0`, `GCSPR_EL0`, `RNDR`, SVE, MOPS and SM4
 fault, `DCZID_EL0` gives 64-byte blocks, `CNTFRQ_EL0` is 24 MHz, and `pacia`

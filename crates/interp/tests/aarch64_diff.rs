@@ -160,6 +160,11 @@ const EXTENSIONS: &[ExtensionSpec] = &[
         sysctls: &["hw.optional.arm.FEAT_DIT"],
     },
     ExtensionSpec {
+        name: "SSBS",
+        feature: Some(Features::SSBS),
+        sysctls: &["hw.optional.arm.FEAT_SSBS"],
+    },
+    ExtensionSpec {
         name: "USCAT",
         feature: Some(Features::USCAT),
         sysctls: &["hw.optional.arm.FEAT_LSE2"],
@@ -332,6 +337,9 @@ fn infer_group(asm: &str) -> &'static str {
     if matches!(mn, "msr" | "mrs") && ops.to_ascii_lowercase().contains("dit") {
         return "DIT";
     }
+    if matches!(mn, "msr" | "mrs") && ops.to_ascii_lowercase().contains("ssbs") {
+        return "SSBS";
+    }
     if mn.starts_with('f') && (ops.contains(".4h") || ops.contains(".8h") || ops.contains(".h[")) {
         return "ASIMDHP";
     }
@@ -401,6 +409,9 @@ enum Class {
     BranchReg,
     /// `MSR DIT, #imm` / `MRS Xt, DIT` / `MSR DIT, Xt`.
     Dit,
+    /// `MSR SSBS, #imm` / `MSR SSBS, Xt`: the trampoline seeds the random
+    /// `PSTATE.SSBS`, captures the result and restores the host thread's bit.
+    Ssbs,
     /// `MRS Xt, CNTFRQ_EL0/CNTVCT_EL0/CNTVCTSS_EL0`: decoded by the coverage
     /// check only. The default handler's counter is deterministic and a live
     /// counter moves between the native and interpreted runs, so no value can
@@ -455,6 +466,18 @@ fn classify(word: u32) -> (Class, u32) {
                     || matches!(word & 0xFFFF_FFE0, 0xD53B_42A0 | 0xD51B_42A0) =>
             {
                 (Class::Dit, word)
+            }
+            // MSR SSBS, #0/#1 and MSR SSBS, Xt write PSTATE.SSBS. The
+            // trampoline saves the host thread's bit, seeds the random
+            // state's bit, reads the result back and restores the host's;
+            // `diff_states` compares the captured bit with the interpreter's.
+            // MRS Xt, SSBS stays skipped; the interpreter unit tests cover
+            // its decode.
+            0b110
+                if matches!(word, 0xD503_403F | 0xD503_413F)
+                    || word & 0xFFFF_FFE0 == 0xD51B_42C0 =>
+            {
+                (Class::Ssbs, word)
             }
             // DC CVAP (DPB) / DC CVADP (DPB2) with non-XZR address register.
             0b110
@@ -882,6 +905,12 @@ mod darwin_diff {
         host_sp: u64,
         taken: u64,
         dit: u64,
+        /// Initial `PSTATE.SSBS` for other words; post-word readback for
+        /// [`Class::Ssbs`].
+        ssbs: u64,
+        /// Host thread's `PSTATE.SSBS` saved before an [`Class::Ssbs`] word.
+        ssbs_host: u64,
+        /// Keeps `v` 16-byte aligned.
         _pad: u64,
         v: [u128; 32],
     }
@@ -894,7 +923,9 @@ mod darwin_diff {
     const OFF_HOSTSP: u32 = 288;
     const OFF_TAKEN: u32 = 296;
     const OFF_DIT: u32 = 304;
-    const OFF_V: u32 = 320;
+    const OFF_SSBS: u32 = 312;
+    const OFF_SSBS_HOST: u32 = 320;
+    const OFF_V: u32 = 336;
 
     // ---- tiny assembler for the trampoline ----------------------------------
 
@@ -937,6 +968,8 @@ mod darwin_diff {
     const MSR_DIT_REG: u32 = 0xD51B_42A0;
     const MRS_DIT_REG: u32 = 0xD53B_42A0;
     const MSR_DIT_ZERO: u32 = 0xD503_405F;
+    const MSR_SSBS_REG: u32 = 0xD51B_42C0;
+    const MRS_SSBS_REG: u32 = 0xD53B_42C0;
     const MSR_FPCR: u32 = 0xD51B_4400;
     const MSR_FPSR: u32 = 0xD51B_4420;
     const MRS_FPSR: u32 = 0xD53B_4420;
@@ -1035,7 +1068,14 @@ mod darwin_diff {
         }
     }
 
-    fn build(word: u32, r: u32, t: u32, branchy: bool, save_dit: bool) -> (Vec<u32>, usize) {
+    fn build(
+        word: u32,
+        r: u32,
+        t: u32,
+        branchy: bool,
+        save_dit: bool,
+        save_ssbs: bool,
+    ) -> (Vec<u32>, usize) {
         let mut c = vec![
             0xD102_C3FF, // sub sp, sp, #176
             stp_x(19, 20, 31, 0),
@@ -1066,6 +1106,17 @@ mod darwin_diff {
             c.push(ldr_x(t, r, OFF_DIT));
             c.push(MSR_DIT_REG | t);
         }
+        if save_ssbs {
+            // Save the host thread's bit, seed the random initial one and
+            // restore the host's after the word. Apple's arm64 platforms
+            // enable `HAS_ARM_FEAT_SSBS2`; XNU's SSBS test and context switch
+            // use the `SSBS` register forms whenever `hw.optional.arm.FEAT_SSBS`
+            // is set.
+            c.push(MRS_SSBS_REG | t);
+            c.push(str_x(t, r, OFF_SSBS_HOST));
+            c.push(ldr_x(t, r, OFF_SSBS));
+            c.push(MSR_SSBS_REG | t);
+        }
         c.push(ldr_x(t, r, OFF_NZCV));
         c.push(MSR_NZCV | t);
         c.push(ldr_x(t, r, OFF_SP));
@@ -1093,6 +1144,14 @@ mod darwin_diff {
                 c.push(MRS_DIT_REG | t);
                 c.push(str_x(t, r, OFF_DIT));
                 c.push(MSR_DIT_ZERO);
+            }
+            if save_ssbs {
+                // Capture what the word left in PSTATE.SSBS, then put the
+                // host thread's saved bit back.
+                c.push(MRS_SSBS_REG | t);
+                c.push(str_x(t, r, OFF_SSBS));
+                c.push(ldr_x(t, r, OFF_SSBS_HOST));
+                c.push(MSR_SSBS_REG | t);
             }
             c.push(0xD280_0000 | (taken << 5) | t); // movz xt, #taken
             c.push(str_x(t, r, OFF_TAKEN));
@@ -1128,6 +1187,59 @@ mod darwin_diff {
             epilogue(&mut c, 0);
         }
         (c, slot)
+    }
+
+    /// The SSBS trampoline must save and restore the host thread's bit and
+    /// seed the word's initial value. Checking the emitted instructions also
+    /// covers hosts where the SSBS group is skipped natively.
+    #[test]
+    fn ssbs_trampoline_saves_restores_and_is_gated() {
+        let (r, t) = (4, 5);
+        let is_ssbs = |insn: u32| {
+            insn & 0xFFFF_FFE0 == MSR_SSBS_REG
+                || insn & 0xFFFF_FFE0 == MRS_SSBS_REG
+                || matches!(insn, 0xD503_403F | 0xD503_413F)
+        };
+        // The four MSR SSBS forms: #0, #1, X1 and X8.
+        for word in [0xD503_403F, 0xD503_413F, 0xD51B_42C1, 0xD51B_42C8] {
+            let (code, slot) = build(word, r, t, false, false, true);
+            assert_eq!(code[slot], word);
+            let save = [
+                MRS_SSBS_REG | t,
+                str_x(t, r, OFF_SSBS_HOST),
+                ldr_x(t, r, OFF_SSBS),
+                MSR_SSBS_REG | t,
+            ];
+            code[..slot]
+                .windows(4)
+                .position(|w| w == save.as_slice())
+                .expect("pre-word SSBS save/seed sequence");
+            let restore = [
+                MRS_SSBS_REG | t,
+                str_x(t, r, OFF_SSBS),
+                ldr_x(t, r, OFF_SSBS_HOST),
+                MSR_SSBS_REG | t,
+            ];
+            (slot + 1..=code.len() - 4)
+                .find(|&i| code[i..i + 4] == restore)
+                .expect("post-word SSBS capture/restore sequence");
+        }
+
+        // Without the flag, an SSBS word has no preamble or epilogue access.
+        let (bare, slot) = build(0xD51B_42C1, r, t, false, false, false);
+        assert_eq!(bare[slot], 0xD51B_42C1);
+        assert_eq!(bare.iter().filter(|&&insn| is_ssbs(insn)).count(), 1);
+
+        // A word outside Class::Ssbs must not touch PSTATE.SSBS; run the DIT
+        // path with only its own save/restore enabled.
+        let (dit, dit_slot) = build(0xD503_405F, r, t, false, true, false);
+        assert_eq!(dit[dit_slot], 0xD503_405F);
+        for (i, &insn) in dit.iter().enumerate() {
+            assert!(
+                !is_ssbs(insn),
+                "DIT trampoline accesses SSBS at {i}: {insn:#010x}"
+            );
+        }
     }
 
     // ---- random state -------------------------------------------------------
@@ -1304,6 +1416,10 @@ mod darwin_diff {
             *v = u128::from(rand_half(rng)) | (u128::from(rand_half(rng)) << 64);
         }
         s.nzcv = (rng.below(16) as u32) << 28;
+        // PSTATE.SSBS travels in bit 12. The SSBS class seeds the native
+        // thread with it, so MSR SSBS writes and the readback are compared
+        // from the same starting bit as the interpreter.
+        s.pstate = u32::from(rng.chance(50)) << 12;
         let rmode = if rng.chance(50) {
             0
         } else {
@@ -1480,6 +1596,14 @@ mod darwin_diff {
                 emu.nzcv >> 28
             );
         }
+        // `CpuState::pstate` carries PSTATE.SSBS in bit 12.
+        if nat.pstate != emu.pstate {
+            let _ = writeln!(
+                out,
+                "  pstate.SSBS: in={:#x} native={:#x} interp={:#x}",
+                input.pstate, nat.pstate, emu.pstate
+            );
+        }
         if check_dit && nat_dit != emu_dit {
             let _ = writeln!(out, "  dit: native={nat_dit} interp={emu_dit}");
         }
@@ -1606,7 +1730,8 @@ mod darwin_diff {
             let t = *free.iter().find(|&&x| x != r).unwrap();
             let branchy = class == Class::Branch || class == Class::BranchReg;
             let save_dit = class == Class::Dit;
-            let (mut code, slot) = build(word, r, t, branchy, save_dit);
+            let save_ssbs = class == Class::Ssbs;
+            let (mut code, slot) = build(word, r, t, branchy, save_dit, save_ssbs);
             let slot_addr = code_base + slot as u64 * 4;
             if is_literal {
                 let target = data_base + DATA_BASE_OFF + 16 * rng.below(64);
@@ -1692,6 +1817,8 @@ mod darwin_diff {
                     host_sp: 0,
                     taken: 0,
                     dit: u64::from(init_dit) << 24,
+                    ssbs: u64::from(st.pstate),
+                    ssbs_host: 0,
                     _pad: 0,
                     v: st.v,
                 };
@@ -1763,6 +1890,10 @@ mod darwin_diff {
                 nat.sp = ctx.sp;
                 nat.nzcv = (ctx.nzcv as u32) & 0xF000_0000;
                 nat.fpsr = ctx.fpsr as u32;
+                // `ctx.ssbs` is the post-word `MRS Xt, SSBS` readback captured
+                // before the trampoline restored the host's bit for
+                // `Class::Ssbs`, and the initial `st.pstate` bit otherwise.
+                nat.pstate = (ctx.ssbs as u32) & 0x1000;
                 nat.v = ctx.v;
                 let nat_dit = ((ctx.dit >> 24) & 1) != 0;
                 if word & 0xFFE0_FC00 == 0x9AC0_3000 && report.pacga_samples.len() < 4 {

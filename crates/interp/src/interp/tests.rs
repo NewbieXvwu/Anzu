@@ -2207,6 +2207,7 @@ fn id_registers_match_advertised_features() {
     // DPB=2, JSCVT, FCMA, LRCPC=2, FRINTTS, SB, BF16, I8MM.
     assert_eq!(mrs(0xD538_0620), 0x0010_1011_0021_1002); // id_aa64isar1_el1
     assert_eq!(mrs(0xD538_0400), 0x0001_0000_0011_0011); // id_aa64pfr0_el1
+    assert_eq!(mrs(0xD538_0420), 0x20); // id_aa64pfr1_el1: SSBS=2
     assert_eq!(mrs(0xD538_0740), 1 << 32); // id_aa64mmfr2_el1: AT (LSE2)
     assert_eq!(mrs(0xD538_0000), 0x410F_D0C0); // midr_el1
     assert_eq!(mrs(0xD538_0700), 0x1000_0000_FF00_0000); // id_aa64mmfr0_el1: ECV
@@ -2230,6 +2231,72 @@ fn unimplemented_hints_are_nops() {
         assert!(matches!(exec(&mut c, word, &mut m), Step::Next));
     }
     assert_eq!((c.x[30], c.x[16]), (0x1234_5678, 0xabcd));
+}
+
+/// `PSTATE.SSBS` (Arm ARM FEAT_SSBS/FEAT_SSBS2, `SSBS` register bit 12): the
+/// immediate and register forms, RES0 masking, and the `CpuState` round trip.
+#[test]
+fn ssbs_imm_and_register_forms() {
+    const MSR_SSBS_0: u32 = 0xD503_403F; // msr ssbs, #0
+    const MSR_SSBS_1: u32 = 0xD503_413F; // msr ssbs, #1
+    const MRS_X0_SSBS: u32 = 0xD53B_42C0; // mrs x0, ssbs
+    const MSR_SSBS_X1: u32 = 0xD51B_42C1; // msr ssbs, x1
+    let (mut c, mut m) = (cpu(), scratch());
+
+    assert!(matches!(exec(&mut c, MSR_SSBS_1, &mut m), Step::Next));
+    assert!(matches!(exec(&mut c, MRS_X0_SSBS, &mut m), Step::Next));
+    assert_eq!(c.x[0], 1 << 12);
+
+    assert!(matches!(exec(&mut c, MSR_SSBS_0, &mut m), Step::Next));
+    assert!(matches!(exec(&mut c, MRS_X0_SSBS, &mut m), Step::Next));
+    assert_eq!(c.x[0], 0);
+
+    // Every bit but 12 is RES0.
+    c.x[1] = u64::MAX;
+    assert!(matches!(exec(&mut c, MSR_SSBS_X1, &mut m), Step::Next));
+    c.x[0] = 0xdead;
+    assert!(matches!(exec(&mut c, MRS_X0_SSBS, &mut m), Step::Next));
+    assert_eq!(c.x[0], 1 << 12);
+    c.x[1] = !(1 << 12);
+    assert!(matches!(exec(&mut c, MSR_SSBS_X1, &mut m), Step::Next));
+    assert!(!c.ssbs);
+
+    // The value travels in CpuState::pstate bit 12.
+    c.ssbs = true;
+    let state = c.state();
+    assert_eq!(state.pstate, 1 << 12);
+    let mut d = Aarch64Interp::from_state(state.clone());
+    assert!(d.ssbs);
+    assert!(matches!(exec(&mut d, MRS_X0_SSBS, &mut m), Step::Next));
+    assert_eq!(d.x[0], 1 << 12);
+    d.set_state(CpuState {
+        pstate: !0,
+        ..state
+    });
+    assert!(d.ssbs);
+    assert_eq!(d.state().pstate, 1 << 12);
+}
+
+/// The SSBS forms follow the handler's `ID_AA64PFR1_EL1.SSBS`: without the
+/// feature all three are UNDEFINED, and `FEAT_SSBS` without `FEAT_SSBS2` has
+/// only the immediate form (Arm ARM known issue D22789: the `SSBS` register is
+/// present only with FEAT_SSBS2).
+#[test]
+fn ssbs_undefined_without_feature() {
+    let (mut c, mut m) = (cpu(), scratch());
+    let mut run = |c: &mut Aarch64Interp, pfr1: u64, word: u32| {
+        let mut sysregs = DefaultSysRegs::default();
+        sysregs.id_regs.id_aa64pfr1_el1 = pfr1;
+        c.exec(word, &mut m, &mut sysregs)
+    };
+    for word in [0xD503_403F, 0xD503_413F, 0xD53B_42C0, 0xD51B_42C1] {
+        assert!(matches!(run(&mut c, 0, word), Step::Illegal), "{word:#x}");
+    }
+    assert!(!c.ssbs);
+    assert!(matches!(run(&mut c, 0x10, 0xD503_413F), Step::Next));
+    assert!(c.ssbs);
+    assert!(matches!(run(&mut c, 0x10, 0xD53B_42C0), Step::Illegal));
+    assert!(matches!(run(&mut c, 0x10, 0xD51B_42C1), Step::Illegal));
 }
 
 #[test]

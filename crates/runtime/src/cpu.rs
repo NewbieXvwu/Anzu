@@ -167,6 +167,7 @@ pub const INTERP_FEATURE_MAP: &[(anzu_interp::Features, Features)] = &[
     (anzu_interp::Features::FLAGM, Features::FEAT_FLAGM),
     (anzu_interp::Features::FLAGM2, Features::FEAT_FLAGM2),
     (anzu_interp::Features::DIT, Features::FEAT_DIT),
+    (anzu_interp::Features::SSBS, Features::FEAT_SSBS),
     (anzu_interp::Features::DCPOP, Features::FEAT_DPB),
     (anzu_interp::Features::DCPODP, Features::FEAT_DPB2),
     (anzu_interp::Features::JSCVT, Features::FEAT_JSCVT),
@@ -1236,10 +1237,40 @@ mod tests {
             assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 24), 0); // SME
             assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 44), 0); // GCS
             if interp == interp_features {
-                assert_eq!(m.regs().id_aa64pfr1_el1, 0);
+                // Only SSBS (bits 7:4) may be set.
+                assert_eq!(m.regs().id_aa64pfr1_el1 & !0xf0, 0);
             }
             assert_eq!(m.regs().id_aa64zfr0_el1, 0);
             assert_eq!(m.regs().id_aa64smfr0_el1, 0);
+        }
+    }
+
+    /// `ID_AA64PFR1_EL1.SSBS == 2` (FEAT_SSBS2), `HWCAP_SSBS` and `ssbs` in
+    /// `/proc/cpuinfo` appear together and only when the host has
+    /// `FEAT_SSBS` (Linux `Documentation/arch/arm64/elf_hwcaps.rst`:
+    /// `HWCAP_SSBS` means `ID_AA64PFR1_EL1.SSBS == 0b0010`).
+    #[test]
+    fn ssbs_follows_model() {
+        for base in [host_m1_vm(), host_m4(), host_m5()] {
+            let mut with = base;
+            with.features.insert(Features::FEAT_SSBS);
+            for (host, on) in [(base, false), (with, true)] {
+                let m = CpuModel::from_host(host);
+                assert_eq!(m.features().contains(Features::FEAT_SSBS), on);
+                assert_eq!(m.hwcap() & HWCAP_SSBS != 0, on);
+                assert_eq!(ufield(m.regs().id_aa64pfr1_el1, 4), if on { 2 } else { 0 });
+                assert_eq!(
+                    m.regs().get(SYSREG_ID_AA64PFR1_EL1),
+                    Some(if on { 0x20 } else { 0 })
+                );
+                let has_token = m
+                    .cpuinfo()
+                    .lines()
+                    .filter(|l| l.starts_with("Features"))
+                    .all(|l| l.split_whitespace().any(|t| t == "ssbs"));
+                assert_eq!(has_token, on);
+                assert_eq!(m.cpuinfo().contains(" ssbs"), on);
+            }
         }
     }
 
@@ -1433,7 +1464,6 @@ mod tests {
         let host_only = [
             Features::CPUID,
             Features::FEAT_PAUTH,
-            Features::FEAT_SSBS,
             Features::FEAT_BTI,
             Features::FEAT_SVE,
             Features::FEAT_SVE2,

@@ -10,7 +10,7 @@
 //! ops.
 //!
 //! The interpreter directly handles architectural state it owns (`NZCV`, `DIT`,
-//! `FPCR`/`FPSR`, `TPIDR_EL0`/`TPIDRRO_EL0`, `DCZID_EL0`), reads `CNTFRQ_EL0`,
+//! `SSBS`, `FPCR`/`FPSR`, `TPIDR_EL0`/`TPIDRRO_EL0`, `DCZID_EL0`), reads `CNTFRQ_EL0`,
 //! `CNTVCT_EL0` and `CNTVCTSS_EL0` from the handler's
 //! [`CounterSource`](crate::sysreg::CounterSource) (or its
 //! own deterministic counter), and delegates every other `MRS`/`MSR`
@@ -21,7 +21,8 @@ use super::alu::sign_extend;
 use super::{Aarch64Interp, Flags, Step, reg_field};
 use crate::mem::{CacheOp, Memory};
 use crate::sysreg::{
-    CNTFRQ_EL0, CNTVCT_EL0, CNTVCTSS_EL0, ID_AA64MMFR0_EL1, PstateImm, SysRegHandler, key as sysreg,
+    CNTFRQ_EL0, CNTVCT_EL0, CNTVCTSS_EL0, ID_AA64MMFR0_EL1, ID_AA64PFR1_EL1, PstateImm,
+    SysRegHandler, key as sysreg,
 };
 
 impl Aarch64Interp {
@@ -226,8 +227,8 @@ impl Aarch64Interp {
     }
 
     /// `MSR` (immediate) / the PSTATE-flag instructions (`CRn = 0100`):
-    /// `CFINV` (FEAT_FlagM), `XAFLAG`/`AXFLAG` (FEAT_FlagM2) and `MSR DIT` are
-    /// owned by the interpreter; `SVCRSM`/`SVCRZA`/`SVCRSMZA` and `TCO` are
+    /// `CFINV` (FEAT_FlagM), `XAFLAG`/`AXFLAG` (FEAT_FlagM2), `MSR DIT` and
+    /// `MSR SSBS` are owned by the interpreter; `SVCRSM`/`SVCRZA`/`SVCRSMZA` and `TCO` are
     /// forwarded to [`SysRegHandler::write_pstate_imm`].
     fn exec_msr_imm<S: SysRegHandler>(
         &mut self,
@@ -256,6 +257,13 @@ impl Aarch64Interp {
                     c: f.c && !f.v,
                     v: false,
                 };
+            }
+            (0b011, 0b001) => {
+                // MSR SSBS, #imm: needs FEAT_SSBS (ID_AA64PFR1_EL1.SSBS >= 1).
+                if ssbs_level(sysregs) < 1 {
+                    return Step::Illegal;
+                }
+                self.ssbs = crm & 1 == 1;
             }
             (0b011, 0b010) => self.dit = crm & 1 == 1, // MSR DIT, #imm
             (0b011, 0b011) => {
@@ -328,6 +336,8 @@ impl Aarch64Interp {
         Some(match key {
             NZCV => u64::from(self.flags.nzcv()) << 28,
             DIT => u64::from(self.dit) << 24,
+            SSBS if ssbs_level(sysregs) >= 2 => u64::from(self.ssbs) << SSBS_BIT,
+            SSBS => return None,
             FPCR => self.fpcr,
             FPSR => self.fpsr,
             TPIDR_EL0 => self.tpidr,
@@ -376,6 +386,9 @@ impl Aarch64Interp {
         match key {
             NZCV => self.flags = Flags::from_nzcv((value >> 28) as u32),
             DIT => self.dit = (value >> 24) & 1 == 1,
+            // Bit 12 only; every other bit is RES0.
+            SSBS if ssbs_level(sysregs) >= 2 => self.ssbs = (value >> SSBS_BIT) & 1 == 1,
+            SSBS => return false,
             // FPCR: only the fields this CPU implements are writable (AHP, DN,
             // FZ, RMode, FZ16; the trap enables are RES0 without trapping
             // support).
@@ -390,6 +403,21 @@ impl Aarch64Interp {
 
 const NZCV: u32 = sysreg(3, 3, 4, 2, 0);
 const DIT: u32 = sysreg(3, 3, 4, 2, 5);
+const SSBS: u32 = sysreg(3, 3, 4, 2, 6);
+
+/// `PSTATE.SSBS` in the `SSBS` special-purpose register and in `SPSR_ELx`.
+pub(super) const SSBS_BIT: u32 = 12;
+
+/// `ID_AA64PFR1_EL1.SSBS` (bits 7:4) as the handler's CPU model reports it:
+/// 1 (`FEAT_SSBS`) enables `MSR SSBS, #imm`, 2 (`FEAT_SSBS2`) also the `SSBS`
+/// register for `MRS`/`MSR` (Arm ARM: FEAT_SSBS, FEAT_SSBS2, and C5.2 `SSBS`
+/// "present only when FEAT_SSBS2 is implemented", known issue D22789).
+/// Without the feature every form is UNDEFINED.
+fn ssbs_level<S: SysRegHandler>(sysregs: &mut S) -> u64 {
+    sysregs
+        .read(ID_AA64PFR1_EL1)
+        .map_or(0, |pfr1| (pfr1 >> 4) & 0xf)
+}
 const FPCR: u32 = sysreg(3, 3, 4, 4, 0);
 const FPSR: u32 = sysreg(3, 3, 4, 4, 1);
 const TPIDR_EL0: u32 = sysreg(3, 3, 13, 0, 2);

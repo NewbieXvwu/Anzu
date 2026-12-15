@@ -18,7 +18,7 @@
 //! | `0x110` (`272`) | `4` | `nzcv` | Condition flags in bits `31:28` (`N`=31, `Z`=30, `C`=29, `V`=28) |
 //! | `0x114` (`276`) | `4` | `fpcr` | Floating-point Control Register (`FPCR`) |
 //! | `0x118` (`280`) | `4` | `fpsr` | Floating-point Status Register (`FPSR`) |
-//! | `0x11C` (`284`) | `4` | *(padding)* | Implicit alignment padding for 16-byte `v` |
+//! | `0x11C` (`284`) | `4` | `pstate` | Other `PSTATE` bits in their `SPSR_ELx` positions: `SSBS` (bit `12`); all other bits zero |
 //! | `0x120` (`288`) | `512` | `v` | `V0`–`V31` (`v[i]` at `288 + i * 16`, 128-bit little-endian) |
 
 /// Architectural EL0 CPU state of an AArch64 guest thread.
@@ -44,6 +44,10 @@ pub struct CpuState {
     pub fpcr: u32,
     /// Floating-point Status Register `FPSR` (offset `280`, 4 bytes).
     pub fpsr: u32,
+    /// `PSTATE` bits other than `NZCV`, in their `SPSR_ELx` positions
+    /// (offset `284`, 4 bytes). Only `SSBS` (bit 12) is kept; every other bit
+    /// reads as zero and is ignored on load.
+    pub pstate: u32,
     /// SIMD / floating-point registers `V0`–`V31` (128-bit little-endian;
     /// offset `288`, 512 bytes, 16-byte aligned for `stp`/`ldp qN, qM`).
     pub v: [u128; 32],
@@ -69,6 +73,8 @@ impl CpuState {
     pub const OFFSET_FPCR: usize = 276;
     /// Byte offset of `fpsr`.
     pub const OFFSET_FPSR: usize = 280;
+    /// Byte offset of `pstate`.
+    pub const OFFSET_PSTATE: usize = 284;
     /// Byte offset of `v[0]` (`V0`–`V31` occupy `288..800`).
     pub const OFFSET_V: usize = 288;
 
@@ -104,6 +110,8 @@ mod tests {
         assert_eq!(offset_of!(CpuState, nzcv), CpuState::OFFSET_NZCV);
         assert_eq!(offset_of!(CpuState, fpcr), CpuState::OFFSET_FPCR);
         assert_eq!(offset_of!(CpuState, fpsr), CpuState::OFFSET_FPSR);
+        assert_eq!(offset_of!(CpuState, pstate), CpuState::OFFSET_PSTATE);
+        assert_eq!(CpuState::OFFSET_PSTATE + 4, CpuState::OFFSET_V);
         assert_eq!(offset_of!(CpuState, v), CpuState::OFFSET_V);
 
         assert_eq!(CpuState::offset_x(0), 0);
