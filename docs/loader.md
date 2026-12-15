@@ -132,7 +132,9 @@ executable pages from signed images.
 - **Mapping.** A guest `mmap` of a translated ELF at the file offset of an
   executable segment maps that segment of its image instead, after
   registering the image's signature; every other mapping comes from the
-  guest ELF. When the slot segment is mapped, the runtime fills its slots.
+  guest ELF. A private, non-executable view at the slot page gets the
+  runtime's slots filled in; a shared view maps the file the descriptor
+  names, and a failed protection restore fails the mapping.
 - **Start.** For a dynamic program the runtime maps the program and its
   `PT_INTERP` the way Linux does and enters the interpreter with `AT_BASE`
   set; a static program is entered directly. Every image of one run uses
