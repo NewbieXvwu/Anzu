@@ -239,16 +239,26 @@ fn exec_path(path: String, argv: u64, envp: u64) -> i64 {
         super::ids::with(|c| c.exec());
         fs::set_exe(program.clone());
         signal::restore_mask(&mask);
-        let argv: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
-        let envp: Vec<&[u8]> = envp.iter().map(|e| e.as_bytes()).collect();
-        let Err(e) = super::start(&program, &argv, &envp);
+        let Err(e) = {
+            let args: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
+            let env: Vec<&[u8]> = envp.iter().map(|e| e.as_bytes()).collect();
+            // check-root.sh requests a loader error after the point of no
+            // return, only in its debug build and only for the second exec.
+            if cfg!(debug_assertions)
+                && !task::process().is_first()
+                && args.get(1).copied() == Some(b"late-target".as_slice())
+                && std::env::var_os("ANZU_TEST_LATE_EXEC").is_some()
+            {
+                Err("injected late loader failure".to_owned())
+            } else {
+                super::start(&program, &args, &env)
+            }
+        };
         eprintln!("anzu: execve {program}: {e}");
-        // SAFETY: plain process calls; Linux kills a process whose execve
-        // fails past this point.
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
-            libc::_exit(127)
-        }
+        drop((e, program, argv, envp));
+        // As in program_start, report the failed guest to its parent.
+        // end_group reserves host termination for the initial process.
+        signal::end_group(crate::signal::sig::SIGKILL as i32)
     }))
 }
 

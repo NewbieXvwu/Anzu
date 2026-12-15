@@ -26,6 +26,9 @@ GUEST_TESTS="dynamic:5 sigwait:0" "$here/run.sh" "$dir" "$runner" || status=1
 printf '#!/bin/sh\nANZU_STRACE=1 exec "%s" run --root "%s" --translated "%s" "$@"\n' \
     "$anzu" "$root" "$out" > "$runner"
 "$here/commands.sh" "$dir" "$runner" || status=1
+# Only the debug runtime injects this post-commit loader error.
+ANZU_TEST_LATE_EXEC=1 "$here/timeout.pl" 30 "$runner" /data/local/tmp/exec late > "$dir/late.out" || status=1
+grep -qx 'late exec contained: ok' "$dir/late.out" || status=1
 # servicemanager needs the runtime's binder device and getprop its
 # /dev/__properties__, which qemu-user lacks.
 COMMANDS=services "$here/commands.sh" "$dir" "$runner" || status=1

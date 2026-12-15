@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 static char *self;
 static atomic_int started;
@@ -72,9 +73,55 @@ static int child(void) {
     return 0;
 }
 
+// A child which has already execed runs on its own thread. Keep its
+// sibling alive across a second exec and check both status and EOF.
+static int late_exec(void) {
+    int gate[2], life[2], status;
+    if (pipe(gate)) return 1;
+    pid_t sibling = fork();
+    if (!sibling) {
+        char fd[24];
+        close(gate[1]);
+        snprintf(fd, sizeof fd, "%d", gate[0]);
+        execl(self, self, "sibling", fd, NULL);
+        _exit(2);
+    }
+    if (sibling < 0 || pipe(life)) return 1;
+    close(gate[0]);
+    pid_t child_pid = fork();
+    if (!child_pid) {
+        close(gate[1]);
+        close(life[0]);
+        execl(self, self, "again", NULL);
+        _exit(3);
+    }
+    close(life[1]);
+    char byte;
+    if (child_pid < 0 || waitpid(child_pid, &status, 0) != child_pid ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL ||
+        waitpid(child_pid, NULL, WNOHANG) != -1 || errno != ECHILD ||
+        read(life[0], &byte, 1) != 0) return 1;
+    if (write(gate[1], "x", 1) != 1 || waitpid(sibling, &status, 0) != sibling ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 23) return 1;
+    puts("late exec contained: ok");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     self = argv[0];
+    if (argc == 2 && !strcmp(argv[1], "late")) return late_exec();
+    if (argc == 3 && !strcmp(argv[1], "sibling")) {
+        char byte;
+        return read(atoi(argv[2]), &byte, 1) == 1 && byte == 'x' ? 23 : 4;
+    }
+    if (argc == 2 && !strcmp(argv[1], "again")) {
+        execl("/data/local/tmp/no-such-file", self, NULL);
+        if (errno != ENOENT) return 5;
+        execl(self, self, "late-target", NULL);
+        return 6;
+    }
+    if (argc == 2 && !strcmp(argv[1], "late-target")) return 7;
     if (argc == 2 && strcmp(argv[1], "child") == 0) {
         return child();
     }
