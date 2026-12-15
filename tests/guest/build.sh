@@ -26,6 +26,7 @@ mkdir -p "$out"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/signals.c" -o "$out/signals"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld "$here/sigwait.c" -o "$out/sigwait"
+"$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld "$here/queued.c" -o "$out/queued"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
     "$here/binder.c" -o "$out/binder"
 "$cc" --target=aarch64-linux-android35 -O2 -static -Wall -Werror $ld \
