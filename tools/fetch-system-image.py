@@ -220,25 +220,54 @@ def unpack_fs(image, dest):
 
 
 def apex_name(manifest):
-    """The `name` field (1) of an apex_manifest.pb."""
+    """Read top-level field 1 without assuming a protobuf serialization order."""
     i = 0
-    while i < len(manifest):
-        key = manifest[i]
-        i += 1
-        if key & 7 != 2:
-            break  # every field before `name` in practice is length-delimited
-        length, shift = 0, 0
-        while True:
-            b = manifest[i]
+
+    def varint():
+        nonlocal i
+        value = 0
+        for shift in range(0, 64, 7):
+            if i == len(manifest):
+                raise ValueError("truncated varint")
+            byte = manifest[i]
             i += 1
-            length |= (b & 0x7F) << shift
-            shift += 7
-            if b < 0x80:
+            if shift == 63 and byte > 1:
                 break
-        if key >> 3 == 1:
-            return manifest[i:i + length].decode()
-        i += length
-    return None
+            value |= (byte & 0x7f) << shift
+            if byte < 0x80:
+                return value
+        raise ValueError("invalid varint")
+
+    name = None
+    groups = []
+    while i < len(manifest):
+        field, wire = divmod(varint(), 8)
+        if not 1 <= field < 1 << 29:
+            raise ValueError("invalid field number")
+        if wire == 0:
+            varint()
+        elif wire == 1:
+            i += 8
+        elif wire == 2:
+            length = varint()
+            end = i + length
+            if not groups and field == 1:
+                name = manifest[i:end].decode()
+            i = end
+        elif wire == 3:
+            groups.append(field)
+        elif wire == 4:
+            if not groups or groups.pop() != field:
+                raise ValueError("unmatched end group")
+        elif wire == 5:
+            i += 4
+        else:
+            raise ValueError("invalid wire type")
+        if i > len(manifest):
+            raise ValueError("truncated field")
+    if groups:
+        raise ValueError("unterminated group")
+    return name
 
 
 def unpack_apexes(rootfs, wanted, scratch):
@@ -255,7 +284,12 @@ def unpack_apexes(rootfs, wanted, scratch):
         if not file.endswith(".apex"):
             continue
         with zipfile.ZipFile(path) as z:
-            name = apex_name(z.read("apex_manifest.pb"))
+            try:
+                name = apex_name(z.read("apex_manifest.pb"))
+            except (KeyError, ValueError) as exc:
+                raise SystemExit(f"{file}: apex_manifest.pb: {exc}") from exc
+            if not name:
+                raise SystemExit(f"{file}: apex_manifest.pb: missing package name")
             if "all" not in wanted and name not in wanted:
                 continue
             if name in found:
