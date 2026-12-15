@@ -3166,6 +3166,60 @@ mod tests {
         Socket(Arc<UnixSocket<TestFile>>),
     }
 
+    #[test]
+    fn ordinary_queue_keeps_direct_and_transitive_rights_alive() {
+        // Give this graph its own GC bucket, independent of other tests.
+        struct Right(Arc<UnixSocket<Right>>);
+        impl UnixFile for Right {
+            fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+                Some(&self.0)
+            }
+        }
+        let pair = || UnixSocket::<Right>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let pass = |sender: &UnixSocket<Right>, target: Arc<UnixSocket<Right>>| {
+            let mut file = Some(Right(target));
+            sender
+                .sendmsg(
+                    b"r",
+                    &encode_rights(&[0]),
+                    0,
+                    None,
+                    &CallerCreds::new(10, 0, 0),
+                    |_| file.take().ok_or(EBADF),
+                    None,
+                )
+                .unwrap();
+        };
+        for depth in [1, 2] {
+            let (mut owner, sender, _) = pair();
+            let (leaf, peer, _) = pair();
+            let weak = Arc::downgrade(&leaf);
+            peer.send(b"data", 0, None).unwrap();
+            // The leaf also owns a real self-cycle, collectible only after
+            // the ordinary queue's path to it disappears.
+            pass(&peer, leaf.clone());
+            let (middle, tx, _) = pair();
+            if depth == 2 {
+                pass(&tx, leaf);
+                pass(&sender, middle);
+            } else {
+                pass(&sender, leaf);
+            }
+            collect_garbage::<Right>();
+            let mut buf = [0; 4];
+            for _ in 0..depth {
+                let mut msg = owner.recv(&mut buf, MSG_DONTWAIT, None).unwrap();
+                assert_eq!(&buf[..msg.len], b"r");
+                assert_eq!(msg.ancillary.rights.len(), 1);
+                owner = msg.ancillary.rights.pop().unwrap().0;
+            }
+            assert_eq!(owner.recv(&mut buf, MSG_DONTWAIT, None).unwrap().len, 4);
+            assert_eq!(&buf, b"data");
+            drop(owner);
+            collect_garbage::<Right>();
+            assert!(weak.upgrade().is_none());
+        }
+    }
     impl UnixFile for TestFile {
         fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
             match self {
