@@ -478,6 +478,7 @@ def main():
         zip_path = os.path.join(scratch, "package.zip")
         download(find_package(args.package), zip_path)
 
+    staged_disks = set()
     with zipfile.ZipFile(zip_path) as z:
         for member in z.namelist():
             base = member.split("/", 1)[-1]
@@ -485,10 +486,14 @@ def main():
                 dest = os.path.join(scratch, DISKS.get(base, base))
                 with z.open(member) as src, open(dest, "wb") as dst:
                     shutil.copyfileobj(src, dst, 1 << 22)
+                if base in DISKS:
+                    staged_disks.add(base)
     for meta in ("build.prop", "source.properties"):
         shutil.copy(os.path.join(scratch, meta), os.path.join(out, meta))
 
     wanted = ["system", "system_ext"] + (["product"] if args.product else [])
+    if "system.img" not in staged_disks:
+        raise SystemExit("SDK package is missing system.img")
     with open(os.path.join(scratch, DISKS["system.img"]), "rb") as f:
         disk = gpt_partitions(f)
         logical = super_partitions(f, disk["super"][0])
@@ -497,10 +502,12 @@ def main():
         for name in wanted + (["vendor"] if "vendor" in logical else []):
             carve(f, logical[name], os.path.join(scratch, name + ".img"))
     if "vendor" not in logical:  # older images keep vendor only in vendor.img
+        if "vendor.img" not in staged_disks:
+            raise SystemExit("SDK package has neither logical vendor nor vendor.img")
         with open(os.path.join(scratch, DISKS["vendor.img"]), "rb") as f:
             carve(f, [gpt_partitions(f)["vendor"]], os.path.join(scratch, "vendor.img"))
-    for disk_image in DISKS.values():
-        os.remove(os.path.join(scratch, disk_image))
+    for base in staged_disks:
+        os.remove(os.path.join(scratch, DISKS[base]))
     wanted.append("vendor")
 
     unpack_fs(os.path.join(scratch, "system.img"), rootfs)
