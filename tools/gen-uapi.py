@@ -346,6 +346,8 @@ def generate(ref, work, cache_dir=None):
         TYPES,
         VARS,
         extra_args=("--allowlist-file", ".*/asm-generic/termbits(-common)?\\.h"),
+        # RTNLGRP_DECnet_* and RTMGRP_DECnet_* keep the headers' spelling.
+        allows="non_camel_case_types, non_upper_case_globals, clippy::missing_safety_doc",
     )
     drm_rs = run_bindgen(
         ref,
