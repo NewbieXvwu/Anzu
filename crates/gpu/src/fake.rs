@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use anzu_abi::drm::{VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN};
 use anzu_abi::errno::{EINVAL, ENOENT};
@@ -12,7 +13,39 @@ use crate::backend::{
     Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, ExecBufferParams,
     ResourceCreateBlobParams, ResourceCreateParams, TransferParams,
 };
-use crate::sync::Fence;
+use crate::sync::{Fence, SyncFile};
+
+/// Global monotonic fence-timeline allocator so submissions from independent
+/// `FakeBackend` / `DrmDevice` instances never share a `dma_fence.context`.
+static NEXT_FENCE_CONTEXT: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct FenceWork {
+    out_fence: Arc<Fence>,
+    in_fence: Option<SyncFile>,
+    gpu_done: Arc<AtomicBool>,
+    gpu_error: Arc<AtomicI32>,
+}
+
+fn signal_out_fence(fence: &Fence, error: i32) -> bool {
+    if error != 0 {
+        fence.signal_with_error(error)
+    } else {
+        fence.signal()
+    }
+}
+
+impl FenceWork {
+    fn complete(&self, error: i32) -> bool {
+        self.gpu_error.store(error, Ordering::Release);
+        let was_pending = !self.gpu_done.swap(true, Ordering::SeqCst);
+        let deps_done = self.in_fence.as_ref().is_none_or(|in_f| in_f.is_signaled());
+        if deps_done {
+            signal_out_fence(&self.out_fence, error);
+        }
+        was_pending
+    }
+}
 
 #[derive(Debug)]
 struct FakeResource {
@@ -39,7 +72,7 @@ pub struct FakeBackend {
     transfers_from_host: Vec<TransferParams>,
     submitted_execbuffers: Vec<ExecBufferParams>,
     fences: Vec<Arc<Fence>>,
-    next_fence_context: u64,
+    fence_works: Vec<FenceWork>,
     destroyed_resources: Vec<u32>,
     fail_create_context: Option<i64>,
     fail_get_capset: Option<i64>,
@@ -75,7 +108,7 @@ impl FakeBackend {
             transfers_from_host: Vec::new(),
             submitted_execbuffers: Vec::new(),
             fences: Vec::new(),
-            next_fence_context: 1,
+            fence_works: Vec::new(),
             destroyed_resources: Vec::new(),
             fail_create_context: None,
             fail_get_capset: None,
@@ -231,22 +264,29 @@ impl FakeBackend {
         self.fences.last().cloned()
     }
 
-    /// Signals the `index`-th recorded submission fence without error.
+    /// Marks the `index`-th recorded submission's GPU work complete without
+    /// error. Its output fence (and attached BOs) actually signal once any
+    /// `in_fence` dependency has also signalled.
     pub fn signal_fence(&self, index: usize) -> bool {
-        self.fences.get(index).is_some_and(|f| f.signal())
-    }
-
-    /// Signals the `index`-th recorded submission fence with an error status.
-    pub fn signal_fence_with_error(&self, index: usize, errno: i32) -> bool {
-        self.fences
+        self.fence_works
             .get(index)
-            .is_some_and(|f| f.signal_with_error(errno))
+            .is_some_and(|work| work.complete(0))
     }
 
-    /// Signals every recorded submission fence without error.
+    /// Marks the `index`-th recorded submission's GPU work complete with an
+    /// error status. Its output fence signals once any `in_fence` dependency
+    /// has also signalled.
+    pub fn signal_fence_with_error(&self, index: usize, errno: i32) -> bool {
+        let neg = if errno > 0 { -errno } else { errno };
+        self.fence_works
+            .get(index)
+            .is_some_and(|work| work.complete(neg))
+    }
+
+    /// Marks every recorded submission's GPU work complete without error.
     pub fn signal_all_fences(&self) {
-        for fence in &self.fences {
-            fence.signal();
+        for work in &self.fence_works {
+            work.complete(0);
         }
     }
 
@@ -378,12 +418,29 @@ impl Backend for FakeBackend {
         if let Some(err) = self.fail_execbuffer {
             return Err(err);
         }
-        let ctx = self.next_fence_context;
-        self.next_fence_context += 1;
+        let ctx = NEXT_FENCE_CONTEXT.fetch_add(1, Ordering::Relaxed);
         let obj_name = format!("ctx{}-ring{}", params.ctx_id, params.ring_idx);
         let fence = Fence::new("virtio_gpu", obj_name, ctx, 1);
+        let gpu_done = Arc::new(AtomicBool::new(false));
+        let gpu_error = Arc::new(AtomicI32::new(0));
+        if let Some(in_fence) = &params.in_fence {
+            let out_c = Arc::clone(&fence);
+            let done_c = Arc::clone(&gpu_done);
+            let err_c = Arc::clone(&gpu_error);
+            in_fence.on_signal(move || {
+                if done_c.load(Ordering::SeqCst) {
+                    signal_out_fence(&out_c, err_c.load(Ordering::Acquire));
+                }
+            });
+        }
         self.submitted_execbuffers.push(params.clone());
         self.fences.push(Arc::clone(&fence));
+        self.fence_works.push(FenceWork {
+            out_fence: Arc::clone(&fence),
+            in_fence: params.in_fence.clone(),
+            gpu_done,
+            gpu_error,
+        });
         Ok(fence)
     }
 

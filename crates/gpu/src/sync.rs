@@ -199,6 +199,20 @@ impl Fence {
         self.state.lock().unwrap().timestamp_ns
     }
 
+    /// Atomically snapshots `(status, timestamp_ns)` under the fence lock so
+    /// `SYNC_IOC_FILE_INFO` builds consistent fence entries and header status.
+    pub fn status_and_timestamp(&self) -> (i32, u64) {
+        let state = self.state.lock().unwrap();
+        let status = if !state.signaled {
+            0
+        } else if state.error < 0 {
+            state.error
+        } else {
+            1
+        };
+        (status, state.timestamp_ns)
+    }
+
     /// Blocks the calling thread until this fence signals.
     pub fn wait(&self) {
         let mut state = self.state.lock().unwrap();
@@ -217,6 +231,9 @@ impl Fence {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
+            if remaining.is_zero() {
+                return false;
+            }
             let (guard, result) = self.cvar.wait_timeout(state, remaining).unwrap();
             state = guard;
             if result.timed_out() && !state.signaled {
@@ -335,9 +352,7 @@ impl SyncFile {
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         for fence in &self.inner.fences {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return fence.is_signaled();
-            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if !fence.wait_timeout(remaining) {
                 return false;
             }
@@ -471,6 +486,34 @@ impl SyncFile {
 
         let num_fences = u32::try_from(self.inner.fences.len()).map_err(|_| EINVAL)?;
 
+        // Snapshot each fence's `(status, timestamp_ns)` pair under one lock
+        // before copying out, and derive the header status from those samples so
+        // concurrent signalling during copyout cannot produce inconsistent output.
+        let samples: Vec<(i32, u64)> = self
+            .inner
+            .fences
+            .iter()
+            .map(|fence| fence.status_and_timestamp())
+            .collect();
+        let mut first_error = 0i32;
+        let mut any_unsignaled = false;
+        for &(st, _) in &samples {
+            if st == 0 {
+                any_unsignaled = true;
+                break;
+            }
+            if st < 0 && first_error == 0 {
+                first_error = st;
+            }
+        }
+        let header_status = if any_unsignaled {
+            0
+        } else if first_error < 0 {
+            first_error
+        } else {
+            1
+        };
+
         // When `num_fences_in == 0`, Linux returns the fence count and header
         // fields without dereferencing `sync_fence_info`. When non-zero, it
         // rejects an array smaller than `num_fences` with `-EINVAL`.
@@ -479,19 +522,21 @@ impl SyncFile {
                 return Err(EINVAL);
             }
             let mut out = vec![0u8; self.inner.fences.len() * SYNC_FENCE_INFO_SIZE];
-            for (idx, fence) in self.inner.fences.iter().enumerate() {
+            for (idx, (fence, &(status, timestamp_ns))) in
+                self.inner.fences.iter().zip(samples.iter()).enumerate()
+            {
                 let slot = &mut out[idx * SYNC_FENCE_INFO_SIZE..(idx + 1) * SYNC_FENCE_INFO_SIZE];
                 write_fixed_c_string(&mut slot[0..SYNC_NAME_LEN], fence.obj_name());
                 write_fixed_c_string(&mut slot[32..64], fence.driver_name());
-                write_i32(slot, 64, fence.status());
+                write_i32(slot, 64, status);
                 write_u32(slot, 68, 0);
-                write_u64(slot, 72, fence.timestamp_ns());
+                write_u64(slot, 72, timestamp_ns);
             }
             mem.write(fence_info_ptr, &out)?;
         }
 
         write_fixed_c_string(&mut arg[0..SYNC_NAME_LEN], &self.inner.name);
-        write_i32(arg, 32, self.status());
+        write_i32(arg, 32, header_status);
         write_u32(arg, 36, 0);
         write_u32(arg, 40, num_fences);
         write_u32(arg, 44, 0);

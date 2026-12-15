@@ -16,10 +16,10 @@ use anzu_abi::drm::{
     SYNC_IOC_SET_DEADLINE, VIRTGPU_CONTEXT_PARAM_NUM_RINGS, VIRTGPU_EXECBUF_FENCE_FD_IN,
     VIRTGPU_EXECBUF_FENCE_FD_OUT, VIRTGPU_EXECBUF_RING_IDX, VIRTGPU_WAIT_NOWAIT,
 };
-use anzu_abi::errno::{EBUSY, EFAULT, EINVAL, EIO, ENOENT, ENOSYS, ENOTTY};
+use anzu_abi::errno::{EBUSY, EFAULT, EINVAL, EIO, EMFILE, ENOENT, ENOSYS, ENOTTY};
 use anzu_gpu::{
     BackendFeatures, DrmDevice, DrmFile, FakeBackend, Fence, NoMemory, SYNC_POLLIN, SyncFile,
-    TestMemory,
+    TestMemory, UserMemory,
 };
 
 fn put_u32(buf: &mut [u8], off: usize, v: u32) {
@@ -684,4 +684,262 @@ fn sync_file_info_query_small_array_error_and_per_fence_details() {
         merged.ioctl(SYNC_IOC_SET_DEADLINE, &mut deadline, &mut mem),
         Err(EINVAL)
     );
+}
+
+#[test]
+fn sync_file_wait_timeout_zero_checks_all_fences() {
+    let f1 = Fence::new("virtio_gpu", "ring0", 900, 1);
+    let f2 = Fence::new("virtio_gpu", "ring1", 901, 1);
+    let s1 = SyncFile::new("s1", Arc::clone(&f1));
+    let s2 = SyncFile::new("s2", Arc::clone(&f2));
+    let merged = SyncFile::merge("merged", &s1, &s2);
+    assert_eq!(merged.fences().len(), 2);
+
+    // Signal only the first fence: zero-timeout wait must check later fences
+    // and return false while poll_events() is 0.
+    assert!(f1.signal());
+    assert_eq!(merged.poll_events(), 0);
+    assert!(!merged.wait_timeout(Duration::ZERO));
+
+    // Once the remaining fence signals, zero-timeout wait returns true.
+    assert!(f2.signal());
+    assert_eq!(merged.poll_events(), SYNC_POLLIN);
+    assert!(merged.wait_timeout(Duration::ZERO));
+}
+
+#[test]
+fn merge_first_outputs_from_two_devices_preserves_both_and_signals_in_either_order() {
+    let mut mem = TestMemory::new();
+
+    // Order A: signal dev_a's first fence, then dev_b's first fence.
+    let mut dev_a = DrmFile::new(FakeBackend::new());
+    let mut dev_b = DrmFile::new(FakeBackend::new());
+    let fd_a = execbuffer(
+        &mut dev_a,
+        &mut mem,
+        VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        &[1],
+        &[],
+        -1,
+        0,
+    )
+    .unwrap();
+    let fd_b = execbuffer(
+        &mut dev_b,
+        &mut mem,
+        VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        &[2],
+        &[],
+        -1,
+        0,
+    )
+    .unwrap();
+    let sync_a = mem.sync_file(fd_a).unwrap();
+    let merged_fd1 = sync_merge(&sync_a, &mut mem, "ab", fd_b, 0, 0).unwrap();
+    let merged1 = mem.sync_file(merged_fd1).unwrap();
+    assert_eq!(merged1.fences().len(), 2);
+
+    assert!(dev_a.with_backend_mut(|b| b.signal_fence(0)));
+    assert_eq!(merged1.status(), 0);
+    assert_eq!(merged1.poll_events(), 0);
+    assert!(dev_b.with_backend_mut(|b| b.signal_fence(0)));
+    assert_eq!(merged1.status(), 1);
+    assert_eq!(merged1.poll_events(), SYNC_POLLIN);
+
+    // Order B: signal dev_d's first fence BEFORE dev_c's first fence.
+    let mut dev_c = DrmFile::new(FakeBackend::new());
+    let mut dev_d = DrmFile::new(FakeBackend::new());
+    let fd_c = execbuffer(
+        &mut dev_c,
+        &mut mem,
+        VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        &[3],
+        &[],
+        -1,
+        0,
+    )
+    .unwrap();
+    let fd_d = execbuffer(
+        &mut dev_d,
+        &mut mem,
+        VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        &[4],
+        &[],
+        -1,
+        0,
+    )
+    .unwrap();
+    let sync_c = mem.sync_file(fd_c).unwrap();
+    let merged_fd2 = sync_merge(&sync_c, &mut mem, "cd", fd_d, 0, 0).unwrap();
+    let merged2 = mem.sync_file(merged_fd2).unwrap();
+    assert_eq!(merged2.fences().len(), 2);
+
+    assert!(dev_d.with_backend_mut(|b| b.signal_fence(0)));
+    assert_eq!(merged2.status(), 0);
+    assert_eq!(merged2.poll_events(), 0);
+    assert!(dev_c.with_backend_mut(|b| b.signal_fence(0)));
+    assert_eq!(merged2.status(), 1);
+    assert_eq!(merged2.poll_events(), SYNC_POLLIN);
+}
+
+#[test]
+fn fake_backend_enforces_in_fence_dependency_when_b_finishes_first() {
+    let mut file = DrmFile::new(FakeBackend::new());
+    let mut mem = TestMemory::new();
+    let (bo_a, _) = create_classic_bo(&mut file, 32, 32);
+    let (bo_b, _) = create_classic_bo(&mut file, 32, 32);
+
+    // Job A outputs `fd_a` and fences `bo_a`.
+    let fd_a = execbuffer(
+        &mut file,
+        &mut mem,
+        VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        &[1],
+        &[bo_a],
+        -1,
+        0,
+    )
+    .unwrap();
+    // Job B depends on `fd_a`, outputs `fd_b`, and fences `bo_b`.
+    let fd_b = execbuffer(
+        &mut file,
+        &mut mem,
+        VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        &[2],
+        &[bo_b],
+        fd_a,
+        0,
+    )
+    .unwrap();
+    let sync_a = mem.sync_file(fd_a).unwrap();
+    let sync_b = mem.sync_file(fd_b).unwrap();
+
+    // Signal job B first: its output fence and BO MUST remain pending until
+    // input job A completes.
+    assert!(file.with_backend_mut(|b| b.signal_fence(1)));
+    assert_eq!(sync_b.status(), 0);
+    assert_eq!(sync_b.poll_events(), 0);
+    assert_eq!(
+        virtgpu_wait(&mut file, bo_b, VIRTGPU_WAIT_NOWAIT),
+        Err(EBUSY)
+    );
+
+    // Complete job A -> job B's output fence and BO become signalled/idle immediately.
+    assert!(file.with_backend_mut(|b| b.signal_fence(0)));
+    assert_eq!(sync_a.poll_events(), SYNC_POLLIN);
+    assert_eq!(sync_b.status(), 1);
+    assert_eq!(sync_b.poll_events(), SYNC_POLLIN);
+    assert_eq!(virtgpu_wait(&mut file, bo_b, VIRTGPU_WAIT_NOWAIT), Ok(()));
+}
+
+#[test]
+fn execbuffer_reserves_out_fd_before_submission_and_releases_on_error() {
+    let mut file = DrmFile::new(FakeBackend::new());
+    let mut mem = TestMemory::new();
+    let (bo, _) = create_classic_bo(&mut file, 64, 64);
+
+    // Exhaust descriptor table (`EMFILE` on next out-fence reservation).
+    mem.set_max_fds(Some(0));
+    assert_eq!(
+        execbuffer(
+            &mut file,
+            &mut mem,
+            VIRTGPU_EXECBUF_FENCE_FD_OUT,
+            &[1, 2, 3, 4],
+            &[bo],
+            -1,
+            0,
+        ),
+        Err(EMFILE)
+    );
+    // No command was submitted and the BO stayed idle.
+    file.with_backend(|b| assert!(b.submitted_execbuffers().is_empty()));
+    assert_eq!(virtgpu_wait(&mut file, bo, VIRTGPU_WAIT_NOWAIT), Ok(()));
+    assert_eq!(mem.open_fd_count(), 0);
+
+    // Now allow 1 descriptor, inject a backend failure, and verify the reserved
+    // descriptor is released cleanly so a subsequent submission succeeds.
+    mem.set_max_fds(Some(1));
+    file.with_backend_mut(|b| b.set_fail_execbuffer(Some(EINVAL)));
+    assert_eq!(
+        execbuffer(
+            &mut file,
+            &mut mem,
+            VIRTGPU_EXECBUF_FENCE_FD_OUT,
+            &[1, 2, 3, 4],
+            &[bo],
+            -1,
+            0,
+        ),
+        Err(EINVAL)
+    );
+    assert_eq!(mem.open_fd_count(), 0);
+
+    file.with_backend_mut(|b| b.set_fail_execbuffer(None));
+    let out_fd = execbuffer(
+        &mut file,
+        &mut mem,
+        VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        &[5, 6],
+        &[bo],
+        -1,
+        0,
+    )
+    .expect("slot released after failure should allow subsequent out-fence");
+    assert!(out_fd >= 0);
+    assert_eq!(mem.open_fd_count(), 1);
+}
+
+#[test]
+fn sync_file_info_consistent_when_signaled_during_copyout() {
+    struct SignalDuringWriteMem {
+        inner: TestMemory,
+        fence_to_signal: Option<Arc<Fence>>,
+    }
+
+    impl UserMemory for SignalDuringWriteMem {
+        fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), i64> {
+            self.inner.read(addr, buf)
+        }
+
+        fn write(&mut self, addr: u64, buf: &[u8]) -> Result<(), i64> {
+            if let Some(fence) = self.fence_to_signal.take() {
+                fence.signal();
+            }
+            self.inner.write(addr, buf)
+        }
+    }
+
+    let f1 = Fence::new("virtio_gpu", "ring0", 950, 1);
+    let f2 = Fence::new("virtio_gpu", "ring1", 951, 1);
+
+    let s1 = SyncFile::new("s1", Arc::clone(&f1));
+    let s2 = SyncFile::new("s2", Arc::clone(&f2));
+    let merged = SyncFile::merge("race-test", &s1, &s2);
+    assert_eq!(merged.fences().len(), 2);
+    assert!(f1.signal());
+
+    let mut mem = SignalDuringWriteMem {
+        inner: TestMemory::new(),
+        fence_to_signal: Some(Arc::clone(&f2)),
+    };
+    let out_buf = mem.inner.alloc(2 * 80);
+    let mut info = [0u8; 56];
+    put_u32(&mut info, 40, 2);
+    put_u64(&mut info, 48, out_buf);
+
+    merged
+        .ioctl(SYNC_IOC_FILE_INFO, &mut info, &mut mem)
+        .expect("SYNC_IOC_FILE_INFO should succeed");
+
+    // Fence f2 was signalled DURING copyout (`mem.write`), so BOTH the copied
+    // entry and the header `status` must reflect the pre-copyout snapshot (`0`).
+    assert_eq!(get_i32(&info, 32), 0);
+    assert_eq!(get_u32(&info, 40), 2);
+    let entries = mem.inner.read_vec(out_buf, 2 * 80).unwrap();
+    assert_eq!(get_i32(&entries[0..80], 64), 1);
+    assert_eq!(get_i32(&entries[80..160], 64), 0);
+    assert_eq!(get_u64(&entries[80..160], 72), 0);
+    // After the call finishes, `f2` is indeed signalled.
+    assert_eq!(merged.status(), 1);
 }

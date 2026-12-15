@@ -1183,7 +1183,17 @@ impl<B: Backend + 'static> DrmFile<B> {
             mem.read(command_ptr, &mut command)?;
         }
 
+        // Reserve the output sync_file fd BEFORE submitting to the backend
+        // (`get_unused_fd_flags` in `drivers/gpu/drm/virtio/virtgpu_ioctl.c`),
+        // so fd exhaustion (`EMFILE`) fails cleanly without running commands or
+        // attaching fences to BOs, and release the fd on submission failure.
         let wants_out_fence = (flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) != 0;
+        let reserved_out_fd = if wants_out_fence {
+            Some(mem.reserve_sync_fd()?)
+        } else {
+            None
+        };
+
         let params = ExecBufferParams {
             ctx_id,
             flags,
@@ -1194,7 +1204,15 @@ impl<B: Backend + 'static> DrmFile<B> {
             wants_out_fence,
         };
 
-        let fence = self.device.lock().unwrap().backend.execbuffer(&params)?;
+        let fence = match self.device.lock().unwrap().backend.execbuffer(&params) {
+            Ok(fence) => fence,
+            Err(err) => {
+                if let Some(fd) = reserved_out_fd {
+                    mem.release_reserved_sync_fd(fd);
+                }
+                return Err(err);
+            }
+        };
 
         // Attach the submission fence to every referenced BO so `VIRTGPU_WAIT`
         // synchronizes against it (`virtio_gpu_array_add_fence`).
@@ -1202,7 +1220,7 @@ impl<B: Backend + 'static> DrmFile<B> {
             obj.add_fence(Arc::clone(&fence));
         }
 
-        if wants_out_fence {
+        if let Some(out_fd) = reserved_out_fd {
             let sync_name = format!(
                 "{}-{}-{}",
                 fence.driver_name(),
@@ -1210,7 +1228,7 @@ impl<B: Backend + 'static> DrmFile<B> {
                 fence.seqno()
             );
             let sync_file = SyncFile::new(sync_name, fence);
-            let out_fd = mem.install_sync_file(sync_file)?;
+            mem.commit_reserved_sync_fd(out_fd, sync_file);
             write_i32(kbuf, 28, out_fd);
         }
 
