@@ -36,14 +36,16 @@ env:
 
 jobs:
   # Whether the pull request touches anything but documentation and
-  # templates (code), and which macOS runner its macOS jobs use (mac, empty
-  # to skip them). See docs/ci.md.
+  # templates (code), which GitHub macOS runner its macOS jobs use (mac,
+  # empty to skip them) and which self-hosted runner the SME step uses (sme,
+  # empty to skip it). See docs/ci.md.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
       mac: ${{ steps.diff.outputs.mac }}
+      sme: ${{ steps.diff.outputs.sme }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -58,11 +60,11 @@ jobs:
           DISPATCH: ${{ inputs.macos }}
         run: |
           own='["self-hosted","macOS","ARM64","anzu-mac"]'
-          [ "$RUNNER" = github ] && own=macos-26
+          [ "$RUNNER" = github ] && own=
           case "$GITHUB_EVENT_NAME" in
-            schedule) echo code=true mac=macos-15 ;;
-            workflow_dispatch) echo code=true mac="$DISPATCH" ;;
-            push) echo code=true mac="$own" ;;
+            schedule) echo code=true mac=macos-15 sme= ;;
+            workflow_dispatch) echo code=true mac="$DISPATCH" sme= ;;
+            push) echo code=true mac=macos-26 sme="$own" ;;
           esac | tr ' ' '\n' >> "$GITHUB_OUTPUT"
           [ "$GITHUB_EVENT_NAME" = pull_request ] || exit 0
           git diff --name-only "$BASE"...HEAD > "$RUNNER_TEMP/changed"
@@ -76,10 +78,13 @@ jobs:
           linux_only='(\.md$|^docs/|^LICENSES/|^LICENSE$|^\.github/ISSUE_TEMPLATE/|^experiments/|^tests/guest/run\.sh$|^tools/(isa-scan|gen-uapi|gen-syscalls)\.py$|^\.github/workflows/(isa|uapi|[a-z]+-probe)\.yml$)'
           if [ "$DRAFT" = true ] || ! grep -Ev "$linux_only" "$RUNNER_TEMP/changed" >/dev/null; then
             echo mac= >> "$GITHUB_OUTPUT"
+            echo sme= >> "$GITHUB_OUTPUT"
           elif [ "$SAME_REPO" = true ]; then
-            echo "mac=$own" >> "$GITHUB_OUTPUT"
+            echo mac=macos-26 >> "$GITHUB_OUTPUT"
+            echo "sme=$own" >> "$GITHUB_OUTPUT"
           else
             echo mac=macos-26 >> "$GITHUB_OUTPUT"
+            echo sme= >> "$GITHUB_OUTPUT"
           fi
 
   rust:
@@ -111,6 +116,7 @@ jobs:
     uses: ./.github/workflows/guest.yml
     with:
       macos: ${{ needs.changes.outputs.mac }}
+      sme: ${{ needs.changes.outputs.sme }}
 
   image:
     needs: changes
