@@ -88,7 +88,7 @@ const UNCONNECTED_UCRED: ucred = ucred {
 /// Types that may contain an `Arc<UnixSocket<Self>>` should override
 /// [`as_unix_socket`](Self::as_unix_socket) so [`collect_garbage`] can break
 /// reference cycles of sockets in flight.
-pub trait UnixFile: Send + Sync + 'static {
+pub trait UnixFile: Send + Sync + Clone + 'static {
     /// Returns the underlying `Arc<UnixSocket<Self>>` if this file handle
     /// refers to a Unix-domain socket.
     fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>>
@@ -337,6 +337,15 @@ impl<F: UnixFile> InflightFile<F> {
             sock.inner.inflight.fetch_sub(1, Ordering::SeqCst);
         }
         f
+    }
+
+    /// Returns a new reference to the queued file without consuming the
+    /// queued one, for `MSG_PEEK` (`unix_peek_fds` in Linux).
+    ///
+    /// The duplicate is an ordinary file reference, not a new in-flight
+    /// reference: the queued original keeps its `inflight` accounting.
+    fn peek_dup(&self) -> F {
+        self.file.as_ref().unwrap().clone()
     }
 }
 
@@ -707,6 +716,12 @@ impl<F: UnixFile> Message<F> {
             .drain(..)
             .map(InflightFile::into_inner)
             .collect()
+    }
+
+    /// Duplicates each queued reference for a `MSG_PEEK` receive, leaving the
+    /// queued references and their `inflight` accounting in place.
+    fn peek_rights(&self) -> Vec<F> {
+        self.rights.iter().map(InflightFile::peek_dup).collect()
     }
 }
 
@@ -2407,7 +2422,10 @@ impl<F: UnixFile> UnixSocket<F> {
                     out_flags,
                     sender: front.sender.clone(),
                     ancillary: Ancillary {
-                        rights: Vec::new(),
+                        // Peeking duplicates the queued file references; the
+                        // queued message keeps the originals and their
+                        // in-flight accounting (Linux `unix_peek_fds`).
+                        rights: front.peek_rights(),
                         creds: front.creds,
                     },
                     freed_space: false,
@@ -2461,13 +2479,16 @@ impl<F: UnixFile> UnixSocket<F> {
         if peek {
             let mut copied = 0usize;
             let mut first_creds: Option<ucred> = None;
-            let mut first_had_rights = false;
+            let mut first_rights: Vec<F> = Vec::new();
             for (idx, msg) in st.recv_q.iter().enumerate() {
                 if idx == 0 {
                     first_creds = msg.creds;
-                    first_had_rights = msg.has_rights();
+                    // A peek duplicates the rights carried by the first
+                    // message; only that message can carry them (Linux
+                    // `unix_peek_fds`).
+                    first_rights = msg.peek_rights();
                 } else if msg.has_rights()
-                    || first_had_rights
+                    || !first_rights.is_empty()
                     || (passcred && !ucred_eq(first_creds, msg.creds))
                 {
                     break;
@@ -2487,7 +2508,7 @@ impl<F: UnixFile> UnixSocket<F> {
                 out_flags: 0,
                 sender: None,
                 ancillary: Ancillary {
-                    rights: Vec::new(),
+                    rights: first_rights,
                     creds: first_creds,
                 },
                 freed_space: false,
@@ -2704,6 +2725,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use anzu_abi::errno::EMFILE;
     use anzu_abi::uapi::{AF_INET, SOCK_RAW};
 
     use crate::cmsg::{CMSG_HDRLEN, encode_credentials, encode_rights};
@@ -3426,6 +3448,425 @@ mod tests {
         match recv_fds.get(p3.fds[0]).unwrap() {
             TestFile::Regular(t) => assert_eq!(t.id, 2),
             _ => panic!("expected tag 2"),
+        }
+    }
+
+    /// Returns the identity of a regular test file without holding a reference.
+    fn regular_file_ptr(file: &PeekFile) -> *const DropTag {
+        Arc::as_ptr(&file.0)
+    }
+
+    /// Reads the inflight count of a socket held through a weak handle.
+    fn socket_inflight<F: UnixFile>(weak: &Weak<UnixSocket<F>>) -> usize {
+        weak.upgrade()
+            .map(|sock| sock.inner.inflight.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// Regular-file type used only by the peek tests.
+    ///
+    /// A separate `UnixFile` type gives the in-flight garbage collector its
+    /// own bucket, so other tests using `TestFile` cannot trigger a collection
+    /// that drains the queues these tests are inspecting.
+    #[derive(Clone)]
+    struct PeekFile(Arc<DropTag>);
+
+    impl UnixFile for PeekFile {}
+
+    /// Socket-only file type used by the in-flight accounting peek test.
+    ///
+    /// The test observes exact reference counts on a queued socket, so it uses
+    /// its own type and garbage-collector bucket: no concurrently running test
+    /// can drop a socket of this type and drain the queue being inspected.
+    #[derive(Clone)]
+    enum QueuedSocketFile {
+        Socket(Arc<UnixSocket<QueuedSocketFile>>),
+    }
+
+    impl UnixFile for QueuedSocketFile {
+        fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>> {
+            match self {
+                Self::Socket(s) => Some(s),
+            }
+        }
+    }
+
+    #[test]
+    fn peek_duplicates_scm_rights_for_all_socket_types() {
+        let caller = CallerCreds::new(400, 1000, 1000);
+        for kind_flag in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (a, b, _) = UnixSocket::<PeekFile>::socketpair(AF_UNIX, kind_flag, 0).unwrap();
+
+            // Send one byte plus one file; only the queued message holds it.
+            let tag_weak = {
+                let tag = Arc::new(DropTag {
+                    id: 303,
+                    drops: Arc::clone(&drops),
+                });
+                let weak = Arc::downgrade(&tag);
+                let mut to_send = [Some(PeekFile(tag))];
+                a.sendmsg(
+                    b"x",
+                    &encode_rights(&[0]),
+                    0,
+                    None,
+                    &caller,
+                    |fd| to_send[fd as usize].take().ok_or(EBADF),
+                    None,
+                )
+                .unwrap();
+                weak
+            };
+            assert_eq!(tag_weak.strong_count(), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            let mut recv_fds = FdTable::<PeekFile>::default();
+            let mut buf = [0u8; 8];
+            let mut cbuf = [0u8; 64];
+
+            // First peek: a fresh descriptor with MSG_CMSG_CLOEXEC.
+            let p1 = b
+                .recvmsg(
+                    &mut buf,
+                    &mut cbuf,
+                    MSG_PEEK | MSG_CMSG_CLOEXEC,
+                    |f, c| recv_fds.insert(f, c),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(&buf[..p1.len], b"x");
+            assert_eq!(p1.flags & MSG_CTRUNC, 0);
+            let parsed1 = parse_control(&cbuf[..p1.control_len]).unwrap();
+            assert_eq!(parsed1.fds.len(), 1);
+            assert_eq!(recv_fds.cloexec(parsed1.fds[0]), Some(true));
+            // The queued reference is untouched: one queued plus one installed.
+            assert_eq!(tag_weak.strong_count(), 2);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            // Second peek without MSG_CMSG_CLOEXEC: a third, independent descriptor.
+            let p2 = b
+                .recvmsg(
+                    &mut buf,
+                    &mut cbuf,
+                    MSG_PEEK,
+                    |f, c| recv_fds.insert(f, c),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(&buf[..p2.len], b"x");
+            assert_eq!(p2.flags & MSG_CTRUNC, 0);
+            let parsed2 = parse_control(&cbuf[..p2.control_len]).unwrap();
+            assert_eq!(parsed2.fds.len(), 1);
+            assert_eq!(recv_fds.cloexec(parsed2.fds[0]), Some(false));
+            assert_eq!(tag_weak.strong_count(), 3);
+
+            // Consuming returns the same payload and moves the queued reference
+            // into the third descriptor.
+            let c = b
+                .recvmsg(&mut buf, &mut cbuf, 0, |f, c| recv_fds.insert(f, c), None)
+                .unwrap();
+            assert_eq!(&buf[..c.len], b"x");
+            assert_eq!(c.flags & MSG_CTRUNC, 0);
+            let parsedc = parse_control(&cbuf[..c.control_len]).unwrap();
+            assert_eq!(parsedc.fds.len(), 1);
+            assert_eq!(recv_fds.cloexec(parsedc.fds[0]), Some(false));
+            assert_eq!(tag_weak.strong_count(), 3);
+
+            let (fd1, fd2, fd3) = (parsed1.fds[0], parsed2.fds[0], parsedc.fds[0]);
+            assert!(fd1 != fd2 && fd1 != fd3 && fd2 != fd3);
+            // All three independently installed descriptors share the same file.
+            let ptr1 = regular_file_ptr(recv_fds.get(fd1).unwrap());
+            let ptr2 = regular_file_ptr(recv_fds.get(fd2).unwrap());
+            let ptr3 = regular_file_ptr(recv_fds.get(fd3).unwrap());
+            assert_eq!(ptr1, ptr2);
+            assert_eq!(ptr1, ptr3);
+
+            // Closing each descriptor independently releases its own reference.
+            assert!(recv_fds.remove(fd1).is_some());
+            assert_eq!(tag_weak.strong_count(), 2);
+            assert!(recv_fds.get(fd2).is_some());
+            assert_eq!(regular_file_ptr(recv_fds.get(fd3).unwrap()), ptr1);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert!(recv_fds.remove(fd2).is_some());
+            assert_eq!(tag_weak.strong_count(), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert!(recv_fds.remove(fd3).is_some());
+            assert_eq!(tag_weak.strong_count(), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+            // The receive queue drained and no references were left behind.
+            let err = b
+                .recvmsg(&mut buf, &mut cbuf, MSG_DONTWAIT, |_, _| Err(EBADF), None)
+                .unwrap_err();
+            assert_eq!(err, EAGAIN);
+            let st = b.inner.state.lock().unwrap();
+            assert!(st.recv_q.is_empty());
+            assert_eq!(st.recv_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn peek_rights_ctrunc_and_failed_install_keep_queued_references() {
+        let caller = CallerCreds::new(410, 1000, 1000);
+
+        // A short control buffer truncates the peeking copy only; the queued
+        // files stay in the receive queue for the later consume.
+        for kind_flag in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (a, b, _) = UnixSocket::<PeekFile>::socketpair(AF_UNIX, kind_flag, 0).unwrap();
+            let mut to_send = [
+                Some(PeekFile(Arc::new(DropTag {
+                    id: 1,
+                    drops: Arc::clone(&drops),
+                }))),
+                Some(PeekFile(Arc::new(DropTag {
+                    id: 2,
+                    drops: Arc::clone(&drops),
+                }))),
+            ];
+            a.sendmsg(
+                b"y",
+                &encode_rights(&[0, 1]),
+                0,
+                None,
+                &caller,
+                |fd| to_send[fd as usize].take().ok_or(EBADF),
+                None,
+            )
+            .unwrap();
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            let mut recv_fds = FdTable::<PeekFile>::default();
+            let mut buf = [0u8; 8];
+
+            // Room for no descriptor: MSG_CTRUNC, no cmsg, queued files stay.
+            let mut tiny = [0u8; CMSG_HDRLEN];
+            let r = b
+                .recvmsg(
+                    &mut buf,
+                    &mut tiny,
+                    MSG_PEEK,
+                    |f, c| recv_fds.insert(f, c),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(&buf[..r.len], b"y");
+            assert_ne!(r.flags & MSG_CTRUNC, 0);
+            assert_eq!(r.control_len, 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert!(recv_fds.iter().next().is_none());
+
+            // Room for exactly one descriptor: one installed, MSG_CTRUNC set.
+            let mut one = [0u8; CMSG_HDRLEN + 4];
+            let r = b
+                .recvmsg(
+                    &mut buf,
+                    &mut one,
+                    MSG_PEEK,
+                    |f, c| recv_fds.insert(f, c),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(&buf[..r.len], b"y");
+            assert_ne!(r.flags & MSG_CTRUNC, 0);
+            let parsed = parse_control(&one[..r.control_len]).unwrap();
+            assert_eq!(parsed.fds.len(), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            // Consuming still delivers both files; the truncated copies leaked
+            // nothing and the original queue is intact.
+            let mut cbuf = [0u8; 128];
+            let r = b
+                .recvmsg(&mut buf, &mut cbuf, 0, |f, c| recv_fds.insert(f, c), None)
+                .unwrap();
+            assert_eq!(&buf[..r.len], b"y");
+            assert_eq!(r.flags & MSG_CTRUNC, 0);
+            let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+            assert_eq!(parsed.fds.len(), 2);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            let mut installed: Vec<i32> = recv_fds.iter().map(|(fd, _)| fd).collect();
+            installed.sort_unstable();
+            for fd in installed {
+                assert!(recv_fds.remove(fd).is_some());
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 2);
+            let err = b
+                .recvmsg(&mut buf, &mut cbuf, MSG_DONTWAIT, |_, _| Err(EBADF), None)
+                .unwrap_err();
+            assert_eq!(err, EAGAIN);
+            let st = b.inner.state.lock().unwrap();
+            assert!(st.recv_q.is_empty());
+            assert_eq!(st.recv_bytes, 0);
+        }
+
+        // A failed installation marks the control data truncated, installs
+        // nothing for that file, and leaves the queued references untouched.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (a, b, _) = UnixSocket::<PeekFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        let mut to_send = [
+            Some(PeekFile(Arc::new(DropTag {
+                id: 10,
+                drops: Arc::clone(&drops),
+            }))),
+            Some(PeekFile(Arc::new(DropTag {
+                id: 20,
+                drops: Arc::clone(&drops),
+            }))),
+        ];
+        a.sendmsg(
+            b"z",
+            &encode_rights(&[0, 1]),
+            0,
+            None,
+            &caller,
+            |fd| to_send[fd as usize].take().ok_or(EBADF),
+            None,
+        )
+        .unwrap();
+
+        let mut recv_fds = FdTable::<PeekFile>::default();
+        let mut buf = [0u8; 8];
+        let mut cbuf = [0u8; 128];
+
+        // Failure on the first descriptor: no cmsg, MSG_CTRUNC, queue intact.
+        let r = b
+            .recvmsg(&mut buf, &mut cbuf, MSG_PEEK, |_, _| Err(EMFILE), None)
+            .unwrap();
+        assert_eq!(&buf[..r.len], b"z");
+        assert_ne!(r.flags & MSG_CTRUNC, 0);
+        assert_eq!(r.control_len, 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Failure partway: the first descriptor is installed, the rest are
+        // dropped, and MSG_CTRUNC is set.
+        let mut calls = 0;
+        let r = b
+            .recvmsg(
+                &mut buf,
+                &mut cbuf,
+                MSG_PEEK,
+                |file, cloexec| {
+                    calls += 1;
+                    if calls == 1 {
+                        recv_fds.insert(file, cloexec)
+                    } else {
+                        Err(EMFILE)
+                    }
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(&buf[..r.len], b"z");
+        assert_ne!(r.flags & MSG_CTRUNC, 0);
+        let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+        assert_eq!(parsed.fds.len(), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // The earlier failed peeks did not disturb the queued files.
+        let r = b
+            .recvmsg(&mut buf, &mut cbuf, 0, |f, c| recv_fds.insert(f, c), None)
+            .unwrap();
+        assert_eq!(&buf[..r.len], b"z");
+        assert_eq!(r.flags & MSG_CTRUNC, 0);
+        let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+        assert_eq!(parsed.fds.len(), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let mut installed: Vec<i32> = recv_fds.iter().map(|(fd, _)| fd).collect();
+        installed.sort_unstable();
+        for fd in installed {
+            assert!(recv_fds.remove(fd).is_some());
+        }
+        // Both files drop: no reference from a failed peek leaked.
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        let err = b
+            .recvmsg(&mut buf, &mut cbuf, MSG_DONTWAIT, |_, _| Err(EBADF), None)
+            .unwrap_err();
+        assert_eq!(err, EAGAIN);
+        let st = b.inner.state.lock().unwrap();
+        assert!(st.recv_q.is_empty());
+        assert_eq!(st.recv_bytes, 0);
+    }
+
+    #[test]
+    fn peek_rights_keep_queued_inflight_accounting_for_sent_sockets() {
+        let caller = CallerCreds::new(420, 1000, 1000);
+        for kind_flag in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+            let (a, b, _) =
+                UnixSocket::<QueuedSocketFile>::socketpair(AF_UNIX, kind_flag, 0).unwrap();
+            let (child, child_peer, _) =
+                UnixSocket::<QueuedSocketFile>::socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+            let weak = Arc::downgrade(&child);
+
+            let mut to_send = [Some(QueuedSocketFile::Socket(Arc::clone(&child)))];
+            a.sendmsg(
+                b"x",
+                &encode_rights(&[0]),
+                0,
+                None,
+                &caller,
+                |fd| to_send[fd as usize].take().ok_or(EBADF),
+                None,
+            )
+            .unwrap();
+            // Drop the sender's handle: only the queued SCM_RIGHTS reference
+            // remains, and it counts as inflight.
+            drop(child);
+            assert_eq!(weak.strong_count(), 1);
+            assert_eq!(socket_inflight(&weak), 1);
+
+            let mut recv_fds = FdTable::<QueuedSocketFile>::default();
+            let mut buf = [0u8; 8];
+            let mut cbuf = [0u8; 64];
+
+            // Each peek adds a new file reference but must leave the queued
+            // reference and its inflight count in place.
+            for _ in 0..2 {
+                let r = b
+                    .recvmsg(
+                        &mut buf,
+                        &mut cbuf,
+                        MSG_PEEK,
+                        |f, c| recv_fds.insert(f, c),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(&buf[..r.len], b"x");
+                let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+                assert_eq!(parsed.fds.len(), 1);
+                assert_eq!(socket_inflight(&weak), 1);
+            }
+            assert_eq!(weak.strong_count(), 3);
+
+            // Consuming detaches the queued reference and its inflight count;
+            // the three installed descriptors still hold the socket.
+            let r = b
+                .recvmsg(&mut buf, &mut cbuf, 0, |f, c| recv_fds.insert(f, c), None)
+                .unwrap();
+            assert_eq!(&buf[..r.len], b"x");
+            let parsed = parse_control(&cbuf[..r.control_len]).unwrap();
+            assert_eq!(parsed.fds.len(), 1);
+            assert_eq!(socket_inflight(&weak), 0);
+            assert_eq!(weak.strong_count(), 3);
+
+            // Closing each installed descriptor releases its own reference.
+            let mut installed: Vec<i32> = recv_fds.iter().map(|(fd, _)| fd).collect();
+            installed.sort_unstable();
+            assert_eq!(installed.len(), 3);
+            recv_fds.remove(installed[0]).unwrap();
+            assert_eq!(weak.strong_count(), 2);
+            recv_fds.remove(installed[1]).unwrap();
+            assert_eq!(weak.strong_count(), 1);
+            recv_fds.remove(installed[2]).unwrap();
+            assert_eq!(weak.strong_count(), 0);
+            assert!(weak.upgrade().is_none());
+
+            drop(child_peer);
+            let st = b.inner.state.lock().unwrap();
+            assert!(st.recv_q.is_empty());
+            assert_eq!(st.recv_bytes, 0);
         }
     }
 
