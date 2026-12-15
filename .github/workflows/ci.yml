@@ -109,6 +109,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
       - run: cargo test -p anzu-interp --test exclusives
+      # Interpreted CNTVCT_EL0/CNTFRQ_EL0 reads agree with native ones.
+      - run: "cargo test -p anzu-runtime --lib interp::"
 
   guest:
     needs: [changes, rust, interp-arm64]

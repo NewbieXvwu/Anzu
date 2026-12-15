@@ -3734,3 +3734,6 @@ d5031021 wfit x1
 6e46eed4 bfmmla v20.4s, v22.8h, v6.8h
 6e4aee65 bfmmla v5.4s, v19.8h, v10.8h
 6e5eed75 bfmmla v21.4s, v11.8h, v30.8h
+# [ECV]
+d53be0c0 mrs x0, cntvctss_el0
+d53be0c9 mrs x9, cntvctss_el0
