@@ -175,6 +175,26 @@ KosmicKrisp needs Metal 4 and runs only on the owner's Mac. On Linux CI,
 gfxstream's host builds against lavapipe, so the runtime's DRM layer and
 rutabaga can be tested host-neutrally.
 
+### Host gfxstream build (macOS)
+
+The `gfx/` directory builds the pinned upstream `gfxstream` host renderer
+(`libgfxstream_backend.dylib`, Vulkan decoder only, no host GLES) against
+pinned `aemu` and `MoltenVK` releases for arm64 macOS without vendoring any
+upstream source into this repository:
+
+- `gfx/sources.json` pins the `gfxstream` and `aemu` Git revisions and the
+  `MoltenVK` release archive and SHA-256; `gfx/patches/gfxstream.patch` carries
+  the minimal macOS/MoltenVK Meson adjustments.
+- `gfx/fetch.py` fetches and verifies the pinned inputs into `work/gfx-src`.
+- `gfx/build.sh` builds `aemu`, `libgfxstream_backend.dylib`, and the headless
+  smoke test `gfx/smoke/smoke.c` (which loads the dylib via `dlopen`,
+  initialises `stream_renderer_init` in `gfxstream_guest_angle` mode, checks
+  the Vulkan capset and context lifecycle, and prints the MoltenVK physical
+  device).
+- `.github/workflows/gfx.yml` runs the build and smoke test on macOS CI and
+  uploads `libgfxstream_backend.dylib`, `libMoltenVK.dylib`, headers, and
+  Apache-2.0 licence notices as the `gfxstream-macos-arm64` artifact.
+
 ## Direct GPU driver (later)
 
 Load Mesa's KosmicKrisp in the guest as Android's own Vulkan driver, built as

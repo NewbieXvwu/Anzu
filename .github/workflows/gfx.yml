@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds the pinned gfxstream host renderer (Vulkan decoder only) for arm64
+# macOS against MoltenVK, runs the headless smoke test, and uploads
+# libgfxstream_backend.dylib (with headers, MoltenVK, and Apache-2.0 notices)
+# as an artifact for #201.
+name: gfx
+
+on:
+  push:
+    branches: [main]
+    paths: ['gfx/**', '.github/workflows/gfx.yml']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ['gfx/**', '.github/workflows/gfx.yml']
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: macOS runner
+        type: choice
+        options: [auto, macos-26, macos-15]
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gfx-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.pick.outputs.mac }}
+      self_hosted: ${{ steps.pick.outputs.self_hosted }}
+    steps:
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          RUNNER: ${{ vars.ANZU_MAC_RUNNER }}
+          DISPATCH: ${{ inputs.macos }}
+        run: |
+          own='["self-hosted","macOS","ARM64","anzu-mac"]'
+          self_hosted=true
+          if [ "$RUNNER" = github ]; then
+            own='"macos-26"'
+            self_hosted=false
+          fi
+          case "$EVENT" in
+            workflow_dispatch)
+              if [ "$DISPATCH" = auto ] || [ -z "$DISPATCH" ]; then
+                echo "mac=$own" >> "$GITHUB_OUTPUT"
+                echo "self_hosted=$self_hosted" >> "$GITHUB_OUTPUT"
+              else
+                echo "mac=\"$DISPATCH\"" >> "$GITHUB_OUTPUT"
+                echo "self_hosted=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            push)
+              echo "mac=$own" >> "$GITHUB_OUTPUT"
+              echo "self_hosted=$self_hosted" >> "$GITHUB_OUTPUT"
+              ;;
+            pull_request)
+              if [ "$DRAFT" = true ]; then
+                echo "mac=" >> "$GITHUB_OUTPUT"
+                echo "self_hosted=false" >> "$GITHUB_OUTPUT"
+              elif [ "$SAME_REPO" = true ]; then
+                echo "mac=$own" >> "$GITHUB_OUTPUT"
+                echo "self_hosted=$self_hosted" >> "$GITHUB_OUTPUT"
+              else
+                echo 'mac="macos-26"' >> "$GITHUB_OUTPUT"
+                echo "self_hosted=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+          esac
+
+  sources:
+    # Verify pinned fetch, MoltenVK SHA-256, patch application, shell syntax,
+    # and smoke.c compilation on Linux before queuing a Mac runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: work/gfx-downloads
+          key: gfx-downloads-${{ hashFiles('gfx/sources.json') }}
+          enableCrossOsArchive: true
+      - name: Check scripts
+        run: |
+          python3 -m py_compile gfx/fetch.py
+          bash -n gfx/build.sh
+      - name: Fetch pinned sources and verify patches
+        run: python3 gfx/fetch.py --out work/gfx-src --download-cache work/gfx-downloads
+      - name: Check smoke.c compiles cleanly
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 \
+            -Iwork/gfx-src/gfxstream/host/include \
+            -Iwork/gfx-src/moltenvk/MoltenVK/MoltenVK/include \
+            gfx/smoke/smoke.c -ldl -o work/gfx-smoke-linux
+
+  macos:
+    needs: [select, sources]
+    if: needs.select.outputs.mac != ''
+    runs-on: ${{ fromJSON(needs.select.outputs.mac) }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure cache paths
+        id: paths
+        env:
+          SELF_HOSTED: ${{ needs.select.outputs.self_hosted }}
+        run: |
+          if [ "$SELF_HOSTED" = true ]; then
+            cache_root="${ANZU_CACHE_DIR:-$HOME/anzu-cache}"
+            mkdir -p "$cache_root"
+            echo "src_dir=$cache_root/gfx-src-${RUNNER_NAME}" >> "$GITHUB_OUTPUT"
+            echo "dl_cache=$cache_root/gfx-downloads" >> "$GITHUB_OUTPUT"
+            echo "build_dir=$cache_root/gfx-build-${RUNNER_NAME}" >> "$GITHUB_OUTPUT"
+            touch "$cache_root/gfx-downloads" "$cache_root/gfx-build-${RUNNER_NAME}" 2>/dev/null || true
+          else
+            echo "src_dir=$GITHUB_WORKSPACE/work/gfx-src" >> "$GITHUB_OUTPUT"
+            echo "dl_cache=$GITHUB_WORKSPACE/work/gfx-downloads" >> "$GITHUB_OUTPUT"
+            echo "build_dir=$GITHUB_WORKSPACE/build/gfx" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore downloads cache (GitHub runner)
+        if: needs.select.outputs.self_hosted != 'true'
+        uses: actions/cache@v4
+        with:
+          path: work/gfx-downloads
+          key: gfx-downloads-${{ hashFiles('gfx/sources.json') }}
+          enableCrossOsArchive: true
+      - name: Restore ccache (GitHub runner)
+        if: needs.select.outputs.self_hosted != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-gfx-${{ runner.os }}-${{ github.sha }}
+          restore-keys: ccache-gfx-${{ runner.os }}-
+      - name: Ensure build tools
+        run: |
+          for tool in cmake meson ninja pkg-config ccache; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+      - name: Build gfxstream host renderer and smoke test
+        env:
+          GFX_SRC_DIR: ${{ steps.paths.outputs.src_dir }}
+          GFX_DOWNLOAD_CACHE: ${{ steps.paths.outputs.dl_cache }}
+          GFX_BUILD_DIR: ${{ steps.paths.outputs.build_dir }}
+          CCACHE_MAXSIZE: 2G
+        run: |
+          gfx/build.sh
+          ccache --show-stats || true
+      - name: Save ccache (GitHub runner)
+        if: always() && needs.select.outputs.self_hosted != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-gfx-${{ runner.os }}-${{ github.sha }}
+      - name: Run headless smoke test
+        env:
+          GFX_BUILD_DIR: ${{ steps.paths.outputs.build_dir }}
+        run: |
+          "$GFX_BUILD_DIR/gfx-smoke" \
+            "$GFX_BUILD_DIR/prefix/lib/libgfxstream_backend.dylib" \
+            "$GFX_BUILD_DIR/prefix/lib/libMoltenVK.dylib"
+      - name: Stage artifact
+        env:
+          GFX_BUILD_DIR: ${{ steps.paths.outputs.build_dir }}
+        run: |
+          rm -rf build/gfx-artifact
+          mkdir -p build/gfx-artifact/lib build/gfx-artifact/include build/gfx-artifact/share
+          cp -p "$GFX_BUILD_DIR/prefix/lib/libgfxstream_backend.dylib" build/gfx-artifact/lib/
+          cp -p "$GFX_BUILD_DIR/prefix/lib/libMoltenVK.dylib" build/gfx-artifact/lib/
+          cp -p "$GFX_BUILD_DIR/prefix/lib/MoltenVK_icd.json" build/gfx-artifact/lib/
+          cp -R "$GFX_BUILD_DIR/prefix/include/gfxstream" build/gfx-artifact/include/
+          cp -R "$GFX_BUILD_DIR/prefix/share/licenses" build/gfx-artifact/share/
+          ls -lh build/gfx-artifact/lib/
+      - name: Upload libgfxstream_backend.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfxstream-macos-arm64
+          path: build/gfx-artifact/
+          if-no-files-found: error

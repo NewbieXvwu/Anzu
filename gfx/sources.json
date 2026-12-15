@@ -1,0 +1,23 @@
+{
+  "comment": "Pinned upstream sources for the arm64 macOS gfxstream host renderer built against MoltenVK. Fetched by gfx/fetch.py; never vendored into this repository.",
+  "git": {
+    "gfxstream": {
+      "url": "https://android.googlesource.com/platform/hardware/google/gfxstream",
+      "revision": "d047a57228332d995d36600792fa9ccc26cf8ae6",
+      "license": "Apache-2.0",
+      "patch": "gfxstream.patch"
+    },
+    "aemu": {
+      "url": "https://android.googlesource.com/platform/hardware/google/aemu",
+      "revision": "3c1ced8a369417db591eb7cd083af5bb2c317975",
+      "license": "Apache-2.0"
+    }
+  },
+  "moltenvk": {
+    "tag": "v1.4.2",
+    "revision": "db66022459ffb663aa2b50f6b018bc2e124f5edf",
+    "url": "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar",
+    "sha256": "f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e",
+    "license": "Apache-2.0"
+  }
+}

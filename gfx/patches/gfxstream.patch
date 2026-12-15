@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Patches against upstream platform/hardware/google/gfxstream (Apache-2.0) for
+# building libgfxstream_backend.dylib on arm64 macOS against MoltenVK.
+#
+# The Darwin Meson language/header setup, host/backend/placeholder.cpp,
+# gl-host-common objc_args, and VK_EXT_METAL_SURFACE_EXTENSION_NAME hunks are
+# borrowed from NewbieXvwu/virtualandroid-ios (commit
+# 64e986881a77189fc5915bbcaa08d23bf77a8370, gfx/patches/gfxstream.patch,
+# Apache-2.0).
+
+diff --git a/host/GfxStreamAgents.cpp b/host/GfxStreamAgents.cpp
+index 2aaadc3..f5daeb9 100644
+--- a/host/GfxStreamAgents.cpp
++++ b/host/GfxStreamAgents.cpp
+@@ -484,7 +484,6 @@ static const QAndroidVmOperations sQAndroidVmOperations =
+ namespace android {
+ namespace emulation {
+ 
+-#ifndef GFXSTREAM_MESON_BUILD
+ const QAndroidVmOperations*
+ GfxStreamGraphicsAgentFactory::android_get_QAndroidVmOperations() const {
+     return &sQAndroidVmOperations;
+@@ -500,7 +499,6 @@ GfxStreamGraphicsAgentFactory::android_get_QAndroidEmulatorWindowAgent()
+         const {
+     return &sQAndroidEmulatorWindowAgent;
+ }
+-#endif
+ 
+ }  // namespace emulation
+ }  // namespace android
+diff --git a/host/GfxStreamAgents.h b/host/GfxStreamAgents.h
+index ddeca5a..47f26b0 100644
+--- a/host/GfxStreamAgents.h
++++ b/host/GfxStreamAgents.h
+@@ -24,7 +24,6 @@ namespace emulation {
+ //
+ // Most of the agents are not defined, add your agents here if you need
+ // access to additional agents.
+-#ifndef GFXSTREAM_MESON_BUILD
+ class GfxStreamGraphicsAgentFactory : public GraphicsAgentFactory {
+ public:
+     const QAndroidVmOperations* android_get_QAndroidVmOperations()
+@@ -36,7 +35,6 @@ public:
+     const QAndroidEmulatorWindowAgent*
+     android_get_QAndroidEmulatorWindowAgent() const override;
+ };
+-#endif
+ 
+ }  // namespace emulation
+ }  // namespace android
+diff --git a/host/backend/meson.build b/host/backend/meson.build
+index b47d2ed..1dc720c 100644
+--- a/host/backend/meson.build
++++ b/host/backend/meson.build
+@@ -4,6 +4,7 @@
+ inc_host_backend = include_directories('include')
+ 
+ files_lib_host_backend = files(
++  'placeholder.cpp',
+ )
+ 
+ lib_host_backend = static_library(
+diff --git a/host/backend/placeholder.cpp b/host/backend/placeholder.cpp
+new file mode 100644
+index 0000000..a31317b
+--- /dev/null
++++ b/host/backend/placeholder.cpp
+@@ -0,0 +1,2 @@
++// Placeholder: Apple ar(1) refuses to create empty archives.
++namespace gfxstream { int host_backend_placeholder = 0; }
+diff --git a/host/gl/gl-host-common/meson.build b/host/gl/gl-host-common/meson.build
+index d102831..04dc53c 100644
+--- a/host/gl/gl-host-common/meson.build
++++ b/host/gl/gl-host-common/meson.build
+@@ -46,6 +46,7 @@ lib_gl_host_common = static_library(
+   'gl_host_common',
+   files_lib_gl_host_common,
+   cpp_args: gfxstream_host_args,
++  objc_args: gfxstream_host_args,
+   include_directories: [inc_gfxstream_include, inc_include, inc_gl_host_common, inc_host_features],
+   dependencies: [aemu_base_dep, aemu_common_dep, aemu_snapshot_dep],
+   link_with: [lib_host_features]
+diff --git a/host/meson.build b/host/meson.build
+index 362af0a..96b7b8f 100644
+--- a/host/meson.build
++++ b/host/meson.build
+@@ -260,14 +260,26 @@ deps_gfxstream_backend = [
+   aemu_snapshot_dep,
+ ]
+ 
+-link_args_gfxstream_backend = ''
++link_args_gfxstream_backend = []
+ 
+ if host_machine.system() == 'linux'
+   deps_gfxstream_backend += [
+     dl_dep,
+     thread_dep,
+   ]
+-  link_args_gfxstream_backend = '-Wl,-lpthread,-lrt'
++  link_args_gfxstream_backend = ['-Wl,-lpthread,-lrt']
++elif host_machine.system() == 'darwin'
++  link_args_gfxstream_backend = [
++    '-framework', 'Foundation',
++    '-framework', 'CoreFoundation',
++    '-framework', 'AppKit',
++    '-framework', 'Cocoa',
++    '-framework', 'CoreGraphics',
++    '-framework', 'IOKit',
++    '-framework', 'IOSurface',
++    '-framework', 'QuartzCore',
++    '-framework', 'OpenGL',
++  ]
+ endif
+ 
+ if host_machine.system() == 'qnx'
+@@ -282,6 +294,7 @@ gfxstream_backend = library(
+   'gfxstream_backend',
+   files_lib_gfxstream_backend,
+   cpp_args: gfxstream_host_args + gfxstream_backend_cpp_args,
++  objcpp_args: gfxstream_host_args + gfxstream_backend_cpp_args,
+   include_directories: [inc_gfxstream_backend, inc_glm],
+   gnu_symbol_visibility: 'default',
+   dependencies: deps_gfxstream_backend,
+diff --git a/host/virtio-gpu-gfxstream-renderer.cpp b/host/virtio-gpu-gfxstream-renderer.cpp
+index ac938c2..fcedfc6 100644
+--- a/host/virtio-gpu-gfxstream-renderer.cpp
++++ b/host/virtio-gpu-gfxstream-renderer.cpp
+@@ -584,9 +584,7 @@ static int stream_renderer_opengles_init(uint32_t display_width, uint32_t displa
+ 
+     EmuglConfig config;
+     // Make all the console agents available.
+-#ifndef GFXSTREAM_MESON_BUILD
+     android::emulation::injectGraphicsAgents(android::emulation::GfxStreamGraphicsAgentFactory());
+-#endif
+ 
+     emuglConfig_init(&config, true /* gpu enabled */, "auto",
+                      enable_egl2egl ? "swiftshader_indirect" : "host", 64, /* bitness */
+diff --git a/host/vulkan/VkCommonOperations.cpp b/host/vulkan/VkCommonOperations.cpp
+index 5f8abc0..1f50451 100644
+--- a/host/vulkan/VkCommonOperations.cpp
++++ b/host/vulkan/VkCommonOperations.cpp
+@@ -836,7 +836,7 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+ 
+ #if defined(__APPLE__)
+     std::vector<const char*> moltenVkInstanceExtNames = {
+-        VK_MVK_MACOS_SURFACE_EXTENSION_NAME,
++        VK_EXT_METAL_SURFACE_EXTENSION_NAME,
+         VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
+     };
+     std::vector<const char*> moltenVkDeviceExtNames = {
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index f79a06d..049f445 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -8193,7 +8193,7 @@ class VkDecoderGlobalState::Impl {
+ 
+ #if defined(__APPLE__)
+         if (m_vkEmulation->supportsMoltenVk()) {
+-            res.push_back(VK_MVK_MACOS_SURFACE_EXTENSION_NAME);
++            res.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
+             res.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+         }
+ #endif
+diff --git a/meson.build b/meson.build
+index 3ea2e7a..ec204dc 100644
+--- a/meson.build
++++ b/meson.build
+@@ -8,6 +8,16 @@ project('gfxstream', 'cpp', 'c',
+                             'b_ndebug=if-release'])
+ 
+ cc = meson.get_compiler('cpp')
++
++if host_machine.system() == 'darwin'
++  add_languages('objc', 'objcpp', native: false)
++  # No system EGL/GLES headers on Apple platforms: use the bundled Khronos ones.
++  add_project_arguments('-I' + meson.project_source_root() / 'common/opengl/include',
++                        language: ['c', 'cpp', 'objc', 'objcpp'])
++  # MoltenVK on macOS: VK_EXT_metal_surface / VK_EXT_metal_objects.
++  add_project_arguments('-DVK_USE_PLATFORM_METAL_EXT',
++                        language: ['c', 'cpp', 'objc', 'objcpp'])
++endif
+ prog_python = import('python').find_installation('python3')
+ 
+ #================#
