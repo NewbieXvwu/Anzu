@@ -20,8 +20,8 @@
 //!    is recorded in a per-`F` inflight table; dequeuing or dropping the message
 //!    decrements `inflight`.
 //! 3. [`collect_garbage`] implements Linux's mark-and-sweep reachability rule:
-//!    any inflight socket with `Arc::strong_count > inflight` has at least one
-//!    handle outside receive queues and is a root; BFS marks all sockets reachable
+//!    handles outside the candidate queues (including rights queued on
+//!    ordinary sockets) are roots. BFS marks all sockets reachable
 //!    from roots through `recv_q`s; any remaining unmarked inflight socket is part
 //!    of an unreachable cycle, so its `recv_q` is drained outside locks, breaking
 //!    the `Arc` cycle and dropping all cyclic sockets and carried files.
@@ -425,48 +425,45 @@ pub fn collect_garbage<F: UnixFile>() -> usize {
             .collect()
     };
 
-    // Inspect each tracked socket's strong count WITHOUT holding an extra upgrade Arc
-    // while reading strong_count. A socket is an external root if Weak::strong_count
-    // exceeds its inflight count (at least one handle is held outside any recv_q).
-    let mut all_live: HashMap<PollableId, Arc<UnixSocket<F>>> = HashMap::new();
-    let mut reachable: HashSet<PollableId> = HashSet::new();
-    let mut queue: VecDeque<PollableId> = VecDeque::new();
-
-    for (id, weak) in &tracked {
-        let total_strong = weak.strong_count();
-        if total_strong == 0 {
-            continue;
-        }
-        if let Some(arc) = weak.upgrade() {
-            // Note: `arc` adds +1 to strong_count, so compare `total_strong`
-            // (measured before upgrade) against `inflight`.
-            let inflight = arc.inner.inflight.load(Ordering::SeqCst);
-            if total_strong > inflight {
-                reachable.insert(*id);
-                queue.push_back(*id);
+    // Only references from candidate queues can be subtracted. A queue
+    // owner that has never itself travelled as a right is absent from
+    // tracked, so its outgoing rights must count as external roots.
+    let all_live: HashMap<_, _> = tracked
+        .into_iter()
+        .filter_map(|(id, weak)| weak.upgrade().map(|socket| (id, socket)))
+        .collect();
+    let mut incoming = HashMap::<PollableId, usize>::new();
+    let mut edges = HashMap::<PollableId, Vec<PollableId>>::new();
+    for (&id, sock) in &all_live {
+        let st = sock.inner.state.lock().unwrap();
+        for right in st.recv_q.iter().flat_map(|msg| &msg.rights) {
+            if let Some(child) = right.as_unix_socket() {
+                let target = child.inner.id;
+                *incoming.entry(target).or_default() += 1;
+                edges.entry(id).or_default().push(target);
             }
-            all_live.insert(*id, arc);
         }
     }
 
-    // Also inspect any tracked socket whose peer is externally alive and could
-    // not be drained? No: a peer can only send to a socket, never receive from
-    // its recv_q. Only handles to the socket itself (or sockets whose recv_q
-    // contains a handle to it) can ever dequeue its messages.
-    // BFS from all external roots through queued SCM_RIGHTS sockets.
+    let mut reachable = HashSet::new();
+    let mut queue = VecDeque::new();
+    for (&id, sock) in &all_live {
+        // Discount exactly one temporary handle held by all_live.
+        // A right dequeued since the snapshot is no longer internal.
+        let internal = incoming
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .min(sock.inner.inflight.load(Ordering::SeqCst));
+        if Arc::strong_count(sock) > 1 + internal {
+            reachable.insert(id);
+            queue.push_back(id);
+        }
+    }
     while let Some(id) = queue.pop_front() {
-        let Some(sock) = all_live.get(&id) else {
-            continue;
-        };
-        let st = sock.inner.state.lock().unwrap();
-        for msg in &st.recv_q {
-            for inf in &msg.rights {
-                if let Some(child) = inf.as_unix_socket() {
-                    let cid = child.inner.id;
-                    if reachable.insert(cid) {
-                        queue.push_back(cid);
-                    }
-                }
+        for &child in edges.get(&id).into_iter().flatten() {
+            if reachable.insert(child) {
+                queue.push_back(child);
             }
         }
     }
