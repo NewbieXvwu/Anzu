@@ -415,7 +415,7 @@ impl Profile {
                     .difference(Features::NEVER_ADVERTISED)
             }
         };
-        Ok(effective)
+        Ok(effective.normalize_dependencies())
     }
 }
 

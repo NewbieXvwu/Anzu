@@ -140,6 +140,44 @@ impl Features {
     pub fn insert(&mut self, other: Self) {
         self.0 |= other.0;
     }
+
+    /// Feature dependencies enforced by shared AArch64 ID-register fields:
+    /// `(dependent, prerequisite)`. Each dependent is encoded as a higher value
+    /// in its prerequisite's ID-register nibble (e.g. `ID_AA64ISAR0_EL1.AES` = 2
+    /// for `FEAT_PMULL`), so it cannot be advertised without its prerequisite.
+    const DEPENDENCIES: &[(Self, Self)] = &[
+        (Self::FEAT_FPHP, Self::FP),
+        (Self::FEAT_ASIMDHP, Self::ASIMD),
+        (Self::FEAT_PMULL, Self::FEAT_AES),
+        (Self::FEAT_SHA512, Self::FEAT_SHA256),
+        (Self::FEAT_FLAGM2, Self::FEAT_FLAGM),
+        (Self::FEAT_DPB2, Self::FEAT_DPB),
+        (Self::FEAT_LRCPC2, Self::FEAT_LRCPC),
+        (Self::FEAT_EBF16, Self::FEAT_BF16),
+    ];
+
+    /// Drops any dependent feature whose prerequisite is absent, iterating to a
+    /// fixed point so `features()`, ID registers, `AT_HWCAP*`, and `/proc/cpuinfo`
+    /// always agree.
+    #[must_use]
+    pub const fn normalize_dependencies(self) -> Self {
+        let mut cur = self;
+        loop {
+            let mut next = cur;
+            let mut i = 0;
+            while i < Self::DEPENDENCIES.len() {
+                let (dep, req) = Self::DEPENDENCIES[i];
+                if next.contains(dep) && !next.contains(req) {
+                    next = next.difference(dep);
+                }
+                i += 1;
+            }
+            if next.0 == cur.0 {
+                return cur;
+            }
+            cur = next;
+        }
+    }
 }
 
 /// One-to-one mapping between [`anzu_interp::Features`] flags and their
@@ -455,7 +493,9 @@ impl CpuModel {
     /// (always stripping [`Features::NEVER_ADVERTISED`]).
     #[must_use]
     pub(crate) fn from_features(host: HostCpu, effective: Features) -> Self {
-        let effective = effective.difference(Features::NEVER_ADVERTISED);
+        let effective = effective
+            .difference(Features::NEVER_ADVERTISED)
+            .normalize_dependencies();
         let cpus = host.cpus.max(1);
         let regs = build_sysregs(
             effective,
@@ -687,10 +727,12 @@ const fn build_sysregs(
         0
     };
     let sb: u64 = if f.contains(Features::FEAT_SB) { 1 } else { 0 };
-    let bf16: u64 = if f.contains(Features::FEAT_EBF16) {
-        2
-    } else if f.contains(Features::FEAT_BF16) {
-        1
+    let bf16: u64 = if f.contains(Features::FEAT_BF16) {
+        if f.contains(Features::FEAT_EBF16) {
+            2
+        } else {
+            1
+        }
     } else {
         0
     };
@@ -1522,5 +1564,224 @@ mod tests {
         let mut pcdphint = *model.regs();
         pcdphint.id_aa64isar2_el1 = 1 << 44;
         assert_eq!(derive_hwcaps(&pcdphint).1 & HWCAP2_HBC, 0);
+    }
+
+    #[test]
+    fn audit_profile() {
+        let p = crate::profile::Profile::parse("default -aes").unwrap();
+        let m = CpuModel::from_host_with_profile(host_m1_vm(), &p).unwrap();
+        assert_eq!(
+            m.features().contains(Features::FEAT_PMULL),
+            m.hwcap() & HWCAP_PMULL != 0
+        );
+    }
+
+    #[test]
+    fn removing_prerequisite_clears_dependent_across_features_id_auxv_and_cpuinfo() {
+        fn has_cpuinfo_tok(model: &CpuModel, tok: &str) -> bool {
+            model
+                .cpuinfo()
+                .lines()
+                .find_map(|l| l.strip_prefix("Features\t: "))
+                .unwrap()
+                .split_whitespace()
+                .any(|t| t == tok)
+        }
+
+        struct Case {
+            host: HostCpu,
+            drop_req_spec: &'static str,
+            drop_dep_spec: &'static str,
+            add_dep_only_spec: &'static str,
+            add_both_spec: &'static str,
+            req: Features,
+            dep: Features,
+            id_field: fn(&SysRegs) -> u64,
+            req_hwcap: (u64, u64),
+            dep_hwcap: (u64, u64),
+            req_tok: &'static str,
+            dep_tok: &'static str,
+        }
+
+        let cases = [
+            Case {
+                host: host_m1_vm(),
+                drop_req_spec: "default -aes",
+                drop_dep_spec: "default -pmull",
+                add_dep_only_spec: "conservative +pmull",
+                add_both_spec: "conservative +aes +pmull",
+                req: Features::FEAT_AES,
+                dep: Features::FEAT_PMULL,
+                id_field: |r| ufield(r.id_aa64isar0_el1, 4),
+                req_hwcap: (HWCAP_AES, 0),
+                dep_hwcap: (HWCAP_PMULL, 0),
+                req_tok: "aes",
+                dep_tok: "pmull",
+            },
+            Case {
+                host: host_m1_vm(),
+                drop_req_spec: "default -sha256",
+                drop_dep_spec: "default -sha512",
+                add_dep_only_spec: "conservative +sha512",
+                add_both_spec: "conservative +sha256 +sha512",
+                req: Features::FEAT_SHA256,
+                dep: Features::FEAT_SHA512,
+                id_field: |r| ufield(r.id_aa64isar0_el1, 12),
+                req_hwcap: (HWCAP_SHA2, 0),
+                dep_hwcap: (HWCAP_SHA512, 0),
+                req_tok: "sha2",
+                dep_tok: "sha512",
+            },
+            Case {
+                host: host_m1_vm(),
+                drop_req_spec: "default -lrcpc",
+                drop_dep_spec: "default -lrcpc2",
+                add_dep_only_spec: "conservative +lrcpc2",
+                add_both_spec: "conservative +lrcpc +lrcpc2",
+                req: Features::FEAT_LRCPC,
+                dep: Features::FEAT_LRCPC2,
+                id_field: |r| ufield(r.id_aa64isar1_el1, 20),
+                req_hwcap: (HWCAP_LRCPC, 0),
+                dep_hwcap: (HWCAP_ILRCPC, 0),
+                req_tok: "lrcpc",
+                dep_tok: "ilrcpc",
+            },
+            Case {
+                host: host_m1_vm(),
+                drop_req_spec: "default -flagm",
+                drop_dep_spec: "default -flagm2",
+                add_dep_only_spec: "conservative +flagm2",
+                add_both_spec: "conservative +flagm +flagm2",
+                req: Features::FEAT_FLAGM,
+                dep: Features::FEAT_FLAGM2,
+                id_field: |r| ufield(r.id_aa64isar0_el1, 52),
+                req_hwcap: (HWCAP_FLAGM, 0),
+                dep_hwcap: (0, HWCAP2_FLAGM2),
+                req_tok: "flagm",
+                dep_tok: "flagm2",
+            },
+            Case {
+                host: host_m1_vm(),
+                drop_req_spec: "default -dpb",
+                drop_dep_spec: "default -dpb2",
+                add_dep_only_spec: "conservative +dpb2",
+                add_both_spec: "conservative +dpb +dpb2",
+                req: Features::FEAT_DPB,
+                dep: Features::FEAT_DPB2,
+                id_field: |r| ufield(r.id_aa64isar1_el1, 0),
+                req_hwcap: (HWCAP_DCPOP, 0),
+                dep_hwcap: (0, HWCAP2_DCPODP),
+                req_tok: "dcpop",
+                dep_tok: "dcpodp",
+            },
+            Case {
+                host: host_m5(),
+                drop_req_spec: "aggressive -bf16",
+                drop_dep_spec: "aggressive -ebf16",
+                add_dep_only_spec: "conservative +ebf16",
+                add_both_spec: "conservative +bf16 +ebf16",
+                req: Features::FEAT_BF16,
+                dep: Features::FEAT_EBF16,
+                id_field: |r| ufield(r.id_aa64isar1_el1, 44),
+                req_hwcap: (0, HWCAP2_BF16),
+                dep_hwcap: (0, HWCAP2_EBF16),
+                req_tok: "bf16",
+                dep_tok: "ebf16",
+            },
+        ];
+
+        for c in cases {
+            let check_hwcap = |m: &CpuModel, bits: (u64, u64)| {
+                (m.hwcap() & bits.0) != 0 || (m.hwcap2() & bits.1) != 0
+            };
+
+            // Removing the prerequisite clears both prerequisite and dependent
+            // everywhere (including direct Profile::resolve).
+            let p_req = crate::profile::Profile::parse(c.drop_req_spec).unwrap();
+            let resolved = p_req
+                .resolve(
+                    c.host.features,
+                    from_interp_features(anzu_interp::INTERP_FEATURES),
+                )
+                .unwrap();
+            assert!(!resolved.contains(c.req), "{}", c.drop_req_spec);
+            assert!(!resolved.contains(c.dep), "{}", c.drop_req_spec);
+
+            let m = CpuModel::from_host_with_profile(c.host, &p_req).unwrap();
+            assert!(!m.features().contains(c.req), "{}", c.drop_req_spec);
+            assert!(!m.features().contains(c.dep), "{}", c.drop_req_spec);
+            assert_eq!((c.id_field)(m.regs()), 0, "{}", c.drop_req_spec);
+            assert!(!check_hwcap(&m, c.req_hwcap), "{}", c.drop_req_spec);
+            assert!(!check_hwcap(&m, c.dep_hwcap), "{}", c.drop_req_spec);
+            assert!(!has_cpuinfo_tok(&m, c.req_tok), "{}", c.drop_req_spec);
+            assert!(!has_cpuinfo_tok(&m, c.dep_tok), "{}", c.drop_req_spec);
+
+            // Removing only the dependent keeps the prerequisite at level 1.
+            let p_dep = crate::profile::Profile::parse(c.drop_dep_spec).unwrap();
+            let m_dep = CpuModel::from_host_with_profile(c.host, &p_dep).unwrap();
+            assert!(m_dep.features().contains(c.req), "{}", c.drop_dep_spec);
+            assert!(!m_dep.features().contains(c.dep), "{}", c.drop_dep_spec);
+            assert_eq!((c.id_field)(m_dep.regs()), 1, "{}", c.drop_dep_spec);
+            assert!(check_hwcap(&m_dep, c.req_hwcap), "{}", c.drop_dep_spec);
+            assert!(!check_hwcap(&m_dep, c.dep_hwcap), "{}", c.drop_dep_spec);
+            assert!(has_cpuinfo_tok(&m_dep, c.req_tok), "{}", c.drop_dep_spec);
+            assert!(!has_cpuinfo_tok(&m_dep, c.dep_tok), "{}", c.drop_dep_spec);
+
+            // Adding a dependent without its prerequisite leaves both off so
+            // features(), ID registers, auxv, and cpuinfo stay consistent.
+            let p_only = crate::profile::Profile::parse(c.add_dep_only_spec).unwrap();
+            let m_only = CpuModel::from_host_with_profile(c.host, &p_only).unwrap();
+            assert!(
+                !m_only.features().contains(c.req),
+                "{}",
+                c.add_dep_only_spec
+            );
+            assert!(
+                !m_only.features().contains(c.dep),
+                "{}",
+                c.add_dep_only_spec
+            );
+            assert_eq!((c.id_field)(m_only.regs()), 0, "{}", c.add_dep_only_spec);
+            assert!(
+                !check_hwcap(&m_only, c.req_hwcap),
+                "{}",
+                c.add_dep_only_spec
+            );
+            assert!(
+                !check_hwcap(&m_only, c.dep_hwcap),
+                "{}",
+                c.add_dep_only_spec
+            );
+            assert!(
+                !has_cpuinfo_tok(&m_only, c.req_tok),
+                "{}",
+                c.add_dep_only_spec
+            );
+            assert!(
+                !has_cpuinfo_tok(&m_only, c.dep_tok),
+                "{}",
+                c.add_dep_only_spec
+            );
+
+            // Adding both prerequisite and dependent enables level 2 everywhere.
+            let p_both = crate::profile::Profile::parse(c.add_both_spec).unwrap();
+            let m_both = CpuModel::from_host_with_profile(c.host, &p_both).unwrap();
+            assert!(m_both.features().contains(c.req), "{}", c.add_both_spec);
+            assert!(m_both.features().contains(c.dep), "{}", c.add_both_spec);
+            assert_eq!((c.id_field)(m_both.regs()), 2, "{}", c.add_both_spec);
+            assert!(check_hwcap(&m_both, c.req_hwcap), "{}", c.add_both_spec);
+            assert!(check_hwcap(&m_both, c.dep_hwcap), "{}", c.add_both_spec);
+            assert!(has_cpuinfo_tok(&m_both, c.req_tok), "{}", c.add_both_spec);
+            assert!(has_cpuinfo_tok(&m_both, c.dep_tok), "{}", c.add_both_spec);
+        }
+
+        // Direct CpuModel::from_features also drops FP16 bits when FP/ASIMD are absent.
+        let orphan_hp = CpuModel::from_features(
+            host_m1_vm(),
+            Features::FEAT_FPHP.union(Features::FEAT_ASIMDHP),
+        );
+        assert!(!orphan_hp.features().contains(Features::FEAT_FPHP));
+        assert!(!orphan_hp.features().contains(Features::FEAT_ASIMDHP));
+        assert_eq!(orphan_hp.hwcap() & (HWCAP_FPHP | HWCAP_ASIMDHP), 0);
     }
 }
