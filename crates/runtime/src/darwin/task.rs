@@ -197,6 +197,7 @@ impl Process {
     /// Closes every descriptor, as an ending process does before its
     /// parent hears of it.
     pub fn release_files(&self) {
+        super::locks::exit(self.pid());
         let old = std::mem::take(&mut *self.files.lock().unwrap());
         drop(old);
     }

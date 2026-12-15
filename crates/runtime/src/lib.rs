@@ -18,6 +18,7 @@ pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod fdtable;
+pub mod flock;
 pub mod futex;
 pub mod inotify;
 pub mod mm;
