@@ -8,8 +8,13 @@ name: guest
 on:
   workflow_call:
     inputs:
-      # A runner label, or a JSON list of labels; empty skips the macOS jobs.
+      # A GitHub macOS runner label; empty skips the macOS jobs.
       macos:
+        type: string
+        default: ''
+      # A JSON list of self-hosted runner labels for the SME job; empty
+      # skips it.
+      sme:
         type: string
         default: ''
   workflow_dispatch:
@@ -143,7 +148,7 @@ jobs:
   macos:
     needs: [build, image, qemu]
     if: inputs.macos != ''
-    runs-on: ${{ startsWith(inputs.macos, '[') && fromJSON(inputs.macos) || inputs.macos }}
+    runs-on: ${{ inputs.macos }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -168,8 +173,31 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: tests/guest/check.sh target/debug/anzu target/guest
-      - name: Run translated programs with the SME thread pointer
+      - name: Run programs from the system image through linker64
         if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          chmod +x target/guest/sigwait target/guest/dynamic target/guest/exec target/guest/binderndk
+          tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
+
+  # The guest programs with the SME thread pointer, on a self-hosted Mac
+  # that has FEAT_SME; GitHub's runners do not.
+  sme:
+    needs: [build, qemu]
+    if: inputs.sme != ''
+    runs-on: ${{ fromJSON(inputs.sme) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: ./.github/actions/rust-target
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 10
+        with:
+          name: guest
+          path: target/guest
+      - run: cargo build -p anzu-cli
+      - name: Run translated programs with the SME thread pointer
         timeout-minutes: 5
         run: |
           if [ "$(sysctl -n hw.optional.arm.FEAT_SME 2>/dev/null)" != 1 ]; then
@@ -177,12 +205,6 @@ jobs:
             exit 0
           fi
           tests/guest/check.sh target/debug/anzu target/guest --tp sme
-      - name: Run programs from the system image through linker64
-        if: ${{ !cancelled() }}
-        timeout-minutes: 5
-        run: |
-          chmod +x target/guest/sigwait target/guest/dynamic target/guest/exec target/guest/binderndk
-          tests/guest/check-root.sh target/debug/anzu target/guest work/mini-root
 
   # A guest root with the image's own ART, for running it translated (#118).
   art-image:
@@ -264,9 +286,10 @@ jobs:
     # Remove once translated dalvikvm64 runs Hello under #179.
     continue-on-error: true
     # Translated on macOS, once the Linux arm64 reference has passed.
+    # Pull requests skip it until #179 is fixed; main and the daily run keep it.
     needs: [build, art-image, art-bionic, art-linux]
-    if: inputs.macos != ''
-    runs-on: ${{ startsWith(inputs.macos, '[') && fromJSON(inputs.macos) || inputs.macos }}
+    if: inputs.macos != '' && github.event_name != 'pull_request'
+    runs-on: ${{ inputs.macos }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

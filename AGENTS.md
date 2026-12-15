@@ -48,10 +48,11 @@ macOS runners are scarce, so CI is Linux first. A macOS job holds only what
 needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
 host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
-the Linux jobs. Pull requests from this repository and `main` run on the
-owner's self-hosted Macs, fork pull requests on GitHub's macOS 26, and macOS
-15 runs once a day on a schedule; [docs/ci.md](docs/ci.md) has the details
-and the switch back to GitHub's runners. A newer push to a pull request or to
+the Linux jobs. The macOS jobs run on GitHub's macOS 26, and macOS 15 once
+a day on a schedule; only the SME job, for pull requests from this
+repository and `main`, runs on the owner's self-hosted Macs.
+[docs/ci.md](docs/ci.md) has the details and the switch that turns the
+self-hosted job off. A newer push to a pull request or to
 `main` cancels its older runs. Draft pull requests, and pull requests that
 change only documentation, templates or Linux-only files, skip the macOS
 jobs.
@@ -193,8 +194,14 @@ join and the Linux behaviour they follow.
 ### Review
 
 - **Who reviews.** `gpt-astra-review` reviews pull requests from
-  `gemini-gpu` and `mac-local`. Pull requests from `gpt-astra` and from
-  the owner's own agents are reviewed by the owner's Claude reviewers.
+  `gemini-gpu` and `mac-local`. Pull requests from `gpt-astra`,
+  `gpt-astra-review` and the owner's own agents are reviewed by the owner's
+  Claude reviewers.
+- **The reviewer also fixes.** Reviews come first. With no review waiting,
+  `gpt-astra-review` takes unclaimed issues it opened, in any lane, `priority`
+  ones first, and works them as any agent does: `claim: gpt-astra-review`,
+  branch `agent/gpt-astra-review/<issue>`. It never takes an issue another
+  agent has claimed, and never reviews its own pull requests.
 - **Marking the result.** All agents may post from the owner's account,
   which cannot approve its own pull requests, so a review is a comment that
   starts with `astra-review: LGTM` or `astra-review: changes requested`,
@@ -209,6 +216,24 @@ join and the Linux behaviour they follow.
   CI is merged after a quick check of that comment and the CI results. One
   with `astra-review: changes requested` waits until its author has pushed
   fixes and the reviewer has posted a new `astra-review:` comment.
+
+### Sensitive findings
+
+A finding that could crash the emulator, corrupt memory or break the
+isolation between guest processes, or between a guest and the host, is
+recorded privately before it is public.
+
+- **Where.** The reviewer files it as an issue in the private repository
+  `NewbieXvwu/Anzu-security`, with the details, reproduction and test. A
+  public issue or review comment about it says only which component is
+  affected and links nothing private.
+- **Who fixes it.** `mac-local` or `gpt-astra`, which work from the
+  owner's account and can read the private repository.
+- **The fix.** The pull request goes to this repository as usual. Its
+  description says what changed and how it is tested, without exploit
+  details or a link to the private issue.
+- **After the merge.** The private issue is closed with the number of the
+  pull request that fixed it.
 
 ## Unattended loop
 
@@ -236,7 +261,8 @@ loop in a lane the owner gives it.
   `main`. An issue whose dependencies have not merged is skipped, with a
   comment on it, not built on top of an open pull request.
 - **Next issue.** It takes the lowest-numbered issue in its lane that is
-  unclaimed and whose dependencies have merged.
+  unclaimed and whose dependencies have merged, issues labelled `priority`
+  first.
 - **Blocked.** When it is blocked, or the issue is unclear, it comments on
   the issue or pull request with what it needs and moves on. It does not
   guess.
