@@ -329,15 +329,66 @@ mod tests {
         assert_eq!(efd.read(&mut [], None), Err(EINVAL));
         assert_eq!(efd.write(&[], None), Err(EINVAL));
 
-        // Buffers of 8 or more bytes transfer 8 bytes (matching Linux).
+        // A read buffer of 8 or more bytes transfers 8 bytes (eventfd(2),
+        // fs/eventfd.c eventfd_read).
         let mut wide = [0u8; 16];
         assert_eq!(efd.read(&mut wide, None), Ok(8));
         assert_eq!(u64::from_le_bytes(wide[..8].try_into().unwrap()), 5);
 
+        // A write must supply exactly 8 bytes (eventfd(2), fs/eventfd.c
+        // eventfd_write); a wider buffer is rejected and leaves the counter.
         let mut wbuf = [0u8; 16];
         wbuf[..8].copy_from_slice(&3u64.to_le_bytes());
-        assert_eq!(efd.write(&wbuf, None), Ok(8));
+        assert_eq!(efd.write(&wbuf, None), Err(EINVAL));
+        assert_eq!(efd.counter(), 0);
+        assert_eq!(efd.write(&wbuf[..8], None), Ok(8));
         assert_eq!(efd.read_u64(None), Ok(3));
+    }
+
+    #[test]
+    fn read_and_write_lengths_match_linux() {
+        // eventfd(2), Linux fs/eventfd.c: eventfd_write() requires exactly 8
+        // bytes and eventfd_read() requires room for 8. Other lengths give
+        // EINVAL and leave the counter and the buffer alone; reads with more
+        // room return and write 8 bytes.
+        for len in [7usize, 9, 16] {
+            let efd = EventFd::new(5, EFD_NONBLOCK).unwrap();
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&7u64.to_le_bytes());
+            assert_eq!(
+                efd.write(&buf[..len], None),
+                Err(EINVAL),
+                "write of {len} bytes"
+            );
+            assert_eq!(efd.counter(), 5, "write of {len} bytes changed the counter");
+        }
+
+        let efd = EventFd::new(0, EFD_NONBLOCK).unwrap();
+        let eight = 7u64.to_le_bytes();
+        assert_eq!(efd.write(&eight, None), Ok(8));
+        assert_eq!(efd.counter(), 7);
+
+        for len in [7usize, 8, 9, 16] {
+            let efd = EventFd::new(7, EFD_NONBLOCK).unwrap();
+            let mut buf = [0xaau8; 16];
+            let r = efd.read(&mut buf[..len], None);
+            if len < 8 {
+                assert_eq!(r, Err(EINVAL), "read of {len} bytes");
+                assert_eq!(efd.counter(), 7, "read of {len} bytes changed the counter");
+                assert!(
+                    buf.iter().all(|&b| b == 0xaa),
+                    "read of {len} bytes wrote to the buffer"
+                );
+            } else {
+                assert_eq!(r, Ok(8), "read of {len} bytes");
+                assert_eq!(&buf[..8], &7u64.to_le_bytes());
+                assert_eq!(efd.counter(), 0);
+                assert!(
+                    buf[8..].iter().all(|&b| b == 0xaa),
+                    "read of {len} bytes wrote past 8 bytes"
+                );
+            }
+        }
     }
 
     #[test]
