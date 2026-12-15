@@ -16,7 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
+
+from art_log import run_logged
 
 SKIP = 77
 EXPECTED = ": 2 3 5 7 11 13 17 19 23 29"
@@ -103,18 +104,9 @@ def main():
     print(" ".join(command), flush=True)
     # A crash during startup must not leave a core file the size of the heap.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    start = time.monotonic()
-    result = subprocess.run(command, env=env, cwd=root, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, timeout=90)
-    elapsed = time.monotonic() - start
-    print(result.stdout)
-    print(result.stderr)
-    print(f"dalvikvm ran for {elapsed:.2f} s")
-    with open(os.path.join(args.work, "dalvikvm.log"), "w") as log:
-        log.write(result.stdout + result.stderr)
-        log.write(f"dalvikvm ran for {elapsed:.2f} s\n")
+    result = run_logged(command, os.path.join(args.work, "dalvikvm.log"),
+                        env=env, cwd=root, timeout=90)
     if result.returncode != 0:
-        print(f"dalvikvm exited {result.returncode}")
         return 1
     # Without a usable image the runtime falls back to the jars and still runs.
     if args.image and "Could not create image space" in result.stderr:
