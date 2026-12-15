@@ -455,7 +455,6 @@ impl Aarch64Interp {
         );
         let (n, m, d) = (self.v[rn], self.v[rm], self.v[rd]);
         let pairwise = matches!(key, 0b1_0000 | 0b1_0010 | 0b1_0110 | 0b1_1000 | 0b1_1110);
-        let sign = 1u64 << (esize - 1);
         let mut env = self.fpenv();
         let e = &mut env;
         let mut r = 0u128;
@@ -477,21 +476,24 @@ impl Aarch64Interp {
                 0b0_0110 | 0b1_0110 => fpu::max_min(a, b, true, false, fmt, e),
                 0b0_0111 => fpu::step_fused(a, b, false, fmt, e),
                 0b0_1000 | 0b1_1000 => fpu::max_min(a, b, false, true, fmt, e),
-                0b0_1001 => fpu::mul_add(elem(d, i, esize), a ^ sign, b, fmt, e),
+                0b0_1001 => fpu::mul_add(elem(d, i, esize), fpu::neg(a, fmt, *e), b, fmt, e),
                 0b0_1010 => fpu::add(a, b, true, fmt, e),
                 0b0_1110 | 0b1_1110 => fpu::max_min(a, b, false, false, fmt, e),
                 0b0_1111 => fpu::step_fused(a, b, true, fmt, e),
                 0b1_0011 => fpu::mul(a, b, false, fmt, e),
                 0b1_0100 => mask_if(fpu::compare_op(a, b, Cmp::Ge, fmt, e), esize),
                 0b1_0101 => mask_if(
-                    fpu::compare_op(a & !sign, b & !sign, Cmp::Ge, fmt, e),
+                    fpu::compare_op(fpu::abs(a, fmt, *e), fpu::abs(b, fmt, *e), Cmp::Ge, fmt, e),
                     esize,
                 ),
                 0b1_0111 => fpu::div(a, b, fmt, e),
-                0b1_1010 => fpu::add(a, b, true, fmt, e) & !sign,
+                0b1_1010 => {
+                    let diff = fpu::add(a, b, true, fmt, e);
+                    fpu::abs(diff, fmt, *e)
+                }
                 0b1_1100 => mask_if(fpu::compare_op(a, b, Cmp::Gt, fmt, e), esize),
                 _ => mask_if(
-                    fpu::compare_op(a & !sign, b & !sign, Cmp::Gt, fmt, e),
+                    fpu::compare_op(fpu::abs(a, fmt, *e), fpu::abs(b, fmt, *e), Cmp::Gt, fmt, e),
                     esize,
                 ), // 0b1_1101 FACGT
             };
@@ -831,7 +833,7 @@ impl Aarch64Interp {
             let n = self.v[rn];
             let mut r = 0u128;
             for i in 0..4 {
-                let x = fpu::convert(elem(n, i, 32), S, fpu::BF, mode, &mut env);
+                let x = fpu::to_bf16(elem(n, i, 32), mode, &mut env);
                 r |= u128::from(x) << (16 * i);
             }
             self.set_fpenv(env);
@@ -978,7 +980,6 @@ impl Aarch64Interp {
             x
         };
         let n = self.v[rn];
-        let sign = 1u64 << (esize - 1);
         let mut env = self.fpenv();
         let e = &mut env;
         let rm = e.rounding();
@@ -1019,8 +1020,8 @@ impl Aarch64Interp {
                 0b0_1_01110 => mask_if(fpu::compare_op(0, x, Cmp::Gt, fmt, e), esize),
                 0b1_1_01100 => mask_if(fpu::compare_op(x, 0, Cmp::Ge, fmt, e), esize),
                 0b1_1_01101 => mask_if(fpu::compare_op(0, x, Cmp::Ge, fmt, e), esize),
-                0b0_1_01111 => x & !sign,
-                0b1_1_01111 => x ^ sign,
+                0b0_1_01111 => fpu::abs(x, fmt, *e),
+                0b1_1_01111 => fpu::neg(x, fmt, *e),
                 0b0_1_11100 => u64::from(fpu::urecpe(x as u32)),
                 0b1_1_11100 => u64::from(fpu::ursqrte(x as u32)),
                 0b0_1_11101 => fpu::recip_est(x, fmt, e),
@@ -1490,7 +1491,6 @@ impl Aarch64Interp {
             };
             let b = elem(self.v[rm], index, esize);
             let (n, d) = (self.v[rn], self.v[rd]);
-            let sign = 1u64 << (esize - 1);
             let mut env = self.fpenv();
             let e = &mut env;
             let mut r = 0u128;
@@ -1498,7 +1498,10 @@ impl Aarch64Interp {
                 let a = elem(n, i, esize);
                 let o = match key {
                     0b0_0001 => fpu::mul_add(elem(d, i, esize), a, b, fmt, e),
-                    0b0_0101 => fpu::mul_add(elem(d, i, esize), a ^ sign, b, fmt, e),
+                    0b0_0101 => {
+                        let a = fpu::neg(a, fmt, *e);
+                        fpu::mul_add(elem(d, i, esize), a, b, fmt, e)
+                    }
                     0b0_1001 => fpu::mul(a, b, false, fmt, e),
                     _ => fpu::mul(a, b, true, fmt, e),
                 };

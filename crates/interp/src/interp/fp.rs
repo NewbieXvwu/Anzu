@@ -85,17 +85,16 @@ impl Aarch64Interp {
             let ra = reg_field(instr, 10);
             let o1 = (instr >> 21) & 1 == 1;
             let o0 = (instr >> 15) & 1 == 1;
-            let sign = 1u64 << (fmt.n() - 1);
             let mut a = self.vreg(ra, fmt);
             let mut n = self.vreg(rn, fmt);
             let m = self.vreg(rm, fmt);
+            let mut env = self.fpenv();
             if o1 {
-                a ^= sign;
+                a = fpu::neg(a, fmt, env);
             }
             if o1 != o0 {
-                n ^= sign;
+                n = fpu::neg(n, fmt, env);
             }
-            let mut env = self.fpenv();
             let r = fpu::mul_add(a, n, m, fmt, &mut env);
             self.set_fpenv(env);
             self.set_vreg(rd, r, fmt);
@@ -150,7 +149,10 @@ impl Aarch64Interp {
                     0b0101 => fpu::max_min(a, b, false, false, fmt, e),
                     0b0110 => fpu::max_min(a, b, true, true, fmt, e),
                     0b0111 => fpu::max_min(a, b, false, true, fmt, e),
-                    0b1000 => fpu::mul(a, b, false, fmt, e) ^ (1 << (fmt.n() - 1)), // FNMUL
+                    0b1000 => {
+                        let p = fpu::mul(a, b, false, fmt, e); // FNMUL
+                        fpu::neg(p, fmt, *e)
+                    }
                     _ => return Step::Illegal,
                 };
                 self.set_fpenv(env);
@@ -218,7 +220,7 @@ impl Aarch64Interp {
             // BFCVT Hd, Sn (FEAT_BF16)
             let mut env = self.fpenv();
             let mode = env.rounding();
-            let r = fpu::convert(self.vreg(rn, S), S, fpu::BF, mode, &mut env);
+            let r = fpu::to_bf16(self.vreg(rn, S), mode, &mut env);
             self.set_fpenv(env);
             self.set_vreg(rd, r, H);
             return Step::Next;
@@ -251,12 +253,11 @@ impl Aarch64Interp {
             return Step::Illegal;
         };
         let a = self.vreg(rn, fmt);
-        let sign = 1u64 << (fmt.n() - 1);
         let mut env = self.fpenv();
         let r = match opcode {
             0b000000 => a,
-            0b000001 => a & !sign,
-            0b000010 => a ^ sign,
+            0b000001 => fpu::abs(a, fmt, env),
+            0b000010 => fpu::neg(a, fmt, env),
             0b000011 => fpu::sqrt(a, fmt, &mut env),
             0b001000..=0b001111 => {
                 let (mode, exact) = match opcode & 7 {

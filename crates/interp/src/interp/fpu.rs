@@ -52,8 +52,16 @@ const FPCR_AHP: u32 = 1 << 26;
 const FPCR_DN: u32 = 1 << 25;
 const FPCR_FZ: u32 = 1 << 24;
 const FPCR_FZ16: u32 = 1 << 19;
-/// `FPCR` bits that disqualify the host fast path: `FZ` and `RMode`.
-const FPCR_SLOW: u32 = FPCR_FZ | (3 << 22);
+/// `FEAT_AFP` controls: `FIZ` flushes subnormal inputs without `IDC`; `AH`
+/// selects the alternative handling (NaN choice and sign, tininess after
+/// rounding, `FZ` flushing outputs only, quiet estimates and steps). Both
+/// read as zero without `FEAT_AFP` (`MSR FPCR` keeps them clear), so testing
+/// them here is enough.
+pub(crate) const FPCR_FIZ: u32 = 1 << 0;
+pub(crate) const FPCR_AH: u32 = 1 << 1;
+/// `FPCR` bits that disqualify the host fast path: `FZ`, `RMode`, `FIZ` and
+/// `AH`.
+const FPCR_SLOW: u32 = FPCR_FZ | (3 << 22) | FPCR_FIZ | FPCR_AH;
 
 /// An IEEE binary interchange format: `e` exponent bits, `f` fraction bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +186,21 @@ impl Env {
     fn raise(&mut self, flags: u32) {
         self.fpsr |= flags;
     }
+    /// `FPCR.AH`: the alternative floating-point behaviour.
+    fn ah(self) -> bool {
+        self.fpcr & FPCR_AH != 0
+    }
+    /// `FPDefaultNaN`: its sign is `FPCR.AH`.
+    fn dnan(self, fmt: Fmt) -> u64 {
+        fmt.signed(self.ah(), fmt.default_nan())
+    }
+    /// `FPProcessDenorms`: under `AH`, an unflushed single- or
+    /// double-precision subnormal operand raises `IDC`.
+    fn denorms(&mut self, fmt: Fmt, ops: &[&Un]) {
+        if self.ah() && fmt != H && ops.iter().any(|u| u.denorm) {
+            self.raise(IDC);
+        }
+    }
     /// Host arithmetic is bit-identical for a normal finite result when
     /// rounding to nearest without flush-to-zero, *and* `IXC` is already set
     /// (so the result's inexactness needn't be detected).
@@ -193,6 +216,20 @@ impl Env {
     }
 }
 
+/// Run `op` as an operation that, under `AH`, raises no exceptions and
+/// flushes subnormal inputs and outputs (`FPCR.{FIZ, FZ}` forced on),
+/// rounding to nearest too when `rne` (the estimates and step instructions).
+fn alt_quiet<T>(env: &mut Env, rne: bool, op: impl FnOnce(&mut Env) -> T) -> T {
+    if !env.ah() {
+        return op(env);
+    }
+    let mut fpcr = env.fpcr | FPCR_FIZ | FPCR_FZ;
+    if rne {
+        fpcr &= !(3 << 22);
+    }
+    op(&mut Env { fpcr, fpsr: 0 })
+}
+
 // ---- unpacking -------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -204,13 +241,15 @@ enum Kind {
     SNaN,
 }
 
-/// An unpacked operand: for `Finite`, the exact value `±mant · 2^exp`.
+/// An unpacked operand: for `Finite`, the exact value `±mant · 2^exp`;
+/// `denorm` marks a subnormal that was not flushed (`FPType_Denormal`).
 #[derive(Clone, Copy, Debug)]
 struct Un {
     kind: Kind,
     sign: bool,
     mant: u64,
     exp: i32,
+    denorm: bool,
 }
 
 impl Un {
@@ -219,18 +258,26 @@ impl Un {
     }
 }
 
-/// `FPUnpackBase`. `fz` flushes a subnormal to (signed) zero, raising `IDC`
-/// for single/double; `ahp` treats an all-ones half-precision exponent as an
-/// ordinary number (`FPCR.AHP` alternative format).
-fn unpack_with(bits: u64, fmt: Fmt, env: &mut Env, fz: bool, ahp: bool) -> Un {
+/// `FPUnpackBase`. A half-precision subnormal is flushed to (signed) zero
+/// when `fz16`; a single/double one when `FPCR.FZ` (not under `AH`, raising
+/// `IDC`) or `FPCR.FIZ` (silently) is set. `ahp` treats an all-ones
+/// half-precision exponent as an ordinary number (`FPCR.AHP` alternative
+/// format).
+fn unpack_with(bits: u64, fmt: Fmt, env: &mut Env, fz16: bool, ahp: bool) -> Un {
     let sign = bits & fmt.sign_bit() != 0;
     let be = (bits >> fmt.f) & fmt.max_biased();
     let frac = bits & fmt.frac_mask();
+    let fz = fmt != H && env.fpcr & FPCR_FZ != 0 && !env.ah();
+    let flush = if fmt == H {
+        fz16
+    } else {
+        fz || env.fpcr & FPCR_FIZ != 0
+    };
     let (kind, mant, exp) = if be == 0 {
         if frac == 0 {
             (Kind::Zero, 0, 0)
-        } else if fz {
-            if fmt != H {
+        } else if flush {
+            if fz {
                 env.raise(IDC);
             }
             (Kind::Zero, 0, 0)
@@ -257,20 +304,20 @@ fn unpack_with(bits: u64, fmt: Fmt, env: &mut Env, fz: bool, ahp: bool) -> Un {
         sign,
         mant,
         exp,
+        denorm: kind == Kind::Finite && be == 0,
     }
 }
 
-/// `FPUnpack`: the arithmetic view (flush per `FZ`/`FZ16`, `AHP` ignored).
+/// `FPUnpack`: the arithmetic view (`FZ16` honoured, `AHP` ignored).
 fn unpack(bits: u64, fmt: Fmt, env: &mut Env) -> Un {
-    let fz = env.fz(fmt);
-    unpack_with(bits, fmt, env, fz, false)
+    let fz16 = env.fpcr & FPCR_FZ16 != 0;
+    unpack_with(bits, fmt, env, fz16, false)
 }
 
 /// `FPUnpackCV`: the conversion view (`FZ16` ignored, `AHP` honoured).
 fn unpack_cv(bits: u64, fmt: Fmt, env: &mut Env) -> Un {
-    let fz = env.fz_cv(fmt);
     let ahp = env.ahp();
-    unpack_with(bits, fmt, env, fz, ahp)
+    unpack_with(bits, fmt, env, false, ahp)
 }
 
 // ---- NaN handling ----------------------------------------------------------
@@ -283,13 +330,21 @@ fn process_nan(bits: u64, kind: Kind, fmt: Fmt, env: &mut Env) -> u64 {
         r |= 1 << (fmt.f - 1);
         env.raise(IOC);
     }
-    if env.dn() { fmt.default_nan() } else { r }
+    if env.dn() { env.dnan(fmt) } else { r }
 }
 
 /// `FPProcessNaNs`: signaling NaNs take priority over quiet ones, then
-/// operand order.
+/// operand order. Under `AH`, two NaNs give the first, quieted (and raising
+/// `IOC`) if either is signaling.
 fn process_nans2(a: u64, ua: &Un, b: u64, ub: &Un, fmt: Fmt, env: &mut Env) -> Option<u64> {
-    if ua.kind == Kind::SNaN {
+    if env.ah() && ua.is_nan() && ub.is_nan() {
+        let kind = if ua.kind == Kind::SNaN || ub.kind == Kind::SNaN {
+            Kind::SNaN
+        } else {
+            Kind::QNaN
+        };
+        Some(process_nan(a, kind, fmt, env))
+    } else if ua.kind == Kind::SNaN {
         Some(process_nan(a, ua.kind, fmt, env))
     } else if ub.kind == Kind::SNaN {
         Some(process_nan(b, ub.kind, fmt, env))
@@ -302,29 +357,36 @@ fn process_nans2(a: u64, ua: &Un, b: u64, ub: &Un, fmt: Fmt, env: &mut Env) -> O
     }
 }
 
-/// `FPProcessNaNs3`.
-#[allow(clippy::too_many_arguments)]
-fn process_nans3(
-    a: u64,
-    ua: &Un,
-    b: u64,
-    ub: &Un,
-    c: u64,
-    uc: &Un,
-    fmt: Fmt,
-    env: &mut Env,
-) -> Option<u64> {
-    for (bits, u) in [(a, ua), (b, ub), (c, uc)] {
-        if u.kind == Kind::SNaN {
-            return Some(process_nan(bits, u.kind, fmt, env));
+/// `FPProcessNaNs3` (and `FPProcessNaNs3H`): `ops` are the addend and the
+/// two multiplicands, each with its format; a NaN from a narrower operand is
+/// widened to `out` by `FPConvertNaN`. Under `AH`, when two or three are NaN
+/// the first multiplicand's is taken, or the second's if only it and the
+/// addend are, quieted (raising `IOC`) if any is signaling.
+fn process_nans3(ops: [(u64, &Un, Fmt); 3], out: Fmt, env: &mut Env) -> Option<u64> {
+    let nan = ops.map(|o| o.1.is_nan());
+    let mut pick = None;
+    if env.ah() {
+        let kind = if ops.iter().any(|o| o.1.kind == Kind::SNaN) {
+            Kind::SNaN
+        } else {
+            Kind::QNaN
+        };
+        if nan[1] && (nan[0] || nan[2]) {
+            pick = Some((1, kind));
+        } else if nan[2] && nan[0] {
+            pick = Some((2, kind));
         }
     }
-    for (bits, u) in [(a, ua), (b, ub), (c, uc)] {
-        if u.kind == Kind::QNaN {
-            return Some(process_nan(bits, u.kind, fmt, env));
-        }
-    }
-    None
+    let pick = pick
+        .or_else(|| {
+            (0..3)
+                .find(|&i| ops[i].1.kind == Kind::SNaN)
+                .map(|i| (i, Kind::SNaN))
+        })
+        .or_else(|| (0..3).find(|&i| nan[i]).map(|i| (i, Kind::QNaN)))?;
+    let (bits, _, f) = ops[pick.0];
+    let q = process_nan(bits, pick.1, f, env);
+    Some(if f == out { q } else { nan_convert(q, f, out) })
 }
 
 /// `FPConvertNaN` of an already-quiet NaN between formats: keep the sign and
@@ -402,7 +464,9 @@ fn rounds_up(mode: Rounding, sign: bool, kept_odd: bool, rest: Rest) -> bool {
 /// `FPRoundBase`: round the exact value `±(sig + sticky·ε) · 2^exp` (`sig`
 /// nonzero) into `fmt`. `fz` flushes a result that is tiny before rounding to
 /// zero (raising `UFC` only); `ahp` selects the alternative half-precision
-/// overflow behaviour (saturate, raise `IOC`).
+/// overflow behaviour (saturate, raise `IOC`). Under `FPCR.AH` tininess is
+/// detected after rounding (to the format's precision with an unbounded
+/// exponent), and a tiny result flushed by `fz` raises `UFC` and `IXC`.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn round_full(
     sign: bool,
@@ -419,8 +483,16 @@ fn round_full(
     let f = fmt.f as i32;
     let e = exp + 127 - sig.leading_zeros() as i32; // value in [2^e, 2^(e+1))
     let min_exp = fmt.min_exp();
-    if fz && e < min_exp {
-        env.raise(UFC);
+    let ah = env.ah();
+    // Under `AH`: whether the value, rounded with an unbounded exponent, is
+    // still below the smallest normal.
+    let tiny_after = ah && e < min_exp && {
+        let (kept, rest) = shift_rest(sig, e - f - exp, sticky);
+        let carry = rounds_up(mode, sign, kept & 1 == 1, rest) && kept + 1 == 1 << (f + 1);
+        !(carry && e + 1 == min_exp)
+    };
+    if fz && (if ah { tiny_after } else { e < min_exp }) {
+        env.raise(if ah { UFC | IXC } else { UFC });
         return fmt.zero(sign);
     }
     let (mut biased, lsb_exp) = if e < min_exp {
@@ -431,7 +503,7 @@ fn round_full(
     let (kept, rest) = shift_rest(sig, lsb_exp - exp, sticky);
     let mut m = kept as u64;
     let inexact = rest != Rest::Exact;
-    if biased == 0 && inexact {
+    if biased == 0 && inexact && (tiny_after || !ah) {
         env.raise(UFC);
     }
     if rounds_up(mode, sign, m & 1 == 1, rest) {
@@ -609,11 +681,12 @@ pub(crate) fn add(a: u64, b: u64, neg_b: bool, fmt: Fmt, env: &mut Env) -> u64 {
     if let Some(r) = process_nans2(a, &ua, b, &ub, fmt, env) {
         return r;
     }
+    env.denorms(fmt, &[&ua, &ub]);
     let sb = ub.sign ^ neg_b;
     match (ua.kind, ub.kind) {
         (Kind::Inf, Kind::Inf) if ua.sign != sb => {
             env.raise(IOC);
-            fmt.default_nan()
+            env.dnan(fmt)
         }
         (Kind::Inf, _) => fmt.infinity(ua.sign),
         (_, Kind::Inf) => fmt.infinity(sb),
@@ -643,6 +716,7 @@ pub(crate) fn mul(a: u64, b: u64, mulx: bool, fmt: Fmt, env: &mut Env) -> u64 {
     if let Some(r) = process_nans2(a, &ua, b, &ub, fmt, env) {
         return r;
     }
+    env.denorms(fmt, &[&ua, &ub]);
     let sign = ua.sign ^ ub.sign;
     match (ua.kind, ub.kind) {
         (Kind::Inf, Kind::Zero) | (Kind::Zero, Kind::Inf) => {
@@ -650,7 +724,7 @@ pub(crate) fn mul(a: u64, b: u64, mulx: bool, fmt: Fmt, env: &mut Env) -> u64 {
                 fmt.normal(sign, 1, 0)
             } else {
                 env.raise(IOC);
-                fmt.default_nan()
+                env.dnan(fmt)
             }
         }
         (Kind::Inf, _) | (_, Kind::Inf) => fmt.infinity(sign),
@@ -674,11 +748,14 @@ pub(crate) fn div(a: u64, b: u64, fmt: Fmt, env: &mut Env) -> u64 {
     if let Some(r) = process_nans2(a, &ua, b, &ub, fmt, env) {
         return r;
     }
+    if ub.kind != Kind::Zero {
+        env.denorms(fmt, &[&ua, &ub]);
+    }
     let sign = ua.sign ^ ub.sign;
     match (ua.kind, ub.kind) {
         (Kind::Inf, Kind::Inf) | (Kind::Zero, Kind::Zero) => {
             env.raise(IOC);
-            fmt.default_nan()
+            env.dnan(fmt)
         }
         (Kind::Inf, _) => fmt.infinity(sign),
         (_, Kind::Zero) => {
@@ -720,9 +797,10 @@ pub(crate) fn sqrt(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
         Kind::Inf if !ua.sign => fmt.infinity(false),
         _ if ua.sign => {
             env.raise(IOC);
-            fmt.default_nan()
+            env.dnan(fmt)
         }
         _ => {
+            env.denorms(fmt, &[&ua]);
             let m = u128::from(ua.mant);
             let mut sh = m.leading_zeros() as i32 - 3; // MSB at bit 124
             if (ua.exp - sh) & 1 != 0 {
@@ -772,26 +850,14 @@ pub(crate) fn mul_add_mixed(
     let u2 = unpack(op2, ofmt, env);
     let inf_zero = (u1.kind == Kind::Inf && u2.kind == Kind::Zero)
         || (u1.kind == Kind::Zero && u2.kind == Kind::Inf);
-    let nan = if fmt == ofmt {
-        process_nans3(addend, &ua, op1, &u1, op2, &u2, fmt, env)
-    } else {
-        let ops = [(addend, ua, fmt), (op1, u1, ofmt), (op2, u2, ofmt)];
-        let pick = ops
-            .iter()
-            .find(|o| o.1.kind == Kind::SNaN)
-            .or_else(|| ops.iter().find(|o| o.1.kind == Kind::QNaN));
-        pick.map(|&(bits, u, f)| {
-            let q = process_nan(bits, u.kind, f, env);
-            if f == fmt || env.dn() {
-                if env.dn() { fmt.default_nan() } else { q }
-            } else {
-                nan_convert(q, f, fmt)
-            }
-        })
-    };
-    if ua.kind == Kind::QNaN && inf_zero {
+    let nan = process_nans3(
+        [(addend, &ua, fmt), (op1, &u1, ofmt), (op2, &u2, ofmt)],
+        fmt,
+        env,
+    );
+    if ua.kind == Kind::QNaN && inf_zero && !env.ah() {
         env.raise(IOC);
-        return fmt.default_nan();
+        return env.dnan(fmt);
     }
     if let Some(r) = nan {
         return r;
@@ -802,7 +868,13 @@ pub(crate) fn mul_add_mixed(
     let inf_a = ua.kind == Kind::Inf;
     if inf_zero || (inf_a && inf_p && ua.sign != sp) {
         env.raise(IOC);
-        return fmt.default_nan();
+        return env.dnan(fmt);
+    }
+    // `FPProcessDenorms3`, or for `FPMulAddH` only the (single) addend.
+    if fmt == ofmt {
+        env.denorms(fmt, &[&ua, &u1, &u2]);
+    } else {
+        env.denorms(fmt, &[&ua]);
     }
     if (inf_a && !ua.sign) || (inf_p && !sp) {
         return fmt.infinity(false);
@@ -834,8 +906,13 @@ pub(crate) fn mul_add_mixed(
 
 /// `FPRecipStepFused` (`FRECPS`: `2 − a·b`) and `FPRSqrtStepFused`
 /// (`FRSQRTS`: `(3 − a·b) / 2`), each with one rounding.
+/// Under `AH` they flush, round to nearest and raise nothing.
 pub(crate) fn step_fused(a: u64, b: u64, rsqrt: bool, fmt: Fmt, env: &mut Env) -> u64 {
-    let a = a ^ fmt.sign_bit(); // FPNeg(op1), before NaN processing
+    let a = neg(a, fmt, *env); // FPNeg(op1), before NaN processing
+    alt_quiet(env, true, |env| step_fused_with(a, b, rsqrt, fmt, env))
+}
+
+fn step_fused_with(a: u64, b: u64, rsqrt: bool, fmt: Fmt, env: &mut Env) -> u64 {
     let ua = unpack(a, fmt, env);
     let ub = unpack(b, fmt, env);
     if let Some(r) = process_nans2(a, &ua, b, &ub, fmt, env) {
@@ -874,10 +951,13 @@ pub(crate) fn step_fused(a: u64, b: u64, rsqrt: bool, fmt: Fmt, env: &mut Env) -
 
 /// `FPMax`/`FPMin` (`max` selects), and with `num` the IEEE 754-2008
 /// `maxNum`/`minNum` variants (`FPMaxNum`/`FPMinNum`): a single quiet NaN
-/// operand loses to a number.
+/// operand loses to a number (under `AH`, two NaNs still propagate one).
+/// Under `AH`, `FMAX`/`FMIN` return the second operand when either is a NaN
+/// (raising `IOC`) or the two are zeros of opposite sign, and never flush a
+/// subnormal result.
 pub(crate) fn max_min(a: u64, b: u64, max: bool, num: bool, fmt: Fmt, env: &mut Env) -> u64 {
     let (mut a, mut b) = (a, b);
-    if num {
+    if num && !(env.ah() && fmt.is_nan(a) && fmt.is_nan(b)) {
         let qa = is_qnan(a, fmt);
         let qb = is_qnan(b, fmt);
         if qa && !qb {
@@ -886,11 +966,24 @@ pub(crate) fn max_min(a: u64, b: u64, max: bool, num: bool, fmt: Fmt, env: &mut 
             b = fmt.infinity(max);
         }
     }
+    let alt = env.ah() && !num;
     let ua = unpack(a, fmt, env);
     let ub = unpack(b, fmt, env);
+    if alt && ua.kind == Kind::Zero && ub.kind == Kind::Zero && ua.sign != ub.sign {
+        return fmt.zero(ub.sign);
+    }
+    if alt && (ua.is_nan() || ub.is_nan()) {
+        env.raise(IOC);
+        return if ub.kind == Kind::Zero {
+            fmt.zero(ub.sign)
+        } else {
+            b
+        };
+    }
     if let Some(r) = process_nans2(a, &ua, b, &ub, fmt, env) {
         return r;
     }
+    env.denorms(fmt, &[&ua, &ub]);
     let ord = cmp_values(&ua, &ub);
     let pick_a = if max {
         ord == std::cmp::Ordering::Greater
@@ -905,6 +998,15 @@ pub(crate) fn max_min(a: u64, b: u64, max: bool, num: bool, fmt: Fmt, env: &mut 
         } else {
             ua.sign || ub.sign
         }),
+        _ if alt => {
+            let mut keep = Env {
+                fpcr: env.fpcr & !(FPCR_FZ | FPCR_FZ16),
+                fpsr: env.fpsr,
+            };
+            let r = round(u.sign, u128::from(u.mant), u.exp, false, fmt, &mut keep);
+            env.fpsr = keep.fpsr;
+            r
+        }
         _ => round(u.sign, u128::from(u.mant), u.exp, false, fmt, env),
     }
 }
@@ -949,6 +1051,7 @@ pub(crate) fn compare(a: u64, b: u64, signal: bool, fmt: Fmt, env: &mut Env) -> 
         }
         return 0b0011;
     }
+    env.denorms(fmt, &[&ua, &ub]);
     match cmp_values(&ua, &ub) {
         std::cmp::Ordering::Equal => 0b0110,
         std::cmp::Ordering::Less => 0b1000,
@@ -974,6 +1077,7 @@ pub(crate) fn compare_op(a: u64, b: u64, op: Cmp, fmt: Fmt, env: &mut Env) -> bo
         }
         return false;
     }
+    env.denorms(fmt, &[&ua, &ub]);
     let ord = cmp_values(&ua, &ub);
     match op {
         Cmp::Eq => ord == std::cmp::Ordering::Equal,
@@ -1302,7 +1406,7 @@ pub(crate) fn convert(a: u64, from: Fmt, to: Fmt, mode: Rounding, env: &mut Env)
             let r = if alt_hp {
                 to.zero(u.sign)
             } else if env.dn() {
-                to.default_nan()
+                env.dnan(to)
             } else {
                 // FPConvertNaN: keep the sign and the top payload bits.
                 let payload = a & from.frac_mask() & !(1 << (from.f - 1));
@@ -1328,6 +1432,7 @@ pub(crate) fn convert(a: u64, from: Fmt, to: Fmt, mode: Rounding, env: &mut Env)
         }
         Kind::Zero => to.zero(u.sign),
         Kind::Finite => {
+            env.denorms(from, &[&u]);
             let fz = env.fz_cv(to);
             round_full(
                 u.sign,
@@ -1367,6 +1472,7 @@ fn bf_unpack(bits: u64) -> Un {
         sign,
         mant,
         exp,
+        denorm: false,
     }
 }
 
@@ -1396,12 +1502,12 @@ fn bf_round(sign: bool, sig: u128, exp: i32, sticky: bool) -> u64 {
 
 /// `BFMul`: single-precision product of two single-precision values under the
 /// BF16 rules.
-fn bf_mul(a: u64, b: u64) -> u64 {
+fn bf_mul(a: u64, b: u64, dnan: u64) -> u64 {
     let (ua, ub) = (bf_unpack(a), bf_unpack(b));
     let sign = ua.sign ^ ub.sign;
     match (ua.kind, ub.kind) {
-        (Kind::QNaN, _) | (_, Kind::QNaN) => S.default_nan(),
-        (Kind::Inf, Kind::Zero) | (Kind::Zero, Kind::Inf) => S.default_nan(),
+        (Kind::QNaN, _) | (_, Kind::QNaN) => dnan,
+        (Kind::Inf, Kind::Zero) | (Kind::Zero, Kind::Inf) => dnan,
         (Kind::Inf, _) | (_, Kind::Inf) => S.infinity(sign),
         (Kind::Zero, _) | (_, Kind::Zero) => S.zero(sign),
         _ => bf_round(
@@ -1414,11 +1520,11 @@ fn bf_mul(a: u64, b: u64) -> u64 {
 }
 
 /// `BFAdd`: single-precision sum under the BF16 rules.
-fn bf_add(a: u64, b: u64) -> u64 {
+fn bf_add(a: u64, b: u64, dnan: u64) -> u64 {
     let (ua, ub) = (bf_unpack(a), bf_unpack(b));
     match (ua.kind, ub.kind) {
-        (Kind::QNaN, _) | (_, Kind::QNaN) => S.default_nan(),
-        (Kind::Inf, Kind::Inf) if ua.sign != ub.sign => S.default_nan(),
+        (Kind::QNaN, _) | (_, Kind::QNaN) => dnan,
+        (Kind::Inf, Kind::Inf) if ua.sign != ub.sign => dnan,
         (Kind::Inf, _) => S.infinity(ua.sign),
         (_, Kind::Inf) => S.infinity(ub.sign),
         (Kind::Zero, Kind::Zero) if ua.sign == ub.sign => S.zero(ua.sign),
@@ -1440,9 +1546,50 @@ fn bf_add(a: u64, b: u64) -> u64 {
 }
 
 /// `BFDotAdd`: `addend + a0·b0 + a1·b1` with BF16 inputs (`BFDOT`/`BFMMLA`).
-pub(crate) fn bf_dot_add(addend: u64, a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
-    let prod = bf_add(bf_mul(a0 << 16, b0 << 16), bf_mul(a1 << 16, b1 << 16));
-    bf_add(addend, prod)
+/// Only the default NaN's sign (`FPCR.AH`) depends on `env`.
+pub(crate) fn bf_dot_add(addend: u64, a0: u64, a1: u64, b0: u64, b1: u64, env: Env) -> u64 {
+    let dnan = env.dnan(S);
+    let prod = bf_add(
+        bf_mul(a0 << 16, b0 << 16, dnan),
+        bf_mul(a1 << 16, b1 << 16, dnan),
+        dnan,
+    );
+    bf_add(addend, prod, dnan)
+}
+
+/// `BFMulAddH` (`BFMLALB`/`BFMLALT`): `addend + a·b` in single precision
+/// from BF16 multiplicands (given in the top half of single-precision
+/// values); under `AH` it flushes, rounds to nearest and raises nothing.
+pub(crate) fn bf_mul_add(addend: u64, a: u64, b: u64, env: &mut Env) -> u64 {
+    alt_quiet(env, true, |env| mul_add(addend, a, b, S, env))
+}
+
+/// `FPConvertBF` (`BFCVT`, `BFCVTN`): single precision to BF16 (in the low
+/// bits) with rounding `mode`; under `AH` it flushes, rounds to nearest and
+/// raises nothing.
+pub(crate) fn to_bf16(a: u64, mode: Rounding, env: &mut Env) -> u64 {
+    let mode = if env.ah() { Rounding::TieEven } else { mode };
+    alt_quiet(env, true, |env| convert(a, S, BF, mode, env))
+}
+
+// ---- sign operations ---------------------------------------------------------
+
+/// `FPNeg`: flip the sign, except of a NaN under `AH`.
+pub(crate) fn neg(a: u64, fmt: Fmt, env: Env) -> u64 {
+    if env.ah() && fmt.is_nan(a) {
+        a
+    } else {
+        a ^ fmt.sign_bit()
+    }
+}
+
+/// `FPAbs`: clear the sign, except of a NaN under `AH`.
+pub(crate) fn abs(a: u64, fmt: Fmt, env: Env) -> u64 {
+    if env.ah() && fmt.is_nan(a) {
+        a
+    } else {
+        a & !fmt.sign_bit()
+    }
 }
 
 // ---- estimates -------------------------------------------------------------------
@@ -1469,8 +1616,13 @@ fn rsqrt_estimate(a: u64) -> u64 {
     b.div_ceil(2) // round to nearest
 }
 
-/// `FPRecipEstimate` (`FRECPE`).
+/// `FPRecipEstimate` (`FRECPE`); under `AH` it flushes, rounds to nearest
+/// and raises nothing.
 pub(crate) fn recip_est(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
+    alt_quiet(env, true, |env| recip_est_with(a, fmt, env))
+}
+
+fn recip_est_with(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
     let u = unpack(a, fmt, env);
     let f = fmt.f;
     match u.kind {
@@ -1525,8 +1677,12 @@ pub(crate) fn recip_est(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
     fmt.signed(u.sign, ((result_exp as u64) << f) | (fraction >> (52 - f)))
 }
 
-/// `FPRSqrtEstimate` (`FRSQRTE`).
+/// `FPRSqrtEstimate` (`FRSQRTE`); under `AH` it flushes and raises nothing.
 pub(crate) fn rsqrt_est(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
+    alt_quiet(env, false, |env| rsqrt_est_with(a, fmt, env))
+}
+
+fn rsqrt_est_with(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
     let u = unpack(a, fmt, env);
     let f = fmt.f;
     match u.kind {
@@ -1537,7 +1693,7 @@ pub(crate) fn rsqrt_est(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
         }
         _ if u.sign => {
             env.raise(IOC);
-            return fmt.default_nan();
+            return env.dnan(fmt);
         }
         Kind::Inf => return fmt.zero(false),
         Kind::Finite => {}
@@ -1562,8 +1718,13 @@ pub(crate) fn rsqrt_est(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
     ((result_exp as u64) << f) | ((estimate & 0xff) << (f - 8))
 }
 
-/// `FPRecpX` (`FRECPX`): reciprocal exponent.
+/// `FPRecpX` (`FRECPX`): reciprocal exponent; under `AH` it flushes and
+/// raises nothing.
 pub(crate) fn recpx(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
+    alt_quiet(env, false, |env| recpx_with(a, fmt, env))
+}
+
+fn recpx_with(a: u64, fmt: Fmt, env: &mut Env) -> u64 {
     let u = unpack(a, fmt, env);
     if u.is_nan() {
         return process_nan(a, u.kind, fmt, env);
@@ -1705,6 +1866,80 @@ mod tests {
             u64::from((-2i32) as u32)
         );
         assert_eq!(e.fpsr, IXC);
+    }
+
+    /// `FEAT_AFP`: each expectation was checked against `FADD`/`FMUL`/
+    /// `FMAX`/`FMAXNM`/`FMIN`/`FNEG`/`FABS`/`FRECPE`/`FRSQRTE`/`FRECPS` on an
+    /// Apple M5 with the same `FPCR`.
+    #[test]
+    fn afp_fiz_and_ah() {
+        const AH: u32 = FPCR_AH;
+        const FZ: u32 = FPCR_FZ;
+        type Op = fn(u64, u64, &mut Env) -> u64;
+        let fadd: Op = |a, b, e| add(a, b, false, S, e);
+        let fmul: Op = |a, b, e| mul(a, b, false, S, e);
+        let fmax: Op = |a, b, e| max_min(a, b, true, false, S, e);
+        let fmin: Op = |a, b, e| max_min(a, b, false, false, S, e);
+        let fmaxnm: Op = |a, b, e| max_min(a, b, true, true, S, e);
+        let frecpe: Op = |a, _, e| recip_est(a, S, e);
+        let frsqrte: Op = |a, _, e| rsqrt_est(a, S, e);
+        let frecps: Op = |a, b, e| step_fused(a, b, false, S, e);
+        let tiny = 1; // the smallest single-precision subnormal
+        let (one, inf, q, sn) = (0x3F80_0000, 0x7F80_0000, 0x7FC0_0001, 0x7F80_0002);
+        // (1 − 2^-23)·(2^-126 + 2^-149): tiny before rounding, not after.
+        let (ta, tb) = (0x3F7F_FFFE, 0x0080_0001);
+        #[rustfmt::skip]
+        let cases: &[(&str, Op, u32, u64, u64, u64, u32)] = &[
+            // FIZ flushes inputs silently; FZ alone raises IDC.
+            ("fadd", fadd, FPCR_FIZ, tiny, 0, 0, 0),
+            ("fadd", fadd, FZ, tiny, 0, 0, IDC),
+            // AH: FZ flushes outputs only; a denormal input raises IDC.
+            ("fadd", fadd, AH | FZ, tiny, tiny, 0, IDC | IXC | UFC),
+            ("fadd", fadd, AH, tiny, tiny, 2, IDC),
+            ("fadd", fadd, AH, tiny, one, one, IDC | IXC),
+            // AH: negative default NaN; of two NaNs the first wins.
+            ("fmul", fmul, AH, inf, 0, 0xFFC0_0000, IOC),
+            ("fmul", fmul, 0, inf, 0, 0x7FC0_0000, IOC),
+            ("fadd", fadd, AH, q, sn, q, IOC),
+            ("fadd", fadd, 0, q, sn, 0x7FC0_0002, IOC),
+            ("fadd", fadd, AH | FPCR_DN, q, sn, 0xFFC0_0000, IOC),
+            // AH: FMAX/FMIN give the second operand for any NaN or for
+            // opposite zeros, and keep a denormal; FMAXNM still picks.
+            ("fmax", fmax, AH, 0x7FC0_0000, one, one, IOC),
+            ("fmax", fmax, AH, one, 0x7F80_0001, 0x7F80_0001, IOC),
+            ("fmax", fmax, AH, 0, 0x8000_0000, 0x8000_0000, 0),
+            ("fmax", fmax, AH, 0x8000_0000, 0, 0, 0),
+            ("fmin", fmin, AH, 0, 0x8000_0000, 0x8000_0000, 0),
+            ("fmax", fmax, AH | FZ, tiny, 0, tiny, IDC),
+            ("fmaxnm", fmaxnm, AH, q, 0x7FC0_0002, q, 0),
+            ("fmaxnm", fmaxnm, AH, q, one, one, 0),
+            // AH: estimates and steps flush and raise nothing.
+            ("frecpe", frecpe, AH, 0, 0, inf, 0),
+            ("frecpe", frecpe, 0, 0, 0, inf, DZC),
+            ("frecpe", frecpe, AH, tiny, 0, inf, 0),
+            ("frecpe", frecpe, AH, 0x7F80_0001, 0, q, 0),
+            ("frsqrte", frsqrte, AH, 0xBF80_0000, 0, 0xFFC0_0000, 0),
+            ("frecps", frecps, AH, inf, 0, 0x4000_0000, 0),
+            // AH: tininess is detected after rounding.
+            ("fmul", fmul, AH, ta, tb, 0x0080_0000, IXC),
+            ("fmul", fmul, 0, ta, tb, 0x0080_0000, IXC | UFC),
+            ("fmul", fmul, AH | FZ, ta, tb, 0x0080_0000, IXC),
+            ("fmul", fmul, FZ, ta, tb, 0, UFC),
+        ];
+        for &(name, op, fpcr, a, b, want, flags) in cases {
+            let mut e = Env { fpcr, fpsr: 0 };
+            let got = op(a, b, &mut e);
+            assert_eq!(
+                (got, e.fpsr),
+                (want, flags),
+                "{name} {a:#x} {b:#x} fpcr={fpcr:#x}"
+            );
+        }
+        // AH: FNEG/FABS leave a NaN alone.
+        let ah = Env { fpcr: AH, fpsr: 0 };
+        assert_eq!(neg(q, S, ah), q);
+        assert_eq!(neg(q, S, env()), 0xFFC0_0001);
+        assert_eq!(abs(0xFFC0_0001, S, ah), 0xFFC0_0001);
     }
 
     #[test]
