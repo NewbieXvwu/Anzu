@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 
+use anzu_abi::uapi::{RLIMIT_NOFILE, rlimit64};
+
 use super::signal::TaskSignals;
 use crate::attrs::ProcessAttrs;
 use crate::cpu::CpuModel;
@@ -104,6 +106,29 @@ impl Process {
 
     pub fn pid(&self) -> i32 {
         self.pid.load(Ordering::Relaxed)
+    }
+
+    /// Reads resource limit `resource` and, with `new`, sets it, as Linux's
+    /// `do_prlimit` does (kernel/sys.c); `privileged` is the caller's
+    /// `CAP_SYS_RESOURCE`. A new `RLIMIT_NOFILE` soft limit bounds the
+    /// descriptor table from then on. Returns the previous limit.
+    pub fn prlimit(
+        &self,
+        resource: u32,
+        new: Option<rlimit64>,
+        privileged: bool,
+    ) -> Result<rlimit64, i64> {
+        let mut attrs = self.attrs.lock().unwrap();
+        let old = attrs.rlimits.prlimit64(resource, new, privileged)?;
+        if let Some(new) = new
+            && resource == RLIMIT_NOFILE
+        {
+            // Taken under the limits' lock, so the table's bound follows
+            // the last change.
+            let limit = usize::try_from(new.rlim_cur).unwrap_or(usize::MAX);
+            self.files.lock().unwrap().set_limit(limit);
+        }
+        Ok(old)
     }
 
     /// A child of `parent` with process id `pid` and copies of its state,
