@@ -77,6 +77,16 @@ impl ProcessSignals {
     }
 }
 
+// Opt-in diagnostic for a single static image. Sample the interrupted
+// host PC before converting it to a guest context. No locks or I/O in
+// the handler, and no dependency on what the guest sees after recovery.
+static STUB_RANGE: std::sync::OnceLock<std::ops::Range<u64>> = std::sync::OnceLock::new();
+static STUB_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn trace_stub_range(start: u64, len: u64) {
+    let _ = STUB_RANGE.set(start..start + len);
+}
+
 static SME: AtomicBool = AtomicBool::new(false);
 /// Set once a second guest process exists: every host signal then reaches
 /// the runtime, which applies the action of the process it arrives in.
@@ -551,9 +561,35 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     }
 }
 
+// A stub may straddle a page and a non-stub PC may be at the end
+// of a mapping. Probe without dereferencing unchecked addresses or
+// taking a guest VM lock in the signal handler.
+fn probe<const N: usize>(address: u64) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    let mut copied = 0;
+    // SAFETY: Mach checks the source. The destination covers N bytes.
+    let kr = unsafe {
+        mach2::vm::mach_vm_read_overwrite(
+            mach2::traps::mach_task_self(),
+            address,
+            N as u64,
+            bytes.as_mut_ptr() as u64,
+            &mut copied,
+        )
+    };
+    (kr == 0 && copied == N as u64).then_some(bytes)
+}
+
 /// In the host handler, with guest code interrupted at `mc` (of `uc`):
 /// delivers the next pending signal the mask lets through, if any.
 fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t) {
+    // Entry spills registers before setting in_host and reloads them
+    // after clearing it. Leave the signal pending across those windows.
+    let entries =
+        entry::anzu_syscall_entry as *const () as u64..entry::anzu_entries_end as *const () as u64;
+    if entries.contains(&mc.__ss.__pc) {
+        return;
+    }
     let Some((s, linfo)) = take_pending() else {
         return;
     };
@@ -565,7 +601,18 @@ fn deliver_pending(mc: &mut libc::__darwin_mcontext64, uc: *mut libc::ucontext_t
         default_action_in_handler(s, uc);
         return;
     }
-    let ctx = from_mcontext(mc);
+    if to_darwin(s) == Some(libc::SIGUSR1 as u32)
+        && STUB_RANGE.get().is_some_and(|r| r.contains(&mc.__ss.__pc))
+    {
+        STUB_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut ctx = from_mcontext(mc);
+    let _ = crate::stub::recover(
+        &mut ctx,
+        |a| probe(a).map(u32::from_le_bytes),
+        |a| probe(a).map(u64::from_le_bytes),
+        tp_slot,
+    );
     let mask = thread().mask;
     let (at, bytes, handler) = prepare(&ctx, s, &linfo, mask);
     // SAFETY: below the guest stack pointer; this handler runs on the
@@ -719,6 +766,12 @@ pub(super) fn wait_for_signal(timeout: Option<Duration>) -> Option<Duration> {
 /// Answers the system call `frame` holds, then delivers what is pending.
 pub(super) fn syscall(frame: &mut Frame) {
     let nr = frame.x[8] as u32;
+    if nr == nr::EXIT_GROUP && STUB_RANGE.get().is_some() {
+        eprintln!(
+            "anzu: SIGUSR1 stub samples: {}",
+            STUB_HITS.load(Ordering::Relaxed)
+        );
+    }
     let args = [
         frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
     ];

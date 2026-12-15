@@ -131,6 +131,9 @@ global_asm!(
     ANZU_ENTRY _anzu_syscall_entry, 0
     ANZU_ENTRY _anzu_syscall_entry_sme, 1
 
+    .globl _anzu_entries_end
+_anzu_entries_end:
+
     // anzu_enter(entry, sp, tp, sme): jumps to a guest entry point with the
     // registers Linux gives a new program (all zero), never returns.
     .globl _anzu_enter
@@ -207,6 +210,7 @@ _anzu_restore_rt_sme:
 unsafe extern "C" {
     pub fn anzu_syscall_entry();
     pub fn anzu_syscall_entry_sme();
+    pub fn anzu_entries_end();
     pub fn anzu_enter(entry: u64, sp: u64, tp: u64, sme: u64) -> !;
     pub fn anzu_switch_trap() -> !;
     pub fn anzu_restore_rt();
