@@ -319,8 +319,10 @@ impl<F: Filesystems> MountTable<F> {
     /// into the topmost mount at every mount point and out of a mount's
     /// root at `..`, as path_resolution(7) describes. `follow` follows a
     /// final symbolic link; a trailing slash always does and requires a
-    /// directory. The start is taken as is: a mount stacked on the root
-    /// itself is entered by the first component below it, not by `/`.
+    /// directory, and so does a trailing slash on the target of a link
+    /// that ends the path. The start is taken as is: a mount stacked on
+    /// the root itself is entered by the first component below it, not
+    /// by `/`.
     pub fn resolve(&self, root: &Loc, cwd: &Loc, path: &str, follow: bool) -> Result<Loc, i64> {
         if path.is_empty() {
             return Err(-ENOENT);
@@ -328,7 +330,7 @@ impl<F: Filesystems> MountTable<F> {
         if path.len() >= PATH_MAX {
             return Err(-ENAMETOOLONG);
         }
-        let must_dir = path.ends_with('/');
+        let mut must_dir = path.ends_with('/');
         let follow_last = follow || must_dir;
         let mut loc = if path.starts_with('/') {
             root.clone()
@@ -363,6 +365,14 @@ impl<F: Filesystems> MountTable<F> {
                             }
                             if target.starts_with('/') {
                                 loc = root.clone();
+                            }
+                            // A target ending in "/" requires its last
+                            // component to be a directory, like a trailing
+                            // slash on the path itself. When components
+                            // follow the target, their lookup already
+                            // requires that component to be a directory.
+                            if todo.is_empty() && target.ends_with('/') {
+                                must_dir = true;
                             }
                             push_components(&mut todo, &target);
                             kind = NodeKind::Dir;
@@ -651,11 +661,15 @@ impl<F: Filesystems> MountTable<F> {
 
     /// umount2(2). `in_use` says whether a mount still has open files or
     /// working directories in it; such a mount fails with `EBUSY` unless
-    /// `MNT_DETACH` is given. `MNT_FORCE` is accepted and changes nothing:
-    /// Linux does the same for filesystems with no forced-unmount hook,
-    /// which is every filesystem Anzu provides. A lazily unmounted tree is
-    /// gone from the table at once; the caller keeps whatever references
-    /// its open files hold.
+    /// `MNT_DETACH` is given. `MNT_EXPIRE` needs an idle mount for the
+    /// first mark too: a busy attempt fails with `EBUSY` and does not set
+    /// the mark, an idle attempt sets it and fails with `EAGAIN`, and a
+    /// second idle attempt unmounts, as `do_umount()` in `fs/namespace.c`
+    /// and umount2(2) require. `MNT_FORCE` is accepted and changes
+    /// nothing: Linux does the same for filesystems with no
+    /// forced-unmount hook, which is every filesystem Anzu provides. A
+    /// lazily unmounted tree is gone from the table at once; the caller
+    /// keeps whatever references its open files hold.
     pub fn umount(
         &mut self,
         who: &Caller,
@@ -690,6 +704,13 @@ impl<F: Filesystems> MountTable<F> {
         if flags & MNT_EXPIRE != 0 {
             if id == who.root.mnt || flags & (MNT_FORCE | MNT_DETACH) != 0 {
                 return Err(-EINVAL);
+            }
+            // do_umount() in fs/namespace.c checks for child mounts and
+            // extra references (open files, working directories) and
+            // returns EBUSY before it sets the expiry mark, so a busy
+            // attempt leaves the mount unmarked.
+            if !self.children(id).is_empty() || in_use(id) {
+                return Err(-EBUSY);
             }
             if !marked.contains(&id) {
                 m.expiry_mark.set(true);
@@ -2461,10 +2482,15 @@ mount /dev/fuse /mnt/user/0/emulated fuse nosuid,nodev,noexec,noatime -
         assert_eq!(e.umount("/t/s", 0), Err(-EINVAL));
         assert_eq!(e.umount("/nope", 0), Err(-ENOENT));
         assert_eq!(e.umount("/t", 0x100), Err(-EINVAL));
-        // MNT_EXPIRE marks first, then unmounts an untouched mount; it
-        // does not combine with MNT_FORCE or MNT_DETACH.
+        // MNT_EXPIRE marks an idle mount first, then unmounts it when
+        // untouched; it does not combine with MNT_FORCE or MNT_DETACH.
         e.tmpfs("/t/e");
         assert_eq!(e.umount("/t/e", MNT_EXPIRE | MNT_DETACH), Err(-EINVAL));
+        assert_eq!(e.umount("/t/e", MNT_EXPIRE | MNT_FORCE), Err(-EINVAL));
+        assert_eq!(e.umount("/t/e", MNT_EXPIRE), Err(-EAGAIN));
+        // Any access through the mount clears the mark, so the next
+        // expiry call marks it again.
+        e.at("/t/e");
         assert_eq!(e.umount("/t/e", MNT_EXPIRE), Err(-EAGAIN));
         e.umount("/t/e", MNT_EXPIRE).unwrap();
         // Busy with a child mount or an open file, unless lazy.
@@ -2492,6 +2518,38 @@ mount /dev/fuse /mnt/user/0/emulated fuse nosuid,nodev,noexec,noatime -
         e.creds = Creds::new(1000, 1000);
         assert_eq!(e.umount("/nope", 0), Err(-ENOENT));
         assert_eq!(e.umount("/t", 0), Err(-EPERM));
+    }
+
+    #[test]
+    fn mnt_expire_requires_idle_mount() {
+        // fs/namespace.c do_umount() checks for child mounts and extra
+        // references (open files, working directories) before it sets
+        // mnt_expiry_mark, and returns EBUSY on a busy mount. A busy
+        // first attempt therefore leaves no mark behind: the idle attempt
+        // marks it and returns EAGAIN, and the next idle attempt unmounts.
+        // Measured on Linux 7.2 (arm64): busy -> EBUSY (16), idle -> EAGAIN
+        // (11), idle -> 0.
+        let mut e = env_with_t();
+        e.mkdir(&["/t/a", "/t/b"]);
+        // A child mount makes its parent busy.
+        e.tmpfs("/t/a");
+        e.mkdir(&["/t/a/k"]);
+        e.tmpfs("/t/a/k");
+        assert_eq!(e.umount("/t/a", MNT_EXPIRE), Err(-EBUSY));
+        e.umount("/t/a/k", 0).unwrap();
+        assert_eq!(e.umount("/t/a", MNT_EXPIRE), Err(-EAGAIN));
+        e.umount("/t/a", MNT_EXPIRE).unwrap();
+        assert!(!e.has("/t/a"));
+        // Open files or a working directory: the caller's in-use predicate.
+        e.tmpfs("/t/b");
+        let b = entries(&e, "/t/b")[0].0;
+        assert_eq!(
+            e.t.umount(who!(e), "/t/b", MNT_EXPIRE, &|id| id == b),
+            Err(-EBUSY)
+        );
+        assert_eq!(e.umount("/t/b", MNT_EXPIRE), Err(-EAGAIN));
+        e.umount("/t/b", MNT_EXPIRE).unwrap();
+        assert!(!e.has("/t/b"));
     }
 
     #[test]
@@ -2714,6 +2772,68 @@ mount /dev/fuse /mnt/user/0/emulated fuse nosuid,nodev,noexec,noatime -
         assert_eq!(info.lines().count(), 1);
         assert!(info.contains(" / / rw,relatime - tmpfs x2 rw"));
         assert_eq!(e.t.mounts(&e.root), "x2 / tmpfs rw,relatime 0 0\n");
+    }
+
+    #[test]
+    fn terminal_symlink_trailing_slash_requires_directory() {
+        // A link target that ends in "/" requires the target to resolve to
+        // a directory: Linux stat() of such a link fails with ENOTDIR (20),
+        // and the requirement holds through chained links. A trailing slash
+        // on a target that has components left after it only requires that
+        // target to be a directory, not the final result. Measured on
+        // Linux 7.2 (arm64).
+        let mut e = env_with_t();
+        e.mkdir(&["/t/d", "/t/d/dir"]);
+        e.touch("/t/d/leaf");
+        e.touch("/t/d/dir/leaf");
+        e.node("/t/d/to_leaf", NodeKind::Symlink("leaf/".into()));
+        e.node("/t/d/chain", NodeKind::Symlink("to_leaf".into()));
+        e.node("/t/d/chain2", NodeKind::Symlink("leaf/".into()));
+        e.node("/t/d/to_dir", NodeKind::Symlink("dir/".into()));
+        e.node("/t/d/inner", NodeKind::Symlink("leaf".into()));
+        e.node("/t/d/outer", NodeKind::Symlink("inner/".into()));
+        for p in [
+            "/t/d/to_leaf",
+            "/t/d/to_leaf/",
+            "/t/d/chain",
+            "/t/d/chain2",
+            "/t/d/outer",
+        ] {
+            assert_eq!(e.t.resolve(&e.root, &e.cwd, p, true), Err(-ENOTDIR), "{p}");
+        }
+        // Controls: no-follow resolves the link itself (a trailing slash on
+        // the path still follows it); a link to a directory resolves; a
+        // target ending in "/" before more components does not require the
+        // final component to be a directory.
+        let d = e.at("/t/d");
+        assert_eq!(
+            e.t.resolve(&e.root, &e.cwd, "/t/d/to_leaf", false),
+            Ok(Loc {
+                mnt: d.mnt,
+                path: "/d/to_leaf".into()
+            })
+        );
+        assert_eq!(
+            e.t.resolve(&e.root, &e.cwd, "/t/d/to_leaf/", false),
+            Err(-ENOTDIR)
+        );
+        assert_eq!(e.at("/t/d/to_dir"), e.at("/t/d/dir"));
+        assert_eq!(e.at("/t/d/to_dir/"), e.at("/t/d/dir"));
+        assert_eq!(e.at("/t/d/to_dir/leaf"), e.at("/t/d/dir/leaf"));
+        assert_eq!(e.at("/t/d/to_dir/.."), e.at("/t/d"));
+        // "leaf/." and "leaf/.." require leaf to be a directory too.
+        e.node("/t/d/dot", NodeKind::Symlink("leaf/.".into()));
+        e.node("/t/d/dotdot", NodeKind::Symlink("leaf/..".into()));
+        assert_eq!(
+            e.t.resolve(&e.root, &e.cwd, "/t/d/dot", true),
+            Err(-ENOTDIR)
+        );
+        assert_eq!(
+            e.t.resolve(&e.root, &e.cwd, "/t/d/dotdot", true),
+            Err(-ENOTDIR)
+        );
+        e.node("/t/d/dir_dotdot", NodeKind::Symlink("dir/..".into()));
+        assert_eq!(e.at("/t/d/dir_dotdot"), e.at("/t/d"));
     }
 
     fn cwd_top(e: &Env) -> Loc {
