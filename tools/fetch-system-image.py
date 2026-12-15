@@ -381,6 +381,11 @@ def filesystem_config(z):
 
 def fetch_aosp(args, rootfs):
     """Unpack the wanted part of the AOSP build's target files into rootfs."""
+    if args.only and "" in args.only:
+        raise SystemExit("--only expects a path; use / for the whole tree")
+    only = [p.strip("/") for p in args.only or []]
+    if "" in only:  # A root selector includes every enabled tree, even when repeated.
+        only = []
     trees = dict(AOSP_TREES)
     if args.product:
         trees["PRODUCT/"] = "product/"
@@ -389,7 +394,6 @@ def fetch_aosp(args, rootfs):
     remote = RemoteFile(args.build, args.target, artifact)
     z = zipfile.ZipFile(io.BufferedReader(remote, 1 << 16))
     modes = filesystem_config(z)
-    only = [p.strip("/") for p in args.only or []]
 
     def wanted(path):
         return not only or any(path == p or path.startswith(p + "/") or p.startswith(path + "/")
@@ -442,7 +446,7 @@ def main():
     ap.add_argument("--build", default=AOSP_BUILD, help="ci.android.com build id")
     ap.add_argument("--target", default=AOSP_TARGET, help="ci.android.com target")
     ap.add_argument("--only", action="append", metavar="PATH",
-                    help="with --source aosp, fetch only this path in the root (repeatable)")
+                    help="with --source aosp, fetch only this path (repeatable; / selects the whole tree)")
     ap.add_argument("--out", help="default: work/images/<release>")
     ap.add_argument("--apex", action="append", help="APEX to unpack (repeatable; "
                     "'all' for every one); default: " + ", ".join(DEFAULT_APEXES))
