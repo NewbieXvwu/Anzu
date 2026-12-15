@@ -88,7 +88,7 @@ const UNCONNECTED_UCRED: ucred = ucred {
 /// Types that may contain an `Arc<UnixSocket<Self>>` should override
 /// [`as_unix_socket`](Self::as_unix_socket) so [`collect_garbage`] can break
 /// reference cycles of sockets in flight.
-pub trait UnixFile: Send + Sync + 'static {
+pub trait UnixFile: Send + Sync + Clone + 'static {
     /// Returns the underlying `Arc<UnixSocket<Self>>` if this file handle
     /// refers to a Unix-domain socket.
     fn as_unix_socket(&self) -> Option<&Arc<UnixSocket<Self>>>
@@ -337,6 +337,15 @@ impl<F: UnixFile> InflightFile<F> {
             sock.inner.inflight.fetch_sub(1, Ordering::SeqCst);
         }
         f
+    }
+
+    /// Returns a new reference to the queued file without consuming the
+    /// queued one, for `MSG_PEEK` (`unix_peek_fds` in Linux).
+    ///
+    /// The duplicate is an ordinary file reference, not a new in-flight
+    /// reference: the queued original keeps its `inflight` accounting.
+    fn peek_dup(&self) -> F {
+        self.file.as_ref().unwrap().clone()
     }
 }
 
@@ -707,6 +716,12 @@ impl<F: UnixFile> Message<F> {
             .drain(..)
             .map(InflightFile::into_inner)
             .collect()
+    }
+
+    /// Duplicates each queued reference for a `MSG_PEEK` receive, leaving the
+    /// queued references and their `inflight` accounting in place.
+    fn peek_rights(&self) -> Vec<F> {
+        self.rights.iter().map(InflightFile::peek_dup).collect()
     }
 }
 
@@ -2407,7 +2422,10 @@ impl<F: UnixFile> UnixSocket<F> {
                     out_flags,
                     sender: front.sender.clone(),
                     ancillary: Ancillary {
-                        rights: Vec::new(),
+                        // Peeking duplicates the queued file references; the
+                        // queued message keeps the originals and their
+                        // in-flight accounting (Linux `unix_peek_fds`).
+                        rights: front.peek_rights(),
                         creds: front.creds,
                     },
                     freed_space: false,
@@ -2461,13 +2479,16 @@ impl<F: UnixFile> UnixSocket<F> {
         if peek {
             let mut copied = 0usize;
             let mut first_creds: Option<ucred> = None;
-            let mut first_had_rights = false;
+            let mut first_rights: Vec<F> = Vec::new();
             for (idx, msg) in st.recv_q.iter().enumerate() {
                 if idx == 0 {
                     first_creds = msg.creds;
-                    first_had_rights = msg.has_rights();
+                    // A peek duplicates the rights carried by the first
+                    // message; only that message can carry them (Linux
+                    // `unix_peek_fds`).
+                    first_rights = msg.peek_rights();
                 } else if msg.has_rights()
-                    || first_had_rights
+                    || !first_rights.is_empty()
                     || (passcred && !ucred_eq(first_creds, msg.creds))
                 {
                     break;
@@ -2487,7 +2508,7 @@ impl<F: UnixFile> UnixSocket<F> {
                 out_flags: 0,
                 sender: None,
                 ancillary: Ancillary {
-                    rights: Vec::new(),
+                    rights: first_rights,
                     creds: first_creds,
                 },
                 freed_space: false,
