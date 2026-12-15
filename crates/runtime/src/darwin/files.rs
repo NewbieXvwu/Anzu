@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use anzu_abi::errno::*;
 
 use super::binder;
+use super::drm;
 use super::fs::Dir;
 use super::propsock::PropSock;
 use crate::epoll::Epoll;
@@ -42,6 +43,10 @@ pub(super) struct File {
     /// The binder process it opened, if it is a binder device file; that
     /// process closes with the file.
     pub binder: Option<binder::Open>,
+    /// Open DRM device file (`/dev/dri/renderD128` or `/dev/dri/card0`).
+    pub drm: Option<drm::Open>,
+    /// True when this descriptor backs a synthetic directory (`/dev/dri`, `/sys/...`).
+    pub synthetic_dir: bool,
     pub object: Option<Object>,
 }
 
@@ -67,6 +72,8 @@ impl File {
             path,
             dir: Mutex::new(None),
             binder: None,
+            drm: None,
+            synthetic_dir: false,
             object: None,
         }
     }

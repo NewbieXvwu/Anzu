@@ -1,0 +1,15 @@
+open nodes: ok
+fstat renderD128: ok
+fstat card0: ok
+version virtio_gpu: ok
+getparam CONTEXT_INIT: ok
+getparam RESOURCE_BLOB: ok
+context init first: ok
+context init second EEXIST: ok
+separate open context init: ok
+non-drm ioctl ENOTTY: ok
+close render2: ok
+closed fd ioctl EBADF: ok
+sysfs subsystem virtio: ok
+sysfs parent pci: ok
+readdir /dev/dri: ok

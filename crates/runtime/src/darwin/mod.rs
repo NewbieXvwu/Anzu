@@ -3,6 +3,7 @@
 //! the program.
 
 mod binder;
+mod drm;
 mod entry;
 mod events;
 mod fault;

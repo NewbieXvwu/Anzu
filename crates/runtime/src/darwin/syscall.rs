@@ -541,7 +541,10 @@ fn sleep(id: u64, flags: u64, req: u64, rem: u64) -> i64 {
 pub(super) fn linux_stat(s: &libc::stat, out: u64) -> i64 {
     let mut b = [0u8; 128];
     let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
-    put(0, &(s.st_dev as u64).to_le_bytes());
+    put(
+        0,
+        &crate::sysfs::darwin_to_linux_dev(s.st_dev).to_le_bytes(),
+    );
     put(8, &s.st_ino.to_le_bytes());
     put(16, &u32::from(s.st_mode).to_le_bytes());
     put(20, &u32::from(s.st_nlink).to_le_bytes());
@@ -552,7 +555,10 @@ pub(super) fn linux_stat(s: &libc::stat, out: u64) -> i64 {
     };
     put(24, &uid.to_le_bytes());
     put(28, &gid.to_le_bytes());
-    put(32, &(s.st_rdev as u64).to_le_bytes());
+    put(
+        32,
+        &crate::sysfs::darwin_to_linux_dev(s.st_rdev).to_le_bytes(),
+    );
     put(48, &s.st_size.to_le_bytes());
     put(56, &s.st_blksize.to_le_bytes());
     put(64, &s.st_blocks.to_le_bytes());
@@ -570,13 +576,6 @@ pub(super) fn linux_stat(s: &libc::stat, out: u64) -> i64 {
 fn on_file(fd: u64, f: impl FnOnce(&files::File) -> i64) -> i64 {
     match i32::try_from(fd).map_err(|_| EBADF).and_then(files::get) {
         Ok(file) => f(&file),
-        Err(e) => -e,
-    }
-}
-
-fn on_fd(fd: u64, f: impl FnOnce(i32) -> i64) -> i64 {
-    match i32::try_from(fd).map_err(|_| EBADF).and_then(files::get) {
-        Ok(file) => f(file.fd()),
         Err(e) => -e,
     }
 }
@@ -785,9 +784,9 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::EPOLL_PWAIT => super::events::epoll_pwait(a),
             nr::PPOLL => super::events::ppoll(a),
             nr::CLOSE => files::close(a[0] as i32),
-            nr::FSTAT => on_fd(a[0], |fd| {
+            nr::FSTAT => on_file(a[0], |f| {
                 let mut s: libc::stat = std::mem::zeroed();
-                let r = ret(libc::fstat(fd, &mut s).into());
+                let r = fs::fstat_file(f, &mut s);
                 if r == 0 { linux_stat(&s, a[1]) } else { r }
             }),
             nr::EXIT => super::signal::exit_thread((a[0] as i32 & 0xff) << 8),
@@ -892,6 +891,7 @@ fn handle(nr: u32, a: [u64; 6]) -> i64 {
             nr::IOCTL => match files::get(a[0] as i32) {
                 Ok(f) => super::uffd::ioctl(&f, a[1], a[2])
                     .or_else(|| super::binder::ioctl(&f, a[1], a[2]))
+                    .or_else(|| super::drm::ioctl(&f, a[1], a[2]))
                     .unwrap_or(-ENOTTY),
                 Err(e) => -e,
             },

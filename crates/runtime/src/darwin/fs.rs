@@ -9,6 +9,7 @@
 //! system properties ([`super::props`]).
 
 use std::ffi::CString;
+use std::os::fd::FromRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirEntryExt, FileTypeExt};
 use std::path::Path;
@@ -96,6 +97,11 @@ enum Target {
     Text(Vec<u8>),
     /// A binder device file.
     Device,
+    /// A DRM character device node (`/dev/dri/card0`, `/dev/dri/renderD128`),
+    /// identified by its minor number.
+    Drm(u32),
+    /// A synthetic directory with known child entries (`/dev/dri`, `/sys/...`).
+    SysDir(Vec<(&'static str, u8)>),
     /// A file of `/dev/__properties__` ([`super::props`]), by name.
     Prop(&'static str),
 }
@@ -160,6 +166,28 @@ impl Fs {
         let g = crate::vfs::normalize(&base, path);
         if super::binder::is_device(&g) {
             return Ok(Target::Device);
+        }
+        if let Some(minor) = super::drm::minor_of(&g) {
+            return Ok(Target::Drm(minor));
+        }
+        // Synthetic sysfs and `/dev/dri` resolve intermediate symlinks before
+        // collapsing `..` (matching Linux `path_lookupat`), keeping
+        // `/sys/fs/selinux` handled below.
+        if !g.starts_with(SELINUXFS) {
+            let raw = if path.starts_with('/') {
+                path.to_owned()
+            } else if base == "/" {
+                format!("/{path}")
+            } else {
+                format!("{base}/{path}")
+            };
+            if let Some(entry) = crate::sysfs::lookup(&raw, follow) {
+                return Ok(match entry {
+                    crate::sysfs::Entry::Dir(entries) => Target::SysDir(entries),
+                    crate::sysfs::Entry::Link(target) => Target::Link(target),
+                    crate::sysfs::Entry::Text(bytes) => Target::Text(bytes),
+                });
+            }
         }
         match super::props::lookup(&g) {
             Some(Some(name)) => return Ok(Target::Prop(name)),
@@ -346,8 +374,22 @@ pub fn openat(dirfd: i32, path: u64, flags: u64, mode: u64) -> i64 {
             Ok(Target::File(r)) => r,
             Ok(Target::Link(_)) => return -ELOOP,
             Ok(Target::Dir) => return -EACCES,
+            Ok(Target::SysDir(entries)) => {
+                let g = fs
+                    .base(dirfd, &path)
+                    .map(|b| crate::vfs::normalize(&b, &path))
+                    .unwrap_or_else(|_| path.clone());
+                return open_synthetic_dir(&g, &entries, f);
+            }
             Ok(Target::Text(t)) => return open_text(&t, f),
             Ok(Target::Device) => return super::binder::open(&path, f),
+            Ok(Target::Drm(_)) => {
+                let g = fs
+                    .base(dirfd, &path)
+                    .map(|b| crate::vfs::normalize(&b, &path))
+                    .unwrap_or_else(|_| path.clone());
+                return super::drm::open(&g, f);
+            }
             Ok(Target::Prop(name)) => {
                 return super::props::open(name, f);
             }
@@ -392,6 +434,31 @@ fn open_text(text: &[u8], f: i32) -> i64 {
         return -EIO;
     }
     files::install_host(fd, None, f & libc::O_CLOEXEC != 0)
+}
+
+/// Opens a synthetic directory (`/dev/dri`, `/sys/...`) so `opendir`/`readdir`
+/// and `fstat` work on it.
+fn open_synthetic_dir(guest: &str, children: &[(&'static str, u8)], f: i32) -> i64 {
+    if f & libc::O_ACCMODE != libc::O_RDONLY {
+        return -EISDIR;
+    }
+    // SAFETY: a plain open of `/dev/null` as the placeholder host handle.
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return errno();
+    }
+    let mut entries = vec![(1, 4, b".".to_vec()), (1, 4, b"..".to_vec())];
+    for (idx, (name, dt)) in children.iter().enumerate() {
+        entries.push(((idx + 2) as u64, *dt, name.as_bytes().to_vec()));
+    }
+    // SAFETY: `fd` is the descriptor just opened above.
+    let mut file = files::File::new(
+        unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+        Some(guest.to_owned()),
+    );
+    file.synthetic_dir = true;
+    *file.dir.lock().unwrap() = Some(Dir { entries, pos: 0 });
+    files::install(file, f & libc::O_CLOEXEC != 0)
 }
 
 pub fn dup3(old: i32, new: i32, flags: u64) -> i64 {
@@ -488,6 +555,22 @@ fn linux_statx(s: &libc::stat, buf: u64) -> i64 {
     guest::output(buf, &b, 0)
 }
 
+/// Fills `s` for an open guest [`files::File`], handling synthetic DRM devices
+/// and directories in addition to host-backed descriptors.
+pub(super) fn fstat_file(file: &files::File, s: &mut libc::stat) -> i64 {
+    if let Some(drm) = &file.drm {
+        super::drm::stat(drm, s);
+        return 0;
+    }
+    if file.synthetic_dir {
+        s.st_mode = libc::S_IFDIR | 0o555;
+        s.st_nlink = 2;
+        return 0;
+    }
+    // SAFETY: `s` is a valid out-buffer.
+    ret(unsafe { libc::fstat(file.fd(), s) }.into())
+}
+
 fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u64) -> i64) -> i64 {
     let path = match guest::path(path) {
         Ok(p) => p,
@@ -499,8 +582,7 @@ fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u6
             Ok(f) => f,
             Err(e) => return -e,
         };
-        // SAFETY: s is a valid out-buffer.
-        let r = ret(unsafe { libc::fstat(file.fd(), &mut s) }.into());
+        let r = fstat_file(&file, &mut s);
         return if r == 0 { emit(&s, buf) } else { r };
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
@@ -520,7 +602,7 @@ fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u6
             s.st_mode = libc::S_IFLNK | 0o777;
             0
         }
-        Ok(Target::Dir) => {
+        Ok(Target::Dir) | Ok(Target::SysDir(_)) => {
             s.st_mode = libc::S_IFDIR | 0o555;
             s.st_nlink = 2;
             0
@@ -534,6 +616,10 @@ fn stat_at(dirfd: i32, path: u64, buf: u64, flags: u64, emit: fn(&libc::stat, u6
         Ok(Target::Device) => {
             s.st_mode = libc::S_IFCHR | 0o666;
             s.st_nlink = 1;
+            0
+        }
+        Ok(Target::Drm(minor)) => {
+            super::drm::stat_minor(minor, &mut s);
             0
         }
         Ok(Target::Prop(name)) => super::props::stat(name, &mut s),
@@ -568,9 +654,12 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
     }
     let target = with(|fs| match fs.target(dirfd, &path, false) {
         Ok(Target::Link(t)) => Ok(t.into_bytes()),
-        Ok(Target::Dir) | Ok(Target::Text(_)) | Ok(Target::Device) | Ok(Target::Prop(_)) => {
-            Err(EINVAL)
-        }
+        Ok(Target::Dir)
+        | Ok(Target::SysDir(_))
+        | Ok(Target::Text(_))
+        | Ok(Target::Device)
+        | Ok(Target::Drm(_))
+        | Ok(Target::Prop(_)) => Err(EINVAL),
         Ok(Target::File(r)) => std::fs::read_link(&r.host)
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(|e| {
