@@ -1105,6 +1105,37 @@ where
         .unwrap())
 }
 
+/// Resolves the thread named by `sched_getscheduler(2)` and friends: `pid` is
+/// a thread id, `0` the caller.
+///
+/// Follows Linux's `find_process_by_pid` users in `kernel/sched/syscalls.c`:
+/// a negative `pid` is `EINVAL`, and a thread `lookup` does not find is
+/// `ESRCH`.
+pub fn sched_target<'a, F>(pid: i32, lookup: F) -> Result<&'a SchedAttrs, i64>
+where
+    F: FnOnce(i32) -> Option<&'a SchedAttrs>,
+{
+    if pid < 0 {
+        return Err(EINVAL);
+    }
+    lookup(pid).ok_or(ESRCH)
+}
+
+/// Implements Linux `sched_getparam(pid, param)`, returning the
+/// `sched_priority` to store in `*param`: `0` for `SCHED_OTHER`.
+///
+/// As in `kernel/sched/syscalls.c`, a null `param` or a negative `pid` is
+/// `EINVAL` before the thread is looked up, and a missing thread is `ESRCH`.
+pub fn sched_getparam<'a, F>(pid: i32, param_is_null: bool, lookup: F) -> Result<i32, i64>
+where
+    F: FnOnce(i32) -> Option<&'a SchedAttrs>,
+{
+    if param_is_null {
+        return Err(EINVAL);
+    }
+    Ok(sched_target(pid, lookup)?.get_param())
+}
+
 /// Implements Linux `setpriority(which, who, nice)` across all threads resolved
 /// by `lookup`.
 ///
@@ -1835,6 +1866,35 @@ mod tests {
         assert_eq!(big_mask.byte_len(), 16);
         assert!(big_mask.is_set(69));
         assert!(!big_mask.is_set(70));
+    }
+
+    #[test]
+    fn scheduling_queries_of_an_ordinary_thread() {
+        // A live SCHED_OTHER thread at nice 0, thread id 7.
+        let t = SchedAttrs::new(4).unwrap();
+        let find = |tid: i32| (tid == 0 || tid == 7).then_some(&t);
+
+        // getpriority(2): the raw system call returns 20 - nice.
+        let threads = |_: u32, who: u32| find(who as i32).into_iter().collect::<Vec<_>>();
+        assert_eq!(getpriority(PRIO_PROCESS, 0, threads), Ok(20));
+        assert_eq!(getpriority(PRIO_PROCESS, 7, threads), Ok(20));
+        assert_eq!(getpriority(PRIO_PROCESS, 8, threads), Err(ESRCH));
+
+        // sched_getparam(2): succeeds with priority 0 for SCHED_OTHER.
+        assert_eq!(sched_getparam(0, false, find), Ok(0));
+        assert_eq!(sched_getparam(7, false, find), Ok(0));
+        assert_eq!(sched_getparam(8, false, find), Err(ESRCH));
+        assert_eq!(sched_getparam(-1, false, find), Err(EINVAL));
+        // A null param is EINVAL even for a missing thread.
+        assert_eq!(sched_getparam(8, true, find), Err(EINVAL));
+
+        // sched_getscheduler(2) resolves its thread the same way.
+        assert_eq!(
+            sched_target(7, find).map(SchedAttrs::get_scheduler),
+            Ok(SCHED_OTHER)
+        );
+        assert_eq!(sched_target(8, find), Err(ESRCH));
+        assert_eq!(sched_target(-1, find), Err(EINVAL));
     }
 
     #[test]

@@ -2300,3 +2300,26 @@ fn sri_from_go_runtime() {
         ]
     );
 }
+
+#[test]
+fn strip_pac_follows_apple_tcr_layout() {
+    // TTBR0 data pointer: TBI keeps bits 63:56, clears 55:47.
+    assert_eq!(
+        strip_pac(0x5a7f_8000_1234_5678, true),
+        0x5a00_0000_1234_5678
+    );
+    // TTBR0 instruction pointer: TBID0 = 1, so bit 55 is sign-extended.
+    assert_eq!(
+        strip_pac(0x5a7f_8000_1234_5678, false),
+        0x0000_0000_1234_5678
+    );
+    // Upper half (bit 55 set), data and instruction: sign-extended.
+    assert_eq!(
+        strip_pac(0xc6c6_af9d_f29c_7da5, true),
+        0xffff_af9d_f29c_7da5
+    );
+    assert_eq!(
+        strip_pac(0x0080_0000_0000_1000, false),
+        0xffff_8000_0000_1000
+    );
+}

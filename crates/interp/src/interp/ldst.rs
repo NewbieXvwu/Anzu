@@ -587,7 +587,8 @@ impl Aarch64Interp {
 
         // Ordered/atomic accesses must not cross a 16-byte boundary (FEAT_LSE2
         // single-copy atomicity; real cores raise an alignment fault).
-        let bytes = if o1 == 1 && (o2 == 1 || size < 2) {
+        let cas = o1 == 1 && (o2 == 1 || size < 2);
+        let bytes = if cas {
             if o2 == 1 {
                 1u64 << size
             } else {
@@ -599,7 +600,11 @@ impl Aarch64Interp {
             1u64 << size
         };
         if crosses_granule(addr, bytes) {
-            return Step::Misaligned { addr, write: !load };
+            // In CAS and CASP bit 22 means acquire, not a read-only access.
+            return Step::Misaligned {
+                addr,
+                write: cas || !load,
+            };
         }
 
         match (o2, o1) {
