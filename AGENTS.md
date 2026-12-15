@@ -48,10 +48,11 @@ macOS runners are scarce, so CI is Linux first. A macOS job holds only what
 needs XNU (translated guest runs, Darwin-only code, Mach-O signing, the ART
 host build); anything that runs on Linux (`ubuntu-24.04`, or
 `ubuntu-24.04-arm` for native arm64) goes there, and the macOS job `needs:`
-the Linux jobs. Pull requests from this repository and `main` run on the
-owner's self-hosted Macs, fork pull requests on GitHub's macOS 26, and macOS
-15 runs once a day on a schedule; [docs/ci.md](docs/ci.md) has the details
-and the switch back to GitHub's runners. A newer push to a pull request or to
+the Linux jobs. The macOS jobs run on GitHub's macOS 26, and macOS 15 once
+a day on a schedule; only the SME job, for pull requests from this
+repository and `main`, runs on the owner's self-hosted Macs.
+[docs/ci.md](docs/ci.md) has the details and the switch that turns the
+self-hosted job off. A newer push to a pull request or to
 `main` cancels its older runs. Draft pull requests, and pull requests that
 change only documentation, templates or Linux-only files, skip the macOS
 jobs.
