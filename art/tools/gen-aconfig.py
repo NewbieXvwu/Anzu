@@ -35,16 +35,29 @@ def fields(text):
     return result
 
 
-def declarations(path):
-    text = strip_comments(path.read_text())
-    top = fields(BLOCK.sub('', text))
-    package = top['package'][0]
-    flags = {}
-    for kind, body in BLOCK.findall(text):
-        if kind == 'flag':
+def declarations(paths):
+    """Merge declaration files by package before emitting any files."""
+    packages = {}
+    seen = {}
+    for path in paths:
+        text = strip_comments(path.read_text())
+        top = fields(BLOCK.sub('', text))
+        package = top['package'][0]
+        flags = packages.setdefault(package, {})
+        for kind, body in BLOCK.findall(text):
+            if kind != 'flag':
+                continue
             f = fields(body)
-            flags[f['name'][0]] = f.get('is_fixed_read_only', ['false'])[0] == 'true'
-    return package, flags
+            name = f['name'][0]
+            key = (package, name)
+            if key in seen:
+                original, previous = seen[key]
+                if previous != f:
+                    raise SystemExit(f'conflicting flag {package}.{name}: {original} and {path}')
+                continue
+            seen[key] = (path, f)
+            flags[name] = f.get('is_fixed_read_only', ['false'])[0] == 'true'
+    return packages
 
 
 def release_chain(root, name, seen=()):
@@ -113,7 +126,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('declarations', type=Path, nargs='+')
     args = parser.parse_args()
-    decls = dict(declarations(p) for p in args.declarations)
+    decls = declarations(args.declarations)
     chain = release_chain(args.release_root, args.release)
     if args.variant:
         chain += release_chain(args.release_root, args.variant)
