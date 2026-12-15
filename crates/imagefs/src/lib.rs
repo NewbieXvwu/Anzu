@@ -223,7 +223,7 @@ pub(crate) fn map_io_err(err: std::io::Error) -> i64 {
 }
 
 /// Splits an image path into non-empty components, rejecting empty paths and
-/// embedded NUL bytes. Returns `(components, has_trailing_slash)`.
+/// embedded NUL bytes. Returns `(components, requires_directory)`.
 pub(crate) fn split_path(path: &str) -> Result<(Vec<&str>, bool)> {
     if path.is_empty() {
         return Err(ENOENT);
@@ -231,7 +231,9 @@ pub(crate) fn split_path(path: &str) -> Result<(Vec<&str>, bool)> {
     if path.as_bytes().contains(&0) {
         return Err(EINVAL);
     }
-    let trailing_slash = path.ends_with('/');
+    // Removing a terminal dot must preserve the directory check that
+    // would have been performed before looking up that component.
+    let requires_directory = path.ends_with('/') || path.ends_with("/.") || path == ".";
     let mut parts = Vec::new();
     for comp in path.split('/') {
         if comp.is_empty() || comp == "." {
@@ -239,7 +241,7 @@ pub(crate) fn split_path(path: &str) -> Result<(Vec<&str>, bool)> {
         }
         parts.push(comp);
     }
-    Ok((parts, trailing_slash))
+    Ok((parts, requires_directory))
 }
 
 /// Read-only filesystem interface shared by the ext4 and EROFS backends.

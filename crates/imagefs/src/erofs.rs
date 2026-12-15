@@ -106,7 +106,7 @@ impl ErofsImage {
     }
 
     fn resolve_no_follow(&self, path: &str) -> Result<(Node, String)> {
-        let (parts, trailing_slash) = split_path(path)?;
+        let (parts, requires_directory) = split_path(path)?;
         let mut cur_ino = self.root_nid();
         let mut cur_inode = self.get_inode(cur_ino)?;
         let mut stack: Vec<String> = Vec::new();
@@ -156,7 +156,7 @@ impl ErofsImage {
             }
         }
 
-        if trailing_slash && !cur_inode.is_dir() {
+        if requires_directory && !cur_inode.is_dir() {
             return Err(ENOTDIR);
         }
 
