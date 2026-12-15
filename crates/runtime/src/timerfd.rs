@@ -431,13 +431,13 @@ impl TimerFd {
             // invalidates any previously queued scheduler entry.
             st.generation = st.generation.wrapping_add(1);
             st.expirations = 0;
+            // Linux retains the interval even when it_value disarms the timer.
+            st.interval = interval;
 
             if value.is_zero() {
                 st.next_expiry = None;
-                st.interval = Duration::ZERO;
                 (old, None, false)
             } else {
-                st.interval = interval;
                 let mut fired_immediately = false;
                 if abstime {
                     if let Some(sys_now) = now_sys {
