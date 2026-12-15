@@ -184,7 +184,7 @@ static void test_wait(enum call c, int use_pipe, int with_mask) {
         fds[0] = fds[1] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (fds[0] < 0) abort();
     }
-    int ep = epoll_on(fds[0]);
+    int ep = c <= EPOLL_PWAIT2 ? epoll_on(fds[0]) : -1;
     uint64_t old = thread_mask();
     uint64_t during = USR2;
     if (with_mask) set_mask(old | USR1);
@@ -204,7 +204,7 @@ static void test_wait(enum call c, int use_pipe, int with_mask) {
         interrupted += r == -1;
     }
     set_mask(old);
-    close(ep);
+    if (ep >= 0) close(ep);
     close(fds[0]);
     if (use_pipe) close(fds[1]);
     char name[80];
@@ -282,7 +282,10 @@ static void test_timeout(enum call c) {
     close(efd);
     char name[80];
     snprintf(name, sizeof name, "%s timeout holds across forks", call_names[c]);
-    check(name, r == 0 && elapsed >= 100000000 && elapsed < 250000000);
+    int ok = r == 0 && elapsed >= 100000000 && elapsed < 250000000;
+    if (!ok) fprintf(stderr, "%s: returned %ld (errno %d) after %lld ms\n", name, r, errno,
+                     (long long)(elapsed / 1000000));
+    check(name, ok);
 }
 
 // A blocking read on an empty pipe or eventfd, or of an unexpired
