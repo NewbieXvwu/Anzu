@@ -5,7 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anzu_abi::errno::{ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR};
+use anzu_abi::errno::{EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR};
+
+use crate::tmpfs::NAME_MAX;
 
 /// Linux's limit on symbolic links followed in one lookup.
 const MAX_LINKS: u32 = 40;
@@ -94,12 +96,26 @@ impl Root {
                 }
                 _ => {}
             }
+            // Check bytes as each component is reached, including expanded
+            // link targets. Earlier lookups must retain their own errors.
+            if c.len() > NAME_MAX {
+                return Err(ENAMETOOLONG);
+            }
             let last = todo.is_empty();
             done.push(c);
             let guest = join(&done);
             let host = self.host_path(&guest);
             let meta = match host.symlink_metadata() {
                 Ok(m) => m,
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    let Some(code) = err.raw_os_error() else {
+                        return Err(EIO);
+                    };
+                    #[cfg(target_vendor = "apple")]
+                    return Err(crate::errno::from_darwin(code));
+                    #[cfg(not(target_vendor = "apple"))]
+                    return Err(i64::from(code));
+                }
                 Err(_) if last => break,
                 // The host devices are reachable even in a root without /dev.
                 Err(_) if guest == "/dev" => continue,
