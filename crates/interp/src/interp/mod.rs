@@ -155,6 +155,7 @@ impl Aarch64Interp {
             v: self.v,
             fpcr: self.fpcr as u32,
             fpsr: self.fpsr as u32,
+            pstate: if self.dit { CpuState::PSTATE_DIT } else { 0 },
             tpidr_el0: self.tpidr,
         }
     }
@@ -168,6 +169,7 @@ impl Aarch64Interp {
         self.fpcr = u64::from(state.fpcr) & branch::FPCR_WRITABLE;
         self.fpsr = u64::from(state.fpsr) & branch::FPSR_WRITABLE;
         self.tpidr = state.tpidr_el0;
+        self.dit = state.pstate & CpuState::PSTATE_DIT != 0;
         self.excl = None;
     }
 
