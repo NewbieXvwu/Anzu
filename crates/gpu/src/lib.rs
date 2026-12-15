@@ -18,8 +18,9 @@ pub use backend::{
 };
 pub use fake::FakeBackend;
 pub use file::{
-    DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL,
-    DrmDevice, DrmFile,
+    DEFAULT_CALLER_PID, DEVICE_UNIQUE, DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR,
+    DRIVER_NAME, DRIVER_PATCHLEVEL, DRM_IF_MAJOR, DRM_IF_MINOR, DrmCaller, DrmDevice, DrmFile,
+    DrmNodeKind, OVERFLOW_UID,
 };
 pub use gem::{DmaBuf, GemObject, GemTable, ResourceKind};
 pub use mem::{NoMemory, TestMemory, UserMemory};
@@ -29,8 +30,9 @@ mod layout_tests {
     use core::mem::{offset_of, size_of};
 
     use anzu_abi::drm::{
-        drm_gem_close, drm_get_cap, drm_mode_create_dumb, drm_mode_destroy_dumb, drm_mode_map_dumb,
-        drm_prime_handle, drm_version, drm_virtgpu_3d_box, drm_virtgpu_3d_transfer_from_host,
+        drm_auth, drm_gem_close, drm_get_cap, drm_mode_create_dumb, drm_mode_destroy_dumb,
+        drm_mode_map_dumb, drm_prime_handle, drm_set_client_cap, drm_set_version, drm_unique,
+        drm_version, drm_virtgpu_3d_box, drm_virtgpu_3d_transfer_from_host,
         drm_virtgpu_3d_transfer_to_host, drm_virtgpu_context_init, drm_virtgpu_context_set_param,
         drm_virtgpu_get_caps, drm_virtgpu_getparam, drm_virtgpu_map, drm_virtgpu_resource_create,
         drm_virtgpu_resource_create_blob, drm_virtgpu_resource_info,
@@ -48,6 +50,23 @@ mod layout_tests {
         assert_eq!(offset_of!(drm_version, date), 40);
         assert_eq!(offset_of!(drm_version, desc_len), 48);
         assert_eq!(offset_of!(drm_version, desc), 56);
+
+        assert_eq!(size_of::<drm_unique>(), 16);
+        assert_eq!(offset_of!(drm_unique, unique_len), 0);
+        assert_eq!(offset_of!(drm_unique, unique), 8);
+
+        assert_eq!(size_of::<drm_auth>(), 4);
+        assert_eq!(offset_of!(drm_auth, magic), 0);
+
+        assert_eq!(size_of::<drm_set_version>(), 16);
+        assert_eq!(offset_of!(drm_set_version, drm_di_major), 0);
+        assert_eq!(offset_of!(drm_set_version, drm_di_minor), 4);
+        assert_eq!(offset_of!(drm_set_version, drm_dd_major), 8);
+        assert_eq!(offset_of!(drm_set_version, drm_dd_minor), 12);
+
+        assert_eq!(size_of::<drm_set_client_cap>(), 16);
+        assert_eq!(offset_of!(drm_set_client_cap, capability), 0);
+        assert_eq!(offset_of!(drm_set_client_cap, value), 8);
 
         assert_eq!(size_of::<drm_get_cap>(), 16);
         assert_eq!(offset_of!(drm_get_cap, capability), 0);
