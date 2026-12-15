@@ -96,6 +96,8 @@ pub(super) fn wake_pollers() {
 pub(super) struct Waiting {
     /// Set during the call; the signal handler reads it.
     active: AtomicBool,
+    /// Whether the thread's last binder call ended with `EINTR`.
+    interrupted: AtomicBool,
     at: std::sync::Mutex<Option<(usize, Thread)>>,
 }
 
@@ -103,6 +105,15 @@ impl Waiting {
     pub fn active(&self) -> bool {
         self.active.load(Ordering::SeqCst)
     }
+}
+
+/// Whether the calling thread's last binder call ended with `EINTR`, for
+/// a signal. Linux never restarts it, whatever `SA_RESTART` says: the
+/// driver's `binder_wait_for_work` (drivers/android/binder.c) returns
+/// `-EINTR`, not `-ERESTARTSYS`. Other `ioctl`s never end with `EINTR`
+/// here, so the flag answers for the last `ioctl` that did.
+pub(super) fn interrupted() -> bool {
+    task::this().binder.interrupted.load(Ordering::SeqCst)
 }
 
 /// Ends `t`'s blocking binder read, if it is in a binder call.
@@ -169,13 +180,24 @@ pub(super) fn ioctl(file: &File, request: u64, arg: u64) -> Option<i64> {
     let t = task::this();
     *t.binder.at.lock().unwrap() = Some((device, thread));
     t.binder.active.store(true, Ordering::SeqCst);
-    // What came before the call began would find no wait to end.
-    if signal::deliverable_pending() || task::interrupted() {
-        devices()[device].interrupt(thread);
-    }
-    let r = devices()[device].ioctl(thread, &mut Memory, request as u32, arg, nonblock);
+    let r = loop {
+        // What came before the call began would find no wait to end.
+        if signal::deliverable_pending() || task::interrupted() {
+            devices()[device].interrupt(thread);
+        }
+        let r = devices()[device]
+            .ioctl(thread, &mut Memory, request as u32, arg, nonblock)
+            .unwrap_or_else(|e| -e.errno());
+        // A wake with no signal due, such as another thread's fork, is
+        // not one: the call goes on, with what it already wrote counted.
+        if r != -EINTR || signal::deliverable_pending() || t.zap.load(Ordering::SeqCst) {
+            break r;
+        }
+        signal::park();
+    };
     t.binder.active.store(false, Ordering::SeqCst);
-    Some(r.unwrap_or_else(|e| -e.errno()))
+    t.binder.interrupted.store(r == -EINTR, Ordering::SeqCst);
+    Some(r)
 }
 
 /// `mmap` of the receive area on `file`, if it is a binder device file. The
