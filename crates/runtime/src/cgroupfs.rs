@@ -1141,9 +1141,13 @@ impl CgroupFs {
                     st.nodes.get_mut(&norm).unwrap().self_frozen = desired;
                     let new_effective = desired || parent_frozen;
                     if new_effective != old_effective {
-                        propagate_freeze(&mut st, &norm, new_effective);
-                        let pids = collect_subtree_pids(&st, &norm);
-                        freeze_events.push((norm.clone(), new_effective, pids));
+                        let mut changed = BTreeSet::new();
+                        propagate_freeze(&mut st, &norm, parent_frozen, &mut changed);
+                        freeze_events.push((
+                            norm.clone(),
+                            new_effective,
+                            changed.into_iter().collect(),
+                        ));
                     }
                 }
 
@@ -2030,15 +2034,26 @@ fn is_populated(st: &CgroupState, path: &str) -> bool {
     node.children.iter().any(|c| is_populated(st, c))
 }
 
-fn propagate_freeze(st: &mut CgroupState, path: &str, ancestor_frozen: bool) {
+fn propagate_freeze(
+    st: &mut CgroupState,
+    path: &str,
+    ancestor_frozen: bool,
+    changed: &mut BTreeSet<u32>,
+) {
     let (children, effective) = {
         let node = st.nodes.get_mut(path).unwrap();
         let eff = node.self_frozen || ancestor_frozen;
+        // An independent freeze keeps the entire branch unchanged; descendants
+        // see the same parent state and must not receive a spurious callback.
+        if eff == node.effective_frozen {
+            return;
+        }
+        changed.extend(node.procs.iter().copied());
         node.effective_frozen = eff;
         (node.children.iter().cloned().collect::<Vec<_>>(), eff)
     };
     for child in children {
-        propagate_freeze(st, &child, effective);
+        propagate_freeze(st, &child, effective, changed);
     }
 }
 
