@@ -466,9 +466,14 @@ fn classify(word: u32) -> (Class, u32) {
             0b110 if matches!(word & 0xFFFF_FFE0, 0xD53B_E000 | 0xD53B_E040 | 0xD53B_E0C0) => {
                 (Class::Counter, word)
             }
-            // WFET / WFIT (FEAT_WFxT): safe to run natively (wfet wakes on
-            // timer/event; xzr times out immediately).
-            0b110 if word & 0xFFFF_FFC0 == 0xD503_1000 => (Class::Plain, word),
+            // WFET (FEAT_WFxT): safe to run natively (it wakes on the timer
+            // or an event, and never traps). WFIT only with XZR, a timeout
+            // already past: like WFI, a WFIT that would sleep raises SIGILL
+            // on XNU, where Linux skips it (`wfi_handler` in
+            // arch/arm64/kernel/traps.c) and so does the interpreter.
+            0b110 if word & 0xFFFF_FFE0 == 0xD503_1000 || word == 0xD503_103F => {
+                (Class::Plain, word)
+            }
             // System instructions safe to run natively: CFINV/XAFLAG/AXFLAG,
             // SB/DSB/DMB/ISB, and MRS/MSR of NZCV/FPSR plus MRS FPCR.
             0b110

@@ -219,9 +219,10 @@ fn install(s: u32) {
     let a = *actions().get(s);
     // SIGTRAP always reaches the runtime, which uses it to switch contexts;
     // memory faults too, since which of SIGSEGV and SIGBUS the guest gets
-    // is the runtime's decision (fault.rs).
+    // is the runtime's decision (fault.rs); and SIGILL, which XNU raises
+    // for the WFI and WFIT that Linux skips (`skips_like_wfi`).
     let handler = if a.catches()
-        || matches!(s, sig::SIGTRAP | sig::SIGSEGV | sig::SIGBUS)
+        || matches!(s, sig::SIGTRAP | sig::SIGSEGV | sig::SIGBUS | sig::SIGILL)
         || ROUTE_ALL.load(Ordering::Relaxed)
     {
         on_signal as *const () as libc::sighandler_t
@@ -417,6 +418,20 @@ pub(super) fn queue(s: u32, info: SigInfo) {
     restore_mask(&old);
 }
 
+/// Whether `esr`, the syndrome XNU reports with a `SIGILL`, is a trapped
+/// WFI or WFIT. Linux skips both in user code and sends no signal: it
+/// matches them with `ESR_ELx_WFx_MASK` (`arch/arm64/include/asm/esr.h`),
+/// which leaves out the bit that tells WFIT from WFI, and `wfi_handler`
+/// (`arch/arm64/kernel/traps.c`) moves past the instruction. WFE and WFET
+/// never trap on either kernel. Deciding from the syndrome, as Linux does,
+/// needs no read of guest memory.
+fn skips_like_wfi(esr: u32) -> bool {
+    const EC_WFX: u32 = 0x01;
+    // ISS.TI: 0b00 WFI, 0b01 WFE, 0b10 WFIT, 0b11 WFET.
+    const TI_WFE: u32 = 0b01;
+    esr >> 26 == EC_WFX && esr & TI_WFE == 0
+}
+
 extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     // SAFETY: Darwin passes a valid siginfo and ucontext.
     let (info, mc) = unsafe {
@@ -499,6 +514,10 @@ extern "C" fn on_signal(d: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     } else {
         Fault::Host
     };
+    if synchronous && in_guest && s == sig::SIGILL && skips_like_wfi(mc.__es.__esr) {
+        mc.__ss.__pc += 4;
+        return;
+    }
     let (s, linfo) = match fault {
         Fault::Signal(i) => (u32::from_le_bytes(i[0..4].try_into().unwrap()), i),
         Fault::Retry => return,
@@ -1401,4 +1420,50 @@ extern "C" fn exec_on_host_stack(arg: *mut ExecThen) -> ! {
     // SAFETY: `exec` leaked this box for us.
     let (then, old) = *unsafe { Box::from_raw(arg) };
     then(old)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skips_like_wfi;
+
+    /// The syndrome a trapped WFx instruction `w` reports (Arm ARM,
+    /// ESR_ELx for EC 0x01): IL, CV and COND 0b1110 as XNU shows them,
+    /// TI from `op2`, and for WFET and WFIT the register in RN with RV set.
+    fn syndrome(w: u32) -> u32 {
+        const BASE: u32 = 0x01 << 26 | 1 << 25 | 1 << 24 | 0b1110 << 20;
+        match w {
+            0xd503_207f => BASE,
+            0xd503_205f => BASE | 0b01,
+            _ if w & 0xffff_ffc0 == 0xd503_1000 => {
+                let ti = if w & 0x20 != 0 { 0b10 } else { 0b11 };
+                BASE | (w & 0x1f) << 5 | 1 << 2 | ti
+            }
+            _ => panic!("{w:08x} is not WFx"),
+        }
+    }
+
+    #[test]
+    fn skips_wfi_and_wfit_with_every_register() {
+        assert!(skips_like_wfi(syndrome(0xd503_207f)));
+        for rd in 0..32 {
+            assert!(skips_like_wfi(syndrome(0xd503_1020 | rd)), "wfit x{rd}");
+        }
+        // Measured on an Apple M5: wfi, wfit x1, wfit x3.
+        for esr in [0x07e0_0000, 0x07e0_0026, 0x07e0_0066] {
+            assert!(skips_like_wfi(esr), "{esr:08x}");
+        }
+    }
+
+    #[test]
+    fn leaves_wfe_wfet_and_other_traps() {
+        assert!(!skips_like_wfi(syndrome(0xd503_205f)));
+        for rd in 0..32 {
+            assert!(!skips_like_wfi(syndrome(0xd503_1000 | rd)), "wfet x{rd}");
+        }
+        // Unknown reason (UDF, measured on an Apple M5), SVC, BRK, a data
+        // abort, and none at all.
+        for esr in [0x0200_0000, 0x5600_0000, 0xf200_0000, 0x9200_0046, 0] {
+            assert!(!skips_like_wfi(esr), "{esr:08x}");
+        }
+    }
 }
