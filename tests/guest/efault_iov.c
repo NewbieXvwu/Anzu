@@ -141,6 +141,13 @@ int main(void) {
     check("sendmsg bad msg_control", ERR(sendmsg(s, &m, MSG_NOSIGNAL), EFAULT));
 
     memset(&m, 0, sizeof(m));
+    struct iovec nullctl = { p, 4 };
+    m.msg_iov = &nullctl;
+    m.msg_iovlen = 1;
+    m.msg_controllen = 16;
+    check("sendmsg null msg_control", ERR(sendmsg(s, &m, MSG_NOSIGNAL), EFAULT));
+
+    memset(&m, 0, sizeof(m));
     struct iovec sb = { bad, 4 };
     m.msg_iov = &sb;
     m.msg_iovlen = 1;

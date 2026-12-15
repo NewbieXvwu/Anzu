@@ -606,7 +606,10 @@ pub(super) fn recvmsg(a: [u64; 6]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Seek, Write};
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
 
     #[test]
     fn vectored_file_and_propsock_partial_counts_and_efault() {
@@ -713,5 +716,220 @@ mod tests {
 
         // SAFETY: release our two pages.
         unsafe { libc::munmap(base, 2 * page) };
+    }
+
+    /// Reserve a writable page followed by an inaccessible guard page.
+    fn guest_pages() -> (u64, u64) {
+        let page = crate::darwin::vm::PAGE as usize;
+        // SAFETY: reserve two private pages, second kept PROT_NONE as guard.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // SAFETY: first page belongs to our mapping.
+        assert_eq!(
+            unsafe { libc::mprotect(base, page, libc::PROT_READ | libc::PROT_WRITE) },
+            0
+        );
+        (base as u64, base as u64 + page as u64)
+    }
+
+    #[test]
+    fn pipe_readv_is_one_host_read() {
+        let (good, _guard) = guest_pages();
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe fills both descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are fresh and owned here.
+        let reader = File::new(unsafe { OwnedFd::from_raw_fd(fds[0]) }, None);
+        let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        assert_eq!(guest::write(good, b"A"), 1);
+        // One byte is readable and the writer stays open.
+        // SAFETY: writes to the pipe's write end.
+        assert_eq!(
+            unsafe { libc::write(writer.as_raw_fd(), b"A".as_ptr().cast(), 1) },
+            1
+        );
+        let iov = [[good, 1], [good + 1, 1]];
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(vectored(&reader, iov.as_ptr() as u64, 2, None, true));
+        });
+        let n = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(n) => n,
+            Err(_) => {
+                // Split reads wait for the second iovec; release them so the
+                // test reports the wrong count instead of hanging.
+                let _ = unsafe { libc::write(writer.as_raw_fd(), b"B".as_ptr().cast(), 1) };
+                rx.recv_timeout(Duration::from_secs(5)).unwrap_or(-1)
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(
+            n, 1,
+            "readv over two 1-byte iovecs must return with one byte available"
+        );
+        let mut got = [0u8; 2];
+        assert_eq!(guest::read(good, &mut got), 2);
+        assert_eq!(&got, b"A\0");
+        // SAFETY: release the mapping.
+        unsafe { libc::munmap(good as *mut _, 2 * crate::darwin::vm::PAGE as usize) };
+    }
+
+    #[test]
+    fn pipe_writev_records_stay_contiguous() {
+        const RECORD: usize = 512;
+        const RECORDS: usize = 100;
+        let (base_a, _guard_a) = guest_pages();
+        let (base_b, _guard_b) = guest_pages();
+        assert_eq!(guest::write(base_a, &[b'A'; RECORD]), RECORD);
+        assert_eq!(guest::write(base_b, &[b'B'; RECORD]), RECORD);
+
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe fills both descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are fresh and owned here.
+        let mut reader: std::fs::File = unsafe { OwnedFd::from_raw_fd(fds[0]) }.into();
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // Two writers each send 512-byte records through a 4- and a 508-byte
+        // iovec; the reader drains one record at a time so the writers block.
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for (base, fill) in [(base_a, b'A'), (base_b, b'B')] {
+            let barrier = Arc::clone(&barrier);
+            // SAFETY: dup of the pipe's write end for this writer.
+            let fd = unsafe { OwnedFd::from_raw_fd(libc::dup(write.as_raw_fd())) };
+            handles.push(std::thread::spawn(move || {
+                let file = File::new(fd, None);
+                let iov = [[base, 4], [base + 4, (RECORD - 4) as u64]];
+                barrier.wait();
+                for _ in 0..RECORDS {
+                    let n = vectored(&file, iov.as_ptr() as u64, 2, None, false);
+                    assert_eq!(n, RECORD as i64, "writev of one {fill} record");
+                }
+            }));
+        }
+        drop(write);
+
+        barrier.wait();
+        let total = 2 * RECORDS * RECORD;
+        let mut chunk = [0u8; RECORD];
+        let mut got = 0usize;
+        let mut interleaved = None;
+        while got < total {
+            let mut filled = 0;
+            while filled < RECORD {
+                match reader.read(&mut chunk[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("pipe read failed: {e}"),
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            if interleaved.is_none() && chunk[..filled].iter().any(|&b| b != chunk[0]) {
+                interleaved = Some((got / RECORD, chunk));
+            }
+            got += filled;
+            if got < total {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        if let Some((index, chunk)) = interleaved {
+            let a = chunk.iter().filter(|&&b| b == b'A').count();
+            panic!(
+                "record {index} interleaved: {a} A bytes, {} B bytes",
+                RECORD - a
+            );
+        }
+        assert_eq!(got, total, "pipe delivered {got} of {total} bytes");
+    }
+
+    #[test]
+    fn socket_address_prefix_and_control_faults() {
+        let (good, guard) = guest_pages();
+        let sock = PropSock::new();
+        *sock.state.lock().unwrap() = State::Sending(Vec::new());
+
+        // sendmsg with a NULL control pointer and a nonzero length is EFAULT
+        // before anything is sent.
+        let mut msg = [0u8; 56];
+        let iov = [[good, 4]];
+        msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+        msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+        msg[40..48].copy_from_slice(&16u64.to_ne_bytes());
+        assert_eq!(sendmsg_sock(&sock, msg.as_ptr() as u64), -EFAULT);
+        assert!(matches!(
+            &*sock.state.lock().unwrap(),
+            State::Sending(sent) if sent.is_empty()
+        ));
+
+        // recvfrom copies the accessible prefix of a one-byte address buffer
+        // and still reports the full unnamed address length.
+        assert_eq!(guest::write(good + 64, &[0xEE; 4]), 4);
+        let mut room = 1u32;
+        *sock.state.lock().unwrap() = State::Answered(b"abcd".to_vec());
+        assert_eq!(
+            recvfrom_sock(&sock, [0, good, 4, 0, good + 64, (&raw mut room) as u64]),
+            4
+        );
+        assert_eq!(room, 2);
+        let mut got = [0u8; 4];
+        assert_eq!(guest::read(good + 64, &mut got), 4);
+        assert_eq!(&got, &[1, 0xEE, 0xEE, 0xEE]);
+
+        // A one-byte destination in the guard page faults.
+        *sock.state.lock().unwrap() = State::Answered(b"abcd".to_vec());
+        let mut room = 1u32;
+        assert_eq!(
+            recvfrom_sock(&sock, [0, good, 4, 0, guard, (&raw mut room) as u64]),
+            -EFAULT
+        );
+        assert_eq!(room, 1);
+
+        // A zero-byte address buffer copies nothing and reports length 2.
+        *sock.state.lock().unwrap() = State::Answered(b"abcd".to_vec());
+        let mut room = 0u32;
+        assert_eq!(
+            recvfrom_sock(&sock, [0, good, 4, 0, guard, (&raw mut room) as u64]),
+            4
+        );
+        assert_eq!(room, 2);
+
+        // recvmsg copies the accessible prefix of a one-byte address buffer.
+        let mut msg = [0u8; 56];
+        let iov = [[good + 128, 4]];
+        msg[0..8].copy_from_slice(&(good + 64).to_ne_bytes());
+        msg[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+        msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+        assert_eq!(guest::write(good + 64, &[0xEE; 4]), 4);
+        *sock.state.lock().unwrap() = State::Answered(b"abcd".to_vec());
+        assert_eq!(recvmsg_sock(&sock, msg.as_ptr() as u64), 4);
+        assert_eq!(guest::read(good + 64, &mut got), 4);
+        assert_eq!(&got, &[1, 0xEE, 0xEE, 0xEE]);
+        assert_eq!(u32::from_ne_bytes(msg[8..12].try_into().unwrap()), 2);
+
+        // An inaccessible one-byte destination in the guard page faults.
+        msg[0..8].copy_from_slice(&guard.to_ne_bytes());
+        msg[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        *sock.state.lock().unwrap() = State::Answered(b"abcd".to_vec());
+        assert_eq!(recvmsg_sock(&sock, msg.as_ptr() as u64), -EFAULT);
+
+        // SAFETY: release the mapping.
+        unsafe { libc::munmap(good as *mut _, 2 * crate::darwin::vm::PAGE as usize) };
     }
 }

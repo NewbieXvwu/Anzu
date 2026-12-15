@@ -43,4 +43,5 @@ sendmsg len overflow: ok
 recvmsg len overflow: ok
 sendmsg bad msg_name: ok
 sendmsg bad msg_control: ok
+sendmsg null msg_control: ok
 sendmsg unconnected bad iov_base: ok
