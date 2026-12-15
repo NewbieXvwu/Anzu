@@ -93,7 +93,7 @@ host:    gfxstream stream_renderer: Vulkan decoder, compositor ─ MoltenVK (lat
 1. **Mode.** `gfxstream_guest_angle`: GLES runs in the guest through the
    image's ANGLE on gfxstream's Vulkan, and HWUI uses SkiaVk. The host then
    needs no GL stack at all, only gfxstream's Vulkan decoder and its Vulkan
-   compositor.
+   compositor. `VIRTGPU_GET_CAPS` and `VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs` advertise `GFXSTREAM_VULKAN`, `GFXSTREAM_COMPOSER`, and `CROSS_DOMAIN` with Cuttlefish `gfxstream_guest_angle` defaults.
 2. **Transport.** The runtime's DRM fd types forward each ioctl to
    [rutabaga_gfx](https://github.com/magma-gpu/rutabaga_gfx), the Rust crate
    crosvm uses for the same job, which drives gfxstream through its

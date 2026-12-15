@@ -56,6 +56,7 @@ use crate::backend::{
     Backend, BlobMapping, ContextInitParams, MAX_CAPSET_ID, MAX_DEBUG_NAME_LEN, MAX_RINGS,
     ResourceCreateBlobParams, ResourceCreateParams, TransferBox, TransferParams,
 };
+use crate::capset::supported_capset_id_mask;
 use crate::gem::{DmaBuf, GemObject, GemTable, ResourceKind, ResourceOwner};
 use crate::mem::UserMemory;
 
@@ -1058,7 +1059,10 @@ impl<B: Backend + 'static> DrmFile<B> {
 
         let (features, capset_id_mask) = {
             let inner = self.device.lock().unwrap();
-            (inner.backend.features(), inner.backend.capset_id_mask())
+            (
+                inner.backend.features(),
+                supported_capset_id_mask(inner.backend.capsets()),
+            )
         };
 
         let value: i32 = match param {
@@ -1130,7 +1134,10 @@ impl<B: Backend + 'static> DrmFile<B> {
 
         let (features, capset_id_mask) = {
             let inner = self.device.lock().unwrap();
-            (inner.backend.features(), inner.backend.capset_id_mask())
+            (
+                inner.backend.features(),
+                supported_capset_id_mask(inner.backend.capsets()),
+            )
         };
 
         if !features.has_context_init || !features.has_virgl_3d {

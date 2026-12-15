@@ -22,9 +22,11 @@ use anzu_abi::drm::{
 };
 use anzu_abi::errno::{EEXIST, EFAULT, EINVAL, ENOMEM, ENOSYS, ENOTTY, EOPNOTSUPP};
 use anzu_gpu::{
-    BackendFeatures, CapsetInfo, ContextInitParams, DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR,
-    DRIVER_MINOR, DRIVER_NAME, DRIVER_PATCHLEVEL, DrmDevice, DrmFile, FakeBackend, GemObject,
-    MAX_DEBUG_NAME_LEN, NoMemory, TestMemory,
+    BackendFeatures, CapsetId, CapsetInfo, CapsetList, CapsetPayload, ContextInitParams,
+    CrossDomainCapset, DRIVER_DATE, DRIVER_DESC, DRIVER_MAJOR, DRIVER_MINOR, DRIVER_NAME,
+    DRIVER_PATCHLEVEL, DrmDevice, DrmFile, FakeBackend, GemObject, GfxstreamRingCapset,
+    GfxstreamVulkanCapset, MAX_DEBUG_NAME_LEN, NoMemory, TestMemory,
+    VIRTGPU_CAPSET_GFXSTREAM_COMPOSER, supported_capset_id_mask,
 };
 
 fn put_u32(buf: &mut [u8], offset: usize, val: u32) {
@@ -270,8 +272,9 @@ fn virtgpu_getparam_all_params_and_errors() {
         getparam(&mut file, &mut mem, VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME),
         1
     );
-    let expected_mask =
-        (1i32 << VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN) | (1i32 << VIRTGPU_DRM_CAPSET_CROSS_DOMAIN);
+    let expected_mask = (1i32 << VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN)
+        | (1i32 << VIRTGPU_CAPSET_GFXSTREAM_COMPOSER)
+        | (1i32 << VIRTGPU_DRM_CAPSET_CROSS_DOMAIN);
     assert_eq!(
         getparam(&mut file, &mut mem, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs),
         expected_mask
@@ -344,32 +347,113 @@ fn virtgpu_get_caps_versions_sizing_and_errors() {
     let mut file = DrmFile::new(FakeBackend::new());
     let mut mem = TestMemory::new();
 
-    // Version 0 and Version 1 of GFXSTREAM_VULKAN.
-    let buf0 = mem.alloc(16);
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 0, buf0, 16);
+    // Default typed capsets decode to Cuttlefish `gfxstream_guest_angle` defaults.
+    let vk_buf = mem.alloc(GfxstreamVulkanCapset::SIZE);
+    let mut arg = encode_get_caps(
+        VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN,
+        0,
+        vk_buf,
+        GfxstreamVulkanCapset::SIZE as u32,
+    );
     file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem)
         .unwrap();
-    assert_eq!(mem.read_vec(buf0, 16).unwrap(), b"gfxstream-vk-v0!");
+    let vk_raw = mem.read_vec(vk_buf, GfxstreamVulkanCapset::SIZE).unwrap();
+    assert_eq!(
+        GfxstreamVulkanCapset::decode(&vk_raw),
+        Some(GfxstreamVulkanCapset::default())
+    );
 
-    let buf1 = mem.alloc(16);
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 1, buf1, 16);
+    let comp_buf = mem.alloc(GfxstreamRingCapset::SIZE);
+    let mut arg = encode_get_caps(
+        VIRTGPU_CAPSET_GFXSTREAM_COMPOSER,
+        0,
+        comp_buf,
+        GfxstreamRingCapset::SIZE as u32,
+    );
     file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem)
         .unwrap();
-    assert_eq!(mem.read_vec(buf1, 16).unwrap(), b"gfxstream-vk-v1!");
+    let comp_raw = mem.read_vec(comp_buf, GfxstreamRingCapset::SIZE).unwrap();
+    assert_eq!(
+        GfxstreamRingCapset::decode(&comp_raw),
+        Some(GfxstreamRingCapset::default())
+    );
 
-    // Caller asks for fewer bytes than max_size: truncates cleanly.
-    let small_buf = mem.alloc_bytes(&[0xee; 10]);
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, 0, small_buf, 5);
+    let cd_buf = mem.alloc(CrossDomainCapset::SIZE);
+    let mut arg = encode_get_caps(
+        VIRTGPU_DRM_CAPSET_CROSS_DOMAIN,
+        0,
+        cd_buf,
+        CrossDomainCapset::SIZE as u32,
+    );
     file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem)
         .unwrap();
-    assert_eq!(mem.read_vec(small_buf, 6).unwrap(), b"cross\xee");
+    let cd_raw = mem.read_vec(cd_buf, CrossDomainCapset::SIZE).unwrap();
+    assert_eq!(
+        CrossDomainCapset::decode(&cd_raw),
+        Some(CrossDomainCapset::default())
+    );
+
+    // Caller asks for fewer bytes than max_size: truncates cleanly without
+    // touching bytes past `args.size` (`virtio_gpu_get_caps_ioctl`).
+    let small_buf = mem.alloc_bytes(&[0xee; 12]);
+    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, 0, small_buf, 8);
+    file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem)
+        .unwrap();
+    let expected_cd = CrossDomainCapset::default().encode();
+    let small_out = mem.read_vec(small_buf, 12).unwrap();
+    assert_eq!(&small_out[..8], &expected_cd[..8]);
+    assert_eq!(&small_out[8..12], &[0xee; 4]);
 
     // Caller asks for more bytes than max_size: copies max_size bytes only.
-    let big_buf = mem.alloc_bytes(&[0xdd; 16]);
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, 0, big_buf, 16);
+    let big_buf = mem.alloc_bytes(&[0xdd; 32]);
+    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_CROSS_DOMAIN, 0, big_buf, 32);
     file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem)
         .unwrap();
-    assert_eq!(mem.read_vec(big_buf, 9).unwrap(), b"crossdom\xdd");
+    let big_out = mem.read_vec(big_buf, 32).unwrap();
+    assert_eq!(&big_out[..CrossDomainCapset::SIZE], &expected_cd);
+    assert_eq!(&big_out[CrossDomainCapset::SIZE..], &[0xdd; 12]);
+
+    // Multi-version typed capset: version 0 and version 1 return distinct
+    // payloads; version > max_version returns EINVAL.
+    let mut ver_list = CapsetList::new();
+    let v1_vk = GfxstreamVulkanCapset {
+        protocol_version: 2,
+        ..GfxstreamVulkanCapset::default()
+    };
+    ver_list.insert_typed(
+        CapsetId::GfxstreamVulkan,
+        1,
+        CapsetPayload::GfxstreamVulkan(GfxstreamVulkanCapset::default()),
+    );
+    ver_list.set_version_payload(
+        VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN,
+        1,
+        CapsetPayload::GfxstreamVulkan(v1_vk),
+    );
+    assert_eq!(
+        supported_capset_id_mask(ver_list.infos()),
+        CapsetId::GfxstreamVulkan.bit_mask()
+    );
+    let mut ver_file = DrmFile::new(FakeBackend::new().with_capsets(ver_list));
+    let v1_buf = mem.alloc(GfxstreamVulkanCapset::SIZE);
+    let mut arg = encode_get_caps(
+        VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN,
+        1,
+        v1_buf,
+        GfxstreamVulkanCapset::SIZE as u32,
+    );
+    ver_file
+        .ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem)
+        .unwrap();
+    assert_eq!(
+        GfxstreamVulkanCapset::decode(&mem.read_vec(v1_buf, GfxstreamVulkanCapset::SIZE).unwrap()),
+        Some(v1_vk)
+    );
+    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 2, v1_buf, 16);
+    assert_eq!(
+        ver_file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem),
+        Err(EINVAL)
+    );
 
     // Short backend payload is zero-padded up to min(args.size, max_size).
     let mut short_backend = FakeBackend::new();
@@ -392,19 +476,19 @@ fn virtgpu_get_caps_versions_sizing_and_errors() {
 
     // Error cases per `drivers/gpu/drm/virtio/virtgpu_ioctl.c`:
     // 1. size == 0 -> EINVAL
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 0, buf0, 0);
+    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 0, vk_buf, 0);
     assert_eq!(
         file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem),
         Err(EINVAL)
     );
     // 2. unsupported capset id -> EINVAL
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_VIRGL, 0, buf0, 16);
+    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_VIRGL, 0, vk_buf, 16);
     assert_eq!(
         file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem),
         Err(EINVAL)
     );
     // 3. version > max_version -> EINVAL
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 2, buf0, 16);
+    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 1, vk_buf, 16);
     assert_eq!(
         file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem),
         Err(EINVAL)
@@ -417,7 +501,7 @@ fn virtgpu_get_caps_versions_sizing_and_errors() {
     );
     // 5. no capsets advertised -> ENOSYS (checked before size == 0)
     let mut no_caps_file = DrmFile::new(FakeBackend::new().without_capsets());
-    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 0, buf0, 0);
+    let mut arg = encode_get_caps(VIRTGPU_DRM_CAPSET_GFXSTREAM_VULKAN, 0, vk_buf, 0);
     assert_eq!(
         no_caps_file.ioctl(DRM_IOCTL_VIRTGPU_GET_CAPS, &mut arg, &mut mem),
         Err(ENOSYS)

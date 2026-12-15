@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod capset;
 pub mod fake;
 pub mod file;
 pub mod gem;
@@ -15,6 +16,15 @@ pub use backend::{
     Backend, BackendFeatures, BlobMapping, CapsetInfo, ContextInitParams, MAX_CAPSET_ID,
     MAX_DEBUG_NAME_LEN, MAX_RINGS, ResourceCreateBlobParams, ResourceCreateParams, TransferBox,
     TransferParams,
+};
+pub use capset::{
+    CROSS_DOMAIN_CHANNEL_TYPE_CAMERA, CROSS_DOMAIN_CHANNEL_TYPE_DBUS_SESSION,
+    CROSS_DOMAIN_CHANNEL_TYPE_DBUS_SYSTEM, CROSS_DOMAIN_CHANNEL_TYPE_PIPEWIRE,
+    CROSS_DOMAIN_CHANNEL_TYPE_WAYLAND, CROSS_DOMAIN_CHANNEL_TYPE_X11, CapsetId, CapsetList,
+    CapsetPayload, CrossDomainCapset, GFXSTREAM_DEFAULT_BLOB_ALIGNMENT,
+    GFXSTREAM_DEFAULT_BUFFER_SIZE, GFXSTREAM_DEFAULT_RING_SIZE, GfxstreamRingCapset,
+    GfxstreamVulkanCapset, VIRTGPU_CAPSET_GFXSTREAM_COMPOSER, VIRTGPU_CAPSET_GFXSTREAM_GLES,
+    VIRTGPU_CAPSET_GFXSTREAM_MAGMA, supported_capset_id_mask,
 };
 pub use fake::FakeBackend;
 pub use file::{
