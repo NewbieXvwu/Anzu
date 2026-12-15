@@ -52,6 +52,13 @@ fn verify_common_image(fs: &dyn ImageFs, check_ext4_extra_xattrs: bool) {
     // 2. Regular file metadata, owners, modes, times, nlink, inode
     let st_hello = fs.stat("/hello.txt").unwrap();
     assert_eq!(st_hello.file_type, FileType::Regular);
+    assert_eq!(fs.lookup_child(st_hello.ino, "child"), Err(ENOTDIR));
+    assert_eq!(fs.readdir_inode(st_hello.ino), Err(ENOTDIR));
+    assert_eq!(fs.lookup_child(dir_node.ino, "absent"), Err(ENOENT));
+    assert_eq!(
+        fs.lookup_child(root.ino, "hello.txt").unwrap().ino,
+        st_hello.ino
+    );
     assert_eq!(st_hello.permissions(), 0o644);
     assert_eq!(st_hello.mode, FileType::Regular.mode_bits() | 0o644);
     assert_eq!(st_hello.uid, 1000);
