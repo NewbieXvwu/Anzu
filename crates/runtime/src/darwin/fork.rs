@@ -455,7 +455,8 @@ fn finish(b: Box<Borrow>, child: Arc<Process>, status: Option<i32>) -> ! {
             );
         }
         for (start, r) in b.inherited.iter() {
-            libc::mprotect(start as *mut _, (r.end - start) as usize, r.prot as i32);
+            let prot = super::binder::host_prot(r).unwrap_or(r.prot as i32);
+            libc::mprotect(start as *mut _, (r.end - start) as usize, prot);
         }
         // The copies put back are new memory, which the views do not
         // show, and the parent's missing pages fault again.

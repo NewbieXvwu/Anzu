@@ -19,6 +19,7 @@ use mach2::vm::{mach_vm_read_overwrite, mach_vm_write};
 use super::files::{self, File};
 use super::syscall::errno;
 use super::{signal, task};
+use crate::mm::{Backing, Region};
 use crate::waitq::{Pollable, PollableId, WaitCallback, WaitKey, WaitQueue};
 
 /// The device files, each with its own context manager, as on Android.
@@ -30,6 +31,8 @@ const LINUX_PROT_WRITE: u64 = 2;
 pub(super) struct Open {
     device: usize,
     proc: Proc,
+    /// The guest process that opened it; only that one maps it.
+    opener: i32,
     pub poll: Arc<Poll>,
 }
 
@@ -153,7 +156,12 @@ pub(super) fn open(path: &str, flags: i32) -> i64 {
         waitq: WaitQueue::new(),
     });
     POLLS.lock().unwrap().push(Arc::downgrade(&poll));
-    file.binder = Some(Open { device, proc, poll });
+    file.binder = Some(Open {
+        device,
+        proc,
+        opener: pid,
+        poll,
+    });
     files::install(file, flags & libc::O_CLOEXEC != 0)
 }
 
@@ -180,9 +188,19 @@ pub(super) fn ioctl(file: &File, request: u64, arg: u64) -> Option<i64> {
 
 /// `mmap` of the receive area on `file`, if it is a binder device file. The
 /// guest sees it read-only on Linux; here it is writable too, since the
-/// device writes it through the same pages.
+/// device writes it through the same pages. Only the process that opened
+/// the file maps it: a fork child that inherited it gets `EINVAL`, as from
+/// `binder_mmap()` in Linux's `drivers/android/binder.c`.
 pub(super) fn mmap(file: &File, addr: u64, len: u64, prot: u64, fixed: bool) -> Option<i64> {
-    let &Open { device, proc, .. } = file.binder.as_ref()?;
+    let &Open {
+        device,
+        proc,
+        opener,
+        ..
+    } = file.binder.as_ref()?;
+    if opener != task::process().pid() {
+        return Some(-EINVAL);
+    }
     if prot & LINUX_PROT_WRITE != 0 {
         return Some(-EPERM);
     }
@@ -211,6 +229,17 @@ pub(super) fn mmap(file: &File, addr: u64, len: u64, prot: u64, fixed: bool) -> 
             unsafe { libc::munmap(p, len as usize) };
             Some(-e.errno())
         }
+    }
+}
+
+/// The host protection of `region` if it is a binder receive area: the
+/// guest sees it read-only, but the device writes it.
+pub(super) fn host_prot(region: &Region) -> Option<i32> {
+    match &region.backing {
+        Backing::File { path, .. } if PATHS.contains(&&**path) => {
+            Some(libc::PROT_READ | libc::PROT_WRITE)
+        }
+        _ => None,
     }
 }
 
