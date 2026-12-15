@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anzu_image::{Image, MappedSegment, PT_LOAD, ProgramHeader, prot, slot};
+use anzu_image::{Image, MappedSegment, PAGE, PT_LOAD, ProgramHeader, prot, slot};
 
 /// The output directory of `anzu translate --tree`.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -139,8 +139,9 @@ fn lib(guest: &str) -> Option<Arc<Lib>> {
 }
 
 /// Maps `file` at `off` the way a translated file is mapped, if it is a
-/// translated file and `off` starts one of its code or slot segments.
-/// `prot` and `flags` are Darwin values. Returns the result as `mmap` would.
+/// translated file and the mapping at `off` lies in one of its code or slot
+/// segments. `prot` and `flags` are Darwin values. Returns the result as
+/// `mmap` would.
 pub(super) fn mmap(
     file: &super::files::File,
     addr: u64,
@@ -153,7 +154,8 @@ pub(super) fn mmap(
     let guest = file.path.as_deref()?;
     let fd = file.fd();
     let lib = lib(guest)?;
-    let seg = crate::segment::replacement(&lib.loads, off, prot_ & libc::PROT_EXEC != 0)?;
+    let mapping = crate::segment::replacement(&lib.loads, off, len, prot_ & libc::PROT_EXEC != 0)?;
+    let seg = mapping.seg;
     if seg.prot & prot::EXECUTE != 0 {
         // SAFETY: the guest owns its address space, as for any mmap.
         let p = unsafe {
@@ -163,7 +165,7 @@ pub(super) fn mmap(
                 prot_,
                 flags & !libc::MAP_SHARED | libc::MAP_PRIVATE,
                 lib.opened.file.as_raw_fd(),
-                seg.fileoff as libc::off_t,
+                mapping.fileoff as libc::off_t,
             )
         };
         return Some(if p == libc::MAP_FAILED {
@@ -188,11 +190,105 @@ pub(super) fn mmap(
         if p == libc::MAP_FAILED {
             return Some(super::syscall::errno());
         }
-        let slots = p as u64 + lib.opened.image.info.slots - seg.vmaddr;
-        fill_slots(slots);
+        // Fill the slots only when this mapping covers them: the guest file
+        // offset of the slots follows from the mapping's image address.
+        let mapped = len.div_ceil(PAGE) * PAGE;
+        if let Some(delta) = lib.opened.image.info.slots.checked_sub(mapping.vmaddr)
+            && delta <= mapped
+            && slot::SIZE <= mapped - delta
+        {
+            fill_slots(p as u64 + delta);
+        }
         if prot_ & libc::PROT_WRITE == 0 {
             libc::mprotect(p, len as usize, prot_);
         }
         Some(p as i64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::OwnedFd;
+
+    use anzu_image::{GUEST_OFFSET, Info, PAGE, Segment, TpMode, prot};
+
+    use super::super::files::File;
+    use super::{mmap, set_dir};
+
+    const GUEST: &str = "/system/lib64/libtest.so";
+
+    /// A two-page RX load: the first page starts with its program headers,
+    /// the second page is all 0xbb. Mapping the second page must return the
+    /// signed image's second page, not its first page.
+    #[test]
+    fn maps_second_page_of_two_page_rx_load() {
+        let dir = std::env::temp_dir().join(format!("anzu-translated-{}", std::process::id()));
+        let path = dir.join("image/system/lib64/libtest.so.anzu");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let elf_base: u64 = 0x60_0000_0000;
+        let mut page_one = vec![0xaa; PAGE as usize];
+        // One PT_LOAD: p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz.
+        let mut phdr = [0u8; 56];
+        phdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+        phdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+        phdr[16..24].copy_from_slice(&elf_base.to_le_bytes());
+        phdr[32..40].copy_from_slice(&(2 * PAGE).to_le_bytes());
+        phdr[40..48].copy_from_slice(&(2 * PAGE).to_le_bytes());
+        page_one[..56].copy_from_slice(&phdr);
+        let info = Info {
+            tp_mode: TpMode::Stub,
+            elf_type: 3,
+            elf_base,
+            elf_end: elf_base + 2 * PAGE,
+            entry: elf_base,
+            phdr: elf_base,
+            phnum: 1,
+            phent: 56,
+            slots: 0,
+        };
+        let segments = [Segment {
+            name: "__ELF0".into(),
+            vmaddr: GUEST_OFFSET,
+            vmsize: 2 * PAGE,
+            prot: prot::READ | prot::EXECUTE,
+            data: [page_one, vec![0xbb; PAGE as usize]].concat(),
+        }];
+        let image = anzu_image::write(&info, &segments).unwrap();
+        std::fs::write(&path, image).unwrap();
+        let status = std::process::Command::new("codesign")
+            .args(["-s", "-", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign failed");
+        set_dir(&dir);
+        let file = File::new(
+            OwnedFd::from(std::fs::File::open(&path).unwrap()),
+            Some(GUEST.to_owned()),
+        );
+
+        for (off, expected) in [(0, 0xaa), (PAGE, 0xbb)] {
+            let p = mmap(
+                &file,
+                0,
+                PAGE,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE,
+                off,
+            )
+            .expect("mapped");
+            assert_ne!(p, -1);
+            // SAFETY: the fresh mapping holds PAGE bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, PAGE as usize) };
+            if off == 0 {
+                assert_eq!(bytes[56], expected);
+            } else {
+                assert!(bytes.iter().all(|&b| b == expected));
+            }
+            assert_eq!(bytes[PAGE as usize - 1], expected);
+            // SAFETY: unmaps the mapping made above.
+            unsafe { libc::munmap(p as *mut libc::c_void, PAGE as usize) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
