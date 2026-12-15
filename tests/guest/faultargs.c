@@ -75,7 +75,8 @@ static void exec_checks(char *bad) {
           pthread_join(thread, &result) == 0 && result == &thread);
     close(pipefd[0]);
     close(pipefd[1]);
-    unlink(script);
+    // The script is tracked in tests/guest/root and check.sh runs against that
+    // directory, so leave it in place: the test wrote the same bytes back.
 }
 
 int main(void) {
