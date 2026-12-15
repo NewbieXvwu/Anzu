@@ -1025,12 +1025,12 @@ impl CgroupFs {
                 "cgroup.procs" => {
                     let tid = parse_pid(value, caller_pid)?;
                     let node = st.nodes.get(&norm).unwrap();
-                    if matches!(
-                        node.cgroup_type,
-                        CgroupType::Threaded | CgroupType::DomainInvalid
-                    ) {
+                    if node.cgroup_type == CgroupType::DomainInvalid {
                         return Err(EOPNOTSUPP);
                     }
+                    // Linux cgroup v2, cgroup.procs: a threaded destination
+                    // accepts every thread, but its domain owns the process.
+                    let domain = domain_root_of(&st, &norm);
                     // Threaded controllers may coexist with direct tasks
                     // when this group can serve as the thread root.
                     if !node.subtree_control.is_empty()
@@ -1043,7 +1043,7 @@ impl CgroupFs {
                     let pid = process_for_tid(&mut st, tid);
                     let record = st.procs.get(&pid).unwrap();
                     let old_path = record.cgroup_path.clone();
-                    if old_path != norm || record.threads.values().any(|p| p != &norm) {
+                    if old_path != domain || record.threads.values().any(|p| p != &norm) {
                         // Remove process and all its threads from old locations.
                         let tids: Vec<(u32, String)> = record
                             .threads
@@ -1058,19 +1058,18 @@ impl CgroupFs {
                                 tn.threads.remove(tid);
                             }
                         }
-                        // Insert into target.
+                        st.nodes.get_mut(&domain).unwrap().procs.insert(pid);
                         let target = st.nodes.get_mut(&norm).unwrap();
-                        target.procs.insert(pid);
                         for (tid, _) in &tids {
                             target.threads.insert(*tid);
                         }
                         let rec = st.procs.get_mut(&pid).unwrap();
-                        rec.cgroup_path = norm.clone();
+                        rec.cgroup_path = domain.clone();
                         for (tid, _) in &tids {
                             rec.threads.insert(*tid, norm.clone());
                         }
-                        if old_path != norm {
-                            move_event = Some((pid, old_path, norm.clone()));
+                        if old_path != domain {
+                            move_event = Some((pid, old_path, domain));
                         }
                     }
                 }
@@ -1159,6 +1158,10 @@ impl CgroupFs {
                 "cgroup.kill" => {
                     if value.trim() != "1" {
                         return Err(EINVAL);
+                    }
+                    // Linux cgroup v2, cgroup.kill operates on whole processes.
+                    if node.cgroup_type == CgroupType::Threaded {
+                        return Err(EOPNOTSUPP);
                     }
                     let pids = collect_subtree_pids(&st, &norm);
                     kill_event = Some((norm.clone(), pids));
@@ -2325,10 +2328,10 @@ mod tests {
             fs.read_file("/svc/t2", "cgroup.type").unwrap(),
             "domain invalid\n"
         );
-        // `cgroup.procs` on a threaded cgroup -> EOPNOTSUPP.
+        // Threaded reads and writes into an invalid domain both fail.
         assert_eq!(fs.read_file("/svc/t1", "cgroup.procs"), Err(EOPNOTSUPP));
         assert_eq!(
-            fs.write_file("/svc/t1", "cgroup.procs", "10", None),
+            fs.write_file("/svc/t2", "cgroup.procs", "10", None),
             Err(EOPNOTSUPP)
         );
 
