@@ -70,7 +70,7 @@ pub mod slot {
 
 /// How `tpidr_el0` accesses were rewritten ([thread pointer] design).
 ///
-/// [thread pointer]: https://github.com/NewbieXvwu/anzu/blob/main/docs/thread-pointer.md
+/// [thread pointer]: https://github.com/ProjectAnzu/Anzu/blob/main/docs/thread-pointer.md
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TpMode {
     /// Branches to stubs that keep the guest thread pointer in a TSD slot.

@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Guest user-space memory abstraction for indirect pointers in DRM ioctls.
+//! Guest user-space memory and PRIME fd abstraction for DRM ioctls.
 //!
 //! Several DRM and virtio-gpu ioctl structures embed guest virtual addresses
 //! (`drm_version::{name,date,desc}`, `drm_virtgpu_getparam::value`,
 //! `drm_virtgpu_get_caps::addr`, `drm_virtgpu_context_init::ctx_set_params`,
-//! and `VIRTGPU_CONTEXT_PARAM_DEBUG_NAME`). Modeling indirect accesses through
+//! `VIRTGPU_CONTEXT_PARAM_DEBUG_NAME`, `drm_virtgpu_resource_create_blob::cmd`),
+//! and `PRIME_HANDLE_TO_FD` / `PRIME_FD_TO_HANDLE` exchange [`DmaBuf`] values
+//! through guest file descriptors. Modeling these accesses through
 //! [`UserMemory`] keeps `anzu-gpu` host-neutral and safe while allowing unit
-//! tests to exercise `EFAULT` paths deterministically.
+//! tests to exercise `EFAULT` and `EBADF` paths deterministically.
 
-use anzu_abi::errno::EFAULT;
+use std::collections::BTreeMap;
 
-/// Guest user-space memory accessor used by [`crate::DrmFile::ioctl`].
+use anzu_abi::errno::{EBADF, EFAULT, ENOSYS};
+
+use crate::gem::DmaBuf;
+
+/// Guest user-space memory and fd-table accessor used by [`crate::DrmFile::ioctl`].
 pub trait UserMemory {
     /// Copies `buf.len()` bytes starting at guest address `addr` into `buf`.
     ///
@@ -22,6 +28,19 @@ pub trait UserMemory {
     ///
     /// Must return `Err(EFAULT)` if `addr` is null, unmapped, or read-only.
     fn write(&mut self, addr: u64, buf: &[u8]) -> Result<(), i64>;
+
+    /// Installs an exported [`DmaBuf`] as a guest file descriptor for
+    /// `DRM_IOCTL_PRIME_HANDLE_TO_FD`.
+    fn install_dmabuf(&mut self, _dmabuf: DmaBuf, _flags: u32) -> Result<i32, i64> {
+        Err(ENOSYS)
+    }
+
+    /// Looks up a guest file descriptor as a [`DmaBuf`] for
+    /// `DRM_IOCTL_PRIME_FD_TO_HANDLE` (`dma_buf_get` in
+    /// `drivers/dma-buf/dma-buf.c` returns `EBADF` for invalid fds).
+    fn get_dmabuf(&self, _fd: i32) -> Result<DmaBuf, i64> {
+        Err(EBADF)
+    }
 
     /// Reads a NUL-terminated string up to `max_len` bytes (excluding NUL)
     /// from guest address `addr`, matching `strncpy_from_user(..., max_len)`
@@ -47,7 +66,7 @@ pub trait UserMemory {
     }
 }
 
-/// A [`UserMemory`] implementation with no mapped addresses.
+/// A [`UserMemory`] implementation with no mapped addresses or fds.
 ///
 /// Every read or write returns `Err(EFAULT)`. Useful for ioctls that take no
 /// indirect pointers (`DRM_IOCTL_GET_CAP`, `DRM_IOCTL_GEM_CLOSE`) or for
@@ -72,7 +91,7 @@ struct Region {
     writable: bool,
 }
 
-/// Safe in-memory guest address space for unit tests.
+/// Safe in-memory guest address space and PRIME dma-buf fd table for unit tests.
 ///
 /// Regions are allocated at page-aligned non-zero addresses so that address 0
 /// and out-of-bounds accesses reliably return `Err(EFAULT)`.
@@ -80,6 +99,8 @@ struct Region {
 pub struct TestMemory {
     next_addr: u64,
     regions: Vec<Region>,
+    next_fd: i32,
+    dmabufs: BTreeMap<i32, DmaBuf>,
 }
 
 impl Default for TestMemory {
@@ -94,6 +115,8 @@ impl TestMemory {
         Self {
             next_addr: 0x10000,
             regions: Vec::new(),
+            next_fd: 10,
+            dmabufs: BTreeMap::new(),
         }
     }
 
@@ -113,6 +136,13 @@ impl TestMemory {
     /// guest address. Writes to this region fail with `EFAULT`.
     pub fn alloc_readonly(&mut self, bytes: &[u8]) -> u64 {
         self.alloc_region(bytes, false)
+    }
+
+    /// Closes a PRIME dma-buf fd previously installed by
+    /// `DRM_IOCTL_PRIME_HANDLE_TO_FD`, dropping that fd's reference to the
+    /// underlying [`DmaBuf`].
+    pub fn close_dmabuf(&mut self, fd: i32) -> Option<DmaBuf> {
+        self.dmabufs.remove(&fd)
     }
 
     fn alloc_region(&mut self, bytes: &[u8], writable: bool) -> u64 {
@@ -142,8 +172,7 @@ impl TestMemory {
         for r in &self.regions {
             let r_end = r.base + r.data.len() as u64;
             if addr >= r.base && end <= r_end {
-                let offset = (addr - r.base) as usize;
-                return Ok((r, offset));
+                return Ok((r, (addr - r.base) as usize));
             }
         }
         Err(EFAULT)
@@ -185,5 +214,16 @@ impl UserMemory for TestMemory {
         }
         region.data[offset..offset + buf.len()].copy_from_slice(buf);
         Ok(())
+    }
+
+    fn install_dmabuf(&mut self, dmabuf: DmaBuf, _flags: u32) -> Result<i32, i64> {
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.dmabufs.insert(fd, dmabuf);
+        Ok(fd)
+    }
+
+    fn get_dmabuf(&self, fd: i32) -> Result<DmaBuf, i64> {
+        self.dmabufs.get(&fd).cloned().ok_or(EBADF)
     }
 }

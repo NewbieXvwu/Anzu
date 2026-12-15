@@ -13,7 +13,7 @@
 //! as the guest's own registers are not live, reaching the task through
 //! its TSD slot without a call (see [`super::task`]).
 //!
-//! [thread pointer]: https://github.com/NewbieXvwu/anzu/blob/main/docs/thread-pointer.md
+//! [thread pointer]: https://github.com/ProjectAnzu/Anzu/blob/main/docs/thread-pointer.md
 
 use std::arch::global_asm;
 
