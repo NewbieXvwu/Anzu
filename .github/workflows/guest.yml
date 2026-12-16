@@ -12,6 +12,11 @@ on:
       macos:
         type: string
         default: ''
+      # A JSON list of self-hosted runner labels that run guest / macos in
+      # place of the GitHub runner; empty uses the GitHub runner.
+      macos-runner:
+        type: string
+        default: ''
       # A JSON list of self-hosted runner labels for the SME job; empty
       # skips it.
       sme:
@@ -147,7 +152,7 @@ jobs:
   macos:
     needs: [build, image, qemu]
     if: inputs.macos != ''
-    runs-on: ${{ inputs.macos }}
+    runs-on: ${{ inputs.macos-runner != '' && fromJSON(inputs.macos-runner) || inputs.macos }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -377,6 +382,9 @@ jobs:
     # Host SS avoids Darwin userfaultfd compaction. The guest CMC loader
     # checks the read-barrier key, not the writer process's collector.
     needs: [art-image, art-bionic, qemu]
+    # Pull requests and the merge queue skip it to keep GitHub's macOS
+    # runners free; main runs it on every push.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ${{ inputs.macos || 'macos-26' }}
     timeout-minutes: 75
     steps:
