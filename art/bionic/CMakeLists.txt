@@ -46,7 +46,9 @@ target_compile_definitions(art_config INTERFACE
   ART_STACK_OVERFLOW_GAP_x86_64=20480
   ART_FRAME_SIZE_LIMIT=1736 ART_BASE_ADDRESS=0x70000000
   ART_BASE_ADDRESS_MIN_DELTA=-0x1000000 ART_BASE_ADDRESS_MAX_DELTA=0x1000000
-  USE_D8_DESUGAR=1 _LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
+  USE_D8_DESUGAR=1 _LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS
+  # platform/android_hooks.cc links no JIT compiler.
+  ART_WITHOUT_JIT_COMPILER=1)
 # No read barrier: leave ART_USE_READ_BARRIER undefined, since several
 # upstream paths test only whether it is defined.
 # Protected visibility, as upstream: the assembly addresses the runtime's

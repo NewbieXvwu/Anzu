@@ -39,13 +39,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: NDK="$ANDROID_NDK_LATEST_HOME" tests/guest/build.sh target/guest
-      - name: Build the Java test program
+      - name: Build the Java test programs
         run: |
           d8=$(ls -d "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -n 1)
           mkdir -p target/guest/classes
           javac --release 11 -d target/guest/classes art/darwin/tests/java/Hello.java
           "$d8" --min-api 36 --output target/guest target/guest/classes/Hello.class
           mv target/guest/classes.dex target/guest/hello.dex
+          javac --release 11 -d target/guest/classes tests/guest/AppProcess.java
+          "$d8" --min-api 36 --output target/guest target/guest/classes/AppProcess.class
+          mv target/guest/classes.dex target/guest/app-process.dex
       - uses: actions/upload-artifact@v4
         with:
           name: guest
@@ -72,6 +75,7 @@ jobs:
             target/guest/exec
             target/guest/binderndk
             target/guest/hello.dex
+            target/guest/app-process.dex
 
   # A small guest root out of an AOSP build (docs/system-image.md) for the
   # tests that run the image's own programs.
@@ -235,11 +239,20 @@ jobs:
         run: |
           tools/fetch-system-image.py --source aosp --apex com.android.runtime \
             --apex com.android.art --apex com.android.i18n --apex com.android.conscrypt \
-            --apex com.android.os.statsd \
+            --apex com.android.os.statsd --apex com.android.tethering \
             --only system/bin --only system/lib64 \
+            --only system/etc/classpaths \
+            --only system/framework/framework.jar \
+            --only system/framework/framework-graphics.jar \
+            --only system/framework/framework-location.jar \
+            --only system/framework/ext.jar \
+            --only system/framework/telephony-common.jar \
+            --only system/framework/voip-common.jar \
+            --only system/framework/ims-common.jar \
+            --only system/framework/framework-ondeviceintelligence-platform.jar \
             --only system/apex/com.android.runtime.apex --only system/apex/com.android.art.apex \
             --only system/apex/com.android.i18n.apex --only system/apex/com.android.conscrypt.apex \
-            --only system/apex/com.android.os.statsd.apex \
+            --only system/apex/com.android.os.statsd.apex --only system/apex/com.android.tethering.apex \
             --only system/etc/selinux/plat_service_contexts \
             --only system/etc/selinux/plat_property_contexts --only system/build.prop \
             --out work/images/dev
@@ -344,6 +357,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/download-artifact@v4
         with:
           name: guest
@@ -359,11 +374,17 @@ jobs:
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - run: command -v strace || sudo apt-get install -y strace
+      - run: cargo build -p anzu-cli
       - name: Run the image's dalvikvm64 on ART for bionic, natively
         timeout-minutes: 10
         run: |
           tests/guest/check-art.sh --libs target/art-bionic --native \
             target/guest/hello.dex work/art-root
+      - name: Run app_process64 on ART for bionic, natively
+        timeout-minutes: 10
+        run: |
+          tests/guest/check-art.sh --libs target/art-bionic --app-process AppProcess \
+            --anzu target/debug/anzu --native target/guest/app-process.dex work/art-root
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -372,6 +393,9 @@ jobs:
             target/guest/art.out
             target/guest/art.err
             target/guest/art.strace
+            target/guest/app-process.out
+            target/guest/app-process.err
+            target/guest/app-process.strace
 
   art-boot:
     # Host SS avoids Darwin userfaultfd compaction. The guest CMC loader
